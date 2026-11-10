@@ -57,7 +57,8 @@ def _adf_test_stat(series: pd.Series, lags: int = 1) -> float:
 def _adf_p_value(t_stat: float) -> float:
     """
     Approximates the MacKinnon p-value for the ADF test (constant only model)
-    based on the t-statistic. Uses linear interpolation between key critical values.
+    based on the t-statistic. Uses continuous piecewise interpolation between
+    key critical values across the full distribution.
     """
     if np.isnan(t_stat):
         return 1.0
@@ -65,6 +66,10 @@ def _adf_p_value(t_stat: float) -> float:
     cv_1_pct = -3.43
     cv_5_pct = -2.86
     cv_10_pct = -2.57
+    cv_50_pct = -1.53
+    cv_90_pct = -0.44
+    cv_99_pct = 0.60
+    cv_max = 2.50
 
     if t_stat <= cv_1_pct:
         return 0.01
@@ -72,6 +77,14 @@ def _adf_p_value(t_stat: float) -> float:
         return 0.01 + 0.04 * (t_stat - cv_1_pct) / (cv_5_pct - cv_1_pct)
     elif t_stat <= cv_10_pct:
         return 0.05 + 0.05 * (t_stat - cv_5_pct) / (cv_10_pct - cv_5_pct)
+    elif t_stat <= cv_50_pct:
+        return 0.10 + 0.40 * (t_stat - cv_10_pct) / (cv_50_pct - cv_10_pct)
+    elif t_stat <= cv_90_pct:
+        return 0.50 + 0.40 * (t_stat - cv_50_pct) / (cv_90_pct - cv_50_pct)
+    elif t_stat <= cv_99_pct:
+        return 0.90 + 0.09 * (t_stat - cv_90_pct) / (cv_99_pct - cv_90_pct)
+    elif t_stat <= cv_max:
+        return 0.99 + 0.01 * (t_stat - cv_99_pct) / (cv_max - cv_99_pct)
     else:
         return 1.0
 

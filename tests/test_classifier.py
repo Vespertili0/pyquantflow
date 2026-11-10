@@ -696,5 +696,75 @@ class TestPrimarySecondaryClassifierMultiClass(unittest.TestCase):
         self.assertIn("secondary_proba", result.columns)
 
 
+class TestPrimarySecondaryClassifierRemediations(unittest.TestCase):
+    """Verifies Package B remediations: directional consistency, timeout non-actionability, calibrated probabilities."""
+
+    def test_short_directional_consistency_predict(self):
+        """When primary predicts short (-1) and secondary confirms (1), final prediction must be -1."""
+        from sklearn.dummy import DummyClassifier
+
+        n = 20
+        X = pd.DataFrame({"f1": range(n), "f2": range(n)})
+        prim = DummyClassifier(strategy="constant", constant=-1).fit(
+            X[["f1"]], [-1] * n
+        )
+        sec = DummyClassifier(strategy="constant", constant=1).fit(
+            np.column_stack([X[["f2"]].values, np.zeros(n)]), [1] * n
+        )
+
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            prefitted=True,
+        )
+        preds = clf.predict(X)
+        np.testing.assert_array_equal(preds, np.full(n, -1))
+
+    def test_secondary_reject_predict_zero(self):
+        """When secondary rejects trade (0), final prediction must be 0 regardless of primary direction."""
+        from sklearn.dummy import DummyClassifier
+
+        n = 20
+        X = pd.DataFrame({"f1": range(n), "f2": range(n)})
+        prim = DummyClassifier(strategy="constant", constant=-1).fit(
+            X[["f1"]], [-1] * n
+        )
+        sec = DummyClassifier(strategy="constant", constant=0).fit(
+            np.column_stack([X[["f2"]].values, np.zeros(n)]), [0] * n
+        )
+
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            prefitted=True,
+        )
+        preds = clf.predict(X)
+        np.testing.assert_array_equal(preds, np.zeros(n))
+
+    def test_timeout_label_one_is_non_actionable(self):
+        """Auto meta-labelling must treat timeouts (label 1) as non-actionable (0), not positive trade successes."""
+        from sklearn.dummy import DummyClassifier
+
+        n = 30
+        X = pd.DataFrame({"f1": range(n), "f2": range(n)})
+        y = np.ones(n, dtype=int)  # All timeouts
+
+        prim = DummyClassifier(strategy="constant", constant=1)
+        sec = DummyClassifier(strategy="constant", constant=1)
+
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+        )
+        clf.fit(X, y)
+        self.assertNotIn(1, clf.secondary_model_.classes_)
+
+
 if __name__ == "__main__":
     unittest.main()

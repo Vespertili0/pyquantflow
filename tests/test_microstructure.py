@@ -173,13 +173,13 @@ class TestCorwinSchultz(unittest.TestCase):
         self.assertEqual(len(result), n)
 
     def test_leading_nans_for_cold_start(self):
-        """First window+1 values must be NaN (cold-start padding)."""
+        """First window values must be NaN (cold-start padding for 1-day diff + rolling window)."""
         n = 60
         window = 15
         high, low = self._synthetic_ohlc(n, mid=100.0, half_spread=0.005)
         result = CORWIN_SCHULTZ(high, low, window=window)
         nan_count = np.sum(np.isnan(result))
-        self.assertGreaterEqual(nan_count, window + 1)
+        self.assertGreaterEqual(nan_count, window)
         self.assertTrue(np.any(~np.isnan(result)))
 
     def test_spread_is_in_unit_interval(self):
@@ -249,10 +249,25 @@ class TestCorwinSchultz(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(result)))
 
     def test_exact_spread_calculation(self):
-        """Test with small known inputs to ensure deterministic calculation output."""
+        """
+        Test with small known inputs to ensure deterministic calculation output.
+
+        Mathematically reconciled:
+        Corwin & Schultz (2012) spread estimator computes daily alpha and daily spread
+        S_t = max(0, 2(e^alpha - 1)/(1 + e^alpha)) prior to rolling window averaging:
+        S_{window} = (1/W) * sum_{tau=0}^{W-1} S_{t-tau}.
+        This satisfies Jensen's inequality (E[g(X)] != g(E[X])) and prevents spread
+        collapse after volatile periods.
+        For inputs with window=3:
+        Indices 0..2 are cold-start NaNs.
+        Indices 3..5 are rolling means of daily spreads:
+        Index 3: 0.01014864
+        Index 4: 0.01609489
+        Index 5: 0.02087844
+        """
         high = np.array([101.0, 102.0, 101.5, 103.0, 102.0, 103.5])
         low = np.array([99.0, 98.0, 99.5, 97.0, 98.0, 96.5])
-        expected = np.array([np.nan, np.nan, np.nan, np.nan, 0.00259673, 0.00561362])
+        expected = np.array([np.nan, np.nan, np.nan, 0.01014864, 0.01609489, 0.02087844])
 
         result = CORWIN_SCHULTZ(high, low, window=3)
         np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-8)

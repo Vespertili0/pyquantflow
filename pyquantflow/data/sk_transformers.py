@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
@@ -33,18 +34,44 @@ class FractionalDiffTransformer(BaseEstimator, TransformerMixin):
         Returns:
             pd.Series or pd.DataFrame: Fractionally differentiated data.
         """
-        # Handle DataFrame (apply to specific column or single column DF)
         if isinstance(X, pd.DataFrame):
-            if X.shape[1] == 1:
-                series = X.iloc[:, 0]
+            out = X.apply(lambda col: frac_diff_ffd(col, self.d, self.thres))
+            return pd.DataFrame(out, index=X.index, columns=X.columns)
+        elif isinstance(X, pd.Series):
+            return frac_diff_ffd(X, self.d, self.thres)
+        elif isinstance(X, np.ndarray):
+            if X.ndim == 2:
+                df = pd.DataFrame(X)
+                out = df.apply(lambda col: frac_diff_ffd(col, self.d, self.thres))
+                return out
             else:
-                # If multi-column, apply to all (common use case for feature sets)
-                # or raise error. We'll apply column-wise.
-                return X.apply(lambda col: frac_diff_ffd(col, self.d, self.thres))
+                return frac_diff_ffd(pd.Series(X), self.d, self.thres)
         else:
-            series = X
+            return frac_diff_ffd(X, self.d, self.thres)
 
-        return frac_diff_ffd(series, self.d, self.thres)
+
+def _scan_single_series(series: pd.Series, windows: list | int) -> pd.DataFrame:
+    """Helper to safely apply trend scanning to a single Series regardless of index dtype."""
+    if pd.api.types.is_datetime64_any_dtype(series.index):
+        return trend_scanning(series, windows)
+
+    # If index is not datetime-like, use temporary DatetimeIndex to avoid NaT/dtype clash in trend_scanning
+    orig_index = series.index
+    dummy_dates = pd.date_range("2000-01-01", periods=len(series))
+    series_dt = pd.Series(series.values, index=dummy_dates)
+    res = trend_scanning(series_dt, windows)
+
+    # Reconstruct t1 in terms of original index
+    valid_mask = res["t1"].notna()
+    t1_col = pd.Series(np.nan, index=orig_index, dtype=object)
+    if valid_mask.any():
+        day_diffs = (res.loc[valid_mask, "t1"] - dummy_dates[0]).dt.days.values
+        t1_col.iloc[valid_mask.values] = orig_index[day_diffs]
+
+    return pd.DataFrame(
+        {"t_value": res["t_value"].values, "t1": t1_col.values},
+        index=orig_index,
+    )
 
 
 class TrendScanningTransformer(BaseEstimator, TransformerMixin):
@@ -71,14 +98,33 @@ class TrendScanningTransformer(BaseEstimator, TransformerMixin):
         """
         if isinstance(X, pd.DataFrame):
             if X.shape[1] == 1:
-                series = X.iloc[:, 0]
+                return _scan_single_series(X.iloc[:, 0], self.windows)
+            # Multi-column: extract numerical t-values for tabular feature compatibility
+            out = pd.DataFrame(
+                {
+                    col: _scan_single_series(X[col], self.windows)["t_value"]
+                    for col in X.columns
+                },
+                index=X.index,
+            )
+            return out
+        elif isinstance(X, pd.Series):
+            return _scan_single_series(X, self.windows)
+        elif isinstance(X, np.ndarray):
+            if X.ndim == 2:
+                df = pd.DataFrame(X)
+                out = pd.DataFrame(
+                    {
+                        col: _scan_single_series(df[col], self.windows)["t_value"]
+                        for col in df.columns
+                    },
+                    index=df.index,
+                )
+                return out
             else:
-                # Apply column-wise
-                return X.apply(lambda col: trend_scanning(col, self.windows))
+                return _scan_single_series(pd.Series(X), self.windows)
         else:
-            series = X
-
-        return trend_scanning(series, self.windows)
+            return _scan_single_series(pd.Series(X), self.windows)
 
 
 class GSADFTransformer(BaseEstimator, TransformerMixin):
@@ -97,7 +143,7 @@ class GSADFTransformer(BaseEstimator, TransformerMixin):
 
     def transform(self, X):
         """
-        Calculates GSADF statistics.
+        Calculates GSADF statistics, preserving sample length with NaN padding.
 
         Args:
             X (pd.Series or pd.DataFrame): Log-price series.
@@ -107,29 +153,58 @@ class GSADFTransformer(BaseEstimator, TransformerMixin):
         """
         min_len = self.min_length if self.min_length is not None else 20
         if isinstance(X, pd.DataFrame):
-            if X.shape[1] == 1:
-                series = X.iloc[:, 0]
-            else:
-                # Apply column-wise
-                return X.apply(
+            out = X.apply(
+                lambda col: gsadf_values(
+                    col,
+                    model="linear",
+                    min_length=min_len,
+                    lags=self.lags,
+                    add_const=True,
+                ).reindex(col.index)
+            )
+            return pd.DataFrame(out, index=X.index, columns=X.columns)
+        elif isinstance(X, pd.Series):
+            res = gsadf_values(
+                X,
+                model="linear",
+                min_length=min_len,
+                lags=self.lags,
+                add_const=True,
+            )
+            return res.reindex(X.index)
+        elif isinstance(X, np.ndarray):
+            if X.ndim == 2:
+                df = pd.DataFrame(X)
+                out = df.apply(
                     lambda col: gsadf_values(
                         col,
                         model="linear",
                         min_length=min_len,
                         lags=self.lags,
                         add_const=True,
-                    )
+                    ).reindex(col.index)
                 )
+                return out
+            else:
+                s = pd.Series(X)
+                res = gsadf_values(
+                    s,
+                    model="linear",
+                    min_length=min_len,
+                    lags=self.lags,
+                    add_const=True,
+                )
+                return res.reindex(s.index)
         else:
-            series = X
-
-        return gsadf_values(
-            series,
-            model="linear",
-            min_length=min_len,
-            lags=self.lags,
-            add_const=True,
-        )
+            s = pd.Series(X)
+            res = gsadf_values(
+                s,
+                model="linear",
+                min_length=min_len,
+                lags=self.lags,
+                add_const=True,
+            )
+            return res.reindex(s.index)
 
 
 class TripleBarrierLabeler(BaseEstimator, TransformerMixin):

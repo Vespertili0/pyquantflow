@@ -74,10 +74,16 @@ class StationaryTransformer(BaseEstimator, TransformerMixin):
                     diff_unstacked = unstacked.apply(
                         lambda s: frac_diff_ffd(s, d=d_candidate, thres=self.ffd_thres)
                     )
-                    # Calculate ADF per ticker and aggregate
+                    # Calculate ADF per ticker and aggregate using Fisher's combined probability test
                     t_stats = diff_unstacked.apply(_adf_test_stat)
                     p_values = t_stats.apply(_adf_p_value)
-                    p_value = p_values.mean()
+                    valid_p = p_values.dropna().values
+                    if len(valid_p) > 0:
+                        _, p_value = scipy.stats.combine_pvalues(
+                            np.clip(valid_p, 1e-15, 1.0), method="fisher"
+                        )
+                    else:
+                        p_value = 1.0
                 except Exception:
                     diff_series = frac_diff_ffd(
                         col_data, d=d_candidate, thres=self.ffd_thres
@@ -849,7 +855,8 @@ class FeatureEvaluator:
         )
 
         # Gate 1 Pruning: memory check (ACF1)
-        # We use pandas natively to evaluate ACF1 globally, bypassing tsfeatures for speed on edge devices
+        # We evaluate ACF1 per ticker and aggregate with Fisher's z-transformation.
+        # Zero-information features (constant or all-NaN autocorrelation) are pruned.
         valid_features = []
         for feat in self.features:
             try:
@@ -857,28 +864,37 @@ class FeatureEvaluator:
                     isinstance(X_gate1.index, pd.MultiIndex)
                     and "ticker" in X_gate1.index.names
                 ):
-                    acf1_val = (
+                    r_series = (
                         X_gate1[feat]
                         .groupby(level="ticker")
                         .apply(lambda s: s.autocorr(lag=1))
-                        .mean()
                     )
+                    r_valid = r_series.dropna().values
+                    if len(r_valid) > 0:
+                        # Fisher's z-transformation for unbiased Pearson correlation aggregation
+                        z = np.arctanh(np.clip(r_valid, -0.9999, 0.9999))
+                        z_mean = np.mean(z)
+                        acf1_val = float(np.tanh(z_mean))
+                    else:
+                        acf1_val = np.nan
                 else:
-                    acf1_val = X_gate1[feat].autocorr(lag=1)
-            except Exception:
+                    r_val = X_gate1[feat].autocorr(lag=1)
+                    acf1_val = float(r_val) if pd.notna(r_val) else np.nan
+            except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError):
                 acf1_val = np.nan
 
-            if pd.notna(acf1_val):
-                if acf1_val > self.memory_threshold:
-                    valid_features.append(feat)
-                else:
-                    warnings.warn(
-                        f"Feature '{feat}' failed Gate 1 memory check "
-                        f"(ACF1 = {acf1_val:.4f} <= threshold {self.memory_threshold:.4f}) and was dropped."
-                    )
-            else:
-                # Keep the feature if ACF1 profiling is unavailable or returns NaN
+            if pd.notna(acf1_val) and acf1_val > self.memory_threshold:
                 valid_features.append(feat)
+            else:
+                if pd.isna(acf1_val):
+                    reason = "undefined or NaN autocorrelation (zero-information/constant feature)"
+                else:
+                    reason = (
+                        f"ACF1 = {acf1_val:.4f} <= threshold {self.memory_threshold:.4f}"
+                    )
+                warnings.warn(
+                    f"Feature '{feat}' failed Gate 1 memory check ({reason}) and was dropped."
+                )
 
         self.features = valid_features
         X_trans = X_trans[self.features]

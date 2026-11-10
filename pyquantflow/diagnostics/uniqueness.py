@@ -186,12 +186,22 @@ def plot_sample_concurrency(
         showlegend=False,
     )
 
+    # Kish's Effective Sample Size: N_eff = (sum w_i)^2 / sum w_i^2
+    # Scale-invariant (N_eff(c * w) == N_eff(w)) and bounded in [1, N].
+    weights = (
+        weight_series.dropna().to_numpy(dtype=float)
+        if weight_series is not None
+        else u_i
+    )
+    if len(weights) > 0 and np.sum(weights**2) > 0:
+        eff_sample_size = float((np.sum(weights) ** 2) / np.sum(weights**2))
+    else:
+        eff_sample_size = 0.0
+
     metadata = {
         "mean_uniqueness": float(u_i.mean()) if len(u_i) > 0 else 0.0,
         "peak_concurrency": int(c_t.max()) if len(c_t) > 0 else 0,
-        "effective_sample_size": float(weight_series.sum())
-        if weight_series is not None
-        else float(u_i.sum()),
+        "effective_sample_size": eff_sample_size,
         "pct_high_concurrency": float(high_conc_mask.sum() / len(c_t))
         if len(c_t) > 0
         else 0.0,

@@ -60,8 +60,8 @@ def _get_y_x(
         y = np.log(series.loc[y.index])
         x = pd.DataFrame(index=y.index)
         x["const"] = 1
-        # Avoid log(0)
-        x["log_trend"] = np.log(np.maximum(trend, 1))
+        t_vec = np.arange(1, n_samples + 1, dtype=np.float64)
+        x["log_trend"] = np.log(t_vec)
         beta_column = "log_trend"
     else:
         raise ValueError(f"Unknown model: {model}")
@@ -87,6 +87,9 @@ def _lag_df(df: pd.DataFrame, lags: int | list[int]) -> pd.DataFrame:
         temp_df = df.shift(lag).copy(deep=True)
         temp_df.columns = [f"{col}_{lag}" for col in temp_df.columns]
         lagged_dfs.append(temp_df)
+
+    if not lagged_dfs:
+        return pd.DataFrame(index=df.index)
 
     return pd.concat(lagged_dfs, axis=1)
 
@@ -123,7 +126,7 @@ def _solve_ols_moment_stats(
     term_2 = 2 * (beta.T @ xy_window)
     term_3 = beta.T @ (xx_window @ beta)
 
-    sse = term_1 - term_2 + term_3
+    sse = jnp.maximum(term_1 - term_2 + term_3, 0.0)
 
     # Degrees of freedom: n - k
     # We use jnp.maximum to avoid division by zero or negative dof
@@ -229,9 +232,11 @@ def _run_sadf_kernel(
             penalty = lengths**phi
             stats_processed = stats_processed / penalty
 
-        # Filter invalid windows
-        # Set invalid stats to -inf so they don't affect the max
-        stats_masked = jnp.where(valid_mask, stats_processed, -jnp.inf)
+        # Filter invalid windows or NaNs
+        # Set invalid or NaN stats to -inf so they don't poison the max
+        stats_masked = jnp.where(
+            valid_mask & ~jnp.isnan(stats_processed), stats_processed, -jnp.inf
+        )
 
         # Take the Supremum (Max) over all valid start points for this t
         bsadf_t = jnp.max(stats_masked)

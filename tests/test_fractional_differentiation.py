@@ -112,8 +112,11 @@ class TestFractionalDifferentiation(unittest.TestCase):
         # Interpolation test (midpoint should yield 0.075 exactly)
         self.assertAlmostEqual(_adf_p_value(-2.715), 0.075)
         # 5. Above 10% critical value (-2.57)
-        self.assertEqual(_adf_p_value(-2.0), 1.0)
-        self.assertEqual(_adf_p_value(0.0), 1.0)
+        # Reconciled from legacy discontinuous 1.0 step jump to continuous interpolation:
+        # At t = -2.0, p-value continuously interpolates in [-2.57, -1.53] (approx 0.3192).
+        # At t = 0.0, p-value continuously interpolates in [-0.44, 0.60] (approx 0.9381).
+        self.assertAlmostEqual(_adf_p_value(-2.0), 0.3192307692307692, places=4)
+        self.assertAlmostEqual(_adf_p_value(0.0), 0.9380769230769231, places=4)
         # 6. NaN handling
         self.assertEqual(_adf_p_value(np.nan), 1.0)
 

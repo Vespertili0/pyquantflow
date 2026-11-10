@@ -138,12 +138,40 @@ class PurgedKFoldCV(BaseCrossValidator):
             if isinstance(self.t1, str):
                 t1_raw = X[self.t1].values
             elif isinstance(self.t1, pd.Series):
-                if len(self.t1) == len(X) and self.t1.index.equals(X.index):
-                    t1_raw = self.t1.values
-                elif X.index.is_unique and self.t1.index.is_unique:
-                    t1_raw = self.t1.reindex(X.index).values
+                t1_series = self.t1
+                if isinstance(X.index, pd.MultiIndex):
+                    if self.datetime_level in X.index.names or (
+                        isinstance(self.datetime_level, int)
+                        and self.datetime_level < X.index.nlevels
+                    ):
+                        raw_times = X.index.get_level_values(self.datetime_level)
+                    else:
+                        raw_times = X.index.get_level_values(0)
+
+                    if not isinstance(t1_series.index, pd.MultiIndex):
+                        lookup_idx = raw_times
+                        if (
+                            getattr(lookup_idx, "tz", None) is not None
+                            and getattr(t1_series.index, "tz", None) is None
+                        ):
+                            lookup_idx = lookup_idx.tz_convert(None)
+                        elif (
+                            getattr(lookup_idx, "tz", None) is None
+                            and getattr(t1_series.index, "tz", None) is not None
+                        ):
+                            lookup_idx = lookup_idx.tz_localize(t1_series.index.tz)
+                        t1_raw = t1_series.reindex(lookup_idx).values
+                    elif t1_series.index.equals(X.index):
+                        t1_raw = t1_series.values
+                    else:
+                        t1_raw = t1_series.reindex(X.index).values
                 else:
-                    t1_raw = self.t1.iloc[: len(X)].values
+                    if len(t1_series) == len(X) and t1_series.index.equals(X.index):
+                        t1_raw = t1_series.values
+                    elif X.index.is_unique and t1_series.index.is_unique:
+                        t1_raw = t1_series.reindex(X.index).values
+                    else:
+                        t1_raw = t1_series.iloc[: len(X)].values
             else:
                 t1_raw = np.asarray(self.t1)
 
@@ -163,12 +191,7 @@ class PurgedKFoldCV(BaseCrossValidator):
             test_min = test_times.min()
             test_max = test_times.max()
 
-            embargo_start = test_end
-            embargo_end = min(test_end + embargo, n_unique)
-            embargo_times = unique_times[embargo_start:embargo_end]
-
             test_mask = np.isin(times_arr, test_times)
-            embargo_mask = np.isin(times_arr, embargo_times)
 
             if self.t1 is not None:
                 # Maximum resolution timestamp of any event in the test fold
@@ -182,7 +205,20 @@ class PurgedKFoldCV(BaseCrossValidator):
                 # Purge any training sample whose [t0, t1] overlaps [test_min, effective_test_max]
                 purge_mask = (times_arr <= effective_test_max) & (t1_times >= test_min)
             else:
+                effective_test_max = test_max
                 purge_mask = np.zeros(len(X), dtype=bool)
+
+            target_max = pd.Timestamp(effective_test_max)
+            if target_max.tz is not None:
+                target_max = target_max.tz_convert(None)
+            target_max_dt64 = np.datetime64(target_max, "ns")
+
+            embargo_start = int(
+                np.searchsorted(unique_times, target_max_dt64, side="right")
+            )
+            embargo_end = min(embargo_start + embargo, n_unique)
+            embargo_times = unique_times[embargo_start:embargo_end]
+            embargo_mask = np.isin(times_arr, embargo_times)
 
             train_mask = ~(test_mask | embargo_mask | purge_mask)
 
@@ -207,6 +243,8 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
         Number of temporal blocks to divide the timeline into.
     n_test_splits : int, default=2
         Number of blocks to allocate to the test set per combination.
+    t1 : pd.Series or str, optional
+        Event end times (should have the same index or datetime level as X).
     purge_limit : int, default=0
         Number of unique datetimes to purge (drop from train) immediately
         **before** each test block boundary.
@@ -222,12 +260,14 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
         self,
         n_splits=5,
         n_test_splits=2,
+        t1=None,
         purge_limit=0,
         embargo_limit=0,
         datetime_level="datetime",
     ):
         self.n_splits = n_splits
         self.n_test_splits = n_test_splits
+        self.t1 = t1
         self.purge_limit = purge_limit
         self.embargo_limit = embargo_limit
         self.datetime_level = datetime_level
@@ -256,6 +296,56 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
         # Ensure last block covers remainder
         block_bounds[-1] = (block_bounds[-1][0], n_unique)
 
+        # Align t1
+        if self.t1 is not None:
+            if isinstance(self.t1, str):
+                t1_raw = X[self.t1].values
+            elif isinstance(self.t1, pd.Series):
+                t1_series = self.t1
+                if isinstance(X.index, pd.MultiIndex):
+                    if self.datetime_level in X.index.names or (
+                        isinstance(self.datetime_level, int)
+                        and self.datetime_level < X.index.nlevels
+                    ):
+                        raw_times = X.index.get_level_values(self.datetime_level)
+                    else:
+                        raw_times = X.index.get_level_values(0)
+
+                    if not isinstance(t1_series.index, pd.MultiIndex):
+                        lookup_idx = raw_times
+                        if (
+                            getattr(lookup_idx, "tz", None) is not None
+                            and getattr(t1_series.index, "tz", None) is None
+                        ):
+                            lookup_idx = lookup_idx.tz_convert(None)
+                        elif (
+                            getattr(lookup_idx, "tz", None) is None
+                            and getattr(t1_series.index, "tz", None) is not None
+                        ):
+                            lookup_idx = lookup_idx.tz_localize(t1_series.index.tz)
+                        t1_raw = t1_series.reindex(lookup_idx).values
+                    elif t1_series.index.equals(X.index):
+                        t1_raw = t1_series.values
+                    else:
+                        t1_raw = t1_series.reindex(X.index).values
+                else:
+                    if len(t1_series) == len(X) and t1_series.index.equals(X.index):
+                        t1_raw = t1_series.values
+                    elif X.index.is_unique and t1_series.index.is_unique:
+                        t1_raw = t1_series.reindex(X.index).values
+                    else:
+                        t1_raw = t1_series.iloc[: len(X)].values
+            else:
+                t1_raw = np.asarray(self.t1)
+
+            t1_times = pd.to_datetime(t1_raw)
+            if getattr(t1_times, "tz", None) is not None:
+                t1_times = t1_times.tz_convert(None)
+        else:
+            t1_times = None
+
+        times_array = times.values
+
         # 3. Generate all combinations of k test blocks
         all_block_indices = list(range(self.n_splits))
 
@@ -268,35 +358,76 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
                 start_idx, end_idx = block_bounds[i]
                 test_dt_set.update(unique_times[start_idx:end_idx])
 
+            test_mask = np.isin(times_array, np.array(list(test_dt_set)))
+
             # Collect purge and embargo datetime sets
             purge_dt_set = set()
             embargo_dt_set = set()
+            horizon_purge_mask = np.zeros(len(X), dtype=bool)
 
             for i in test_blocks:
                 test_start_idx, test_end_idx = block_bounds[i]
+                test_block_min = unique_times[test_start_idx]
+                test_block_max = unique_times[test_end_idx - 1]
+
+                if t1_times is not None:
+                    # Compute active test bounds for this test block
+                    block_test_mask = (times_array >= test_block_min) & (
+                        times_array <= test_block_max
+                    )
+                    block_t1s = t1_times[block_test_mask]
+                    valid_block_t1s = block_t1s[~pd.isna(block_t1s)]
+                    effective_block_max = (
+                        max(test_block_max, valid_block_t1s.max())
+                        if len(valid_block_t1s) > 0
+                        else test_block_max
+                    )
+                    # Purge training samples whose [t0, t1] intersects [test_block_min, effective_block_max]
+                    horizon_purge_mask |= (times_array <= effective_block_max) & (
+                        t1_times >= test_block_min
+                    )
+
+                    # Embargo follows effective_block_max
+                    if self.embargo_limit > 0:
+                        target_max = pd.Timestamp(effective_block_max)
+                        if target_max.tz is not None:
+                            target_max = target_max.tz_convert(None)
+                        target_max_dt64 = np.datetime64(target_max, "ns")
+
+                        embargo_start = int(
+                            np.searchsorted(
+                                unique_times, target_max_dt64, side="right"
+                            )
+                        )
+                        embargo_end = min(n_unique, embargo_start + self.embargo_limit)
+                        for dt_idx in range(embargo_start, embargo_end):
+                            embargo_dt_set.add(unique_times[dt_idx])
+                else:
+                    # Embargo: drop unique datetimes immediately AFTER the test block
+                    embargo_end = min(n_unique, test_end_idx + self.embargo_limit)
+                    for dt_idx in range(test_end_idx, embargo_end):
+                        embargo_dt_set.add(unique_times[dt_idx])
 
                 # Purge: drop unique datetimes immediately BEFORE the test block
-                purge_start = max(0, test_start_idx - self.purge_limit)
-                for dt_idx in range(purge_start, test_start_idx):
-                    purge_dt_set.add(unique_times[dt_idx])
-
-                # Embargo: drop unique datetimes immediately AFTER the test block
-                embargo_end = min(n_unique, test_end_idx + self.embargo_limit)
-                for dt_idx in range(test_end_idx, embargo_end):
-                    embargo_dt_set.add(unique_times[dt_idx])
+                if self.purge_limit > 0:
+                    purge_start = max(0, test_start_idx - self.purge_limit)
+                    for dt_idx in range(purge_start, test_start_idx):
+                        purge_dt_set.add(unique_times[dt_idx])
 
             # Remove any purge/embargo datetimes that fall inside a test block
             # (they are already excluded from training by being in test)
             purge_dt_set -= test_dt_set
             embargo_dt_set -= test_dt_set
 
-            # Build excluded set: all datetimes that must NOT appear in training
-            excluded_from_train = test_dt_set | purge_dt_set | embargo_dt_set
+            # Build excluded mask
+            discrete_excluded = purge_dt_set | embargo_dt_set
+            discrete_mask = (
+                np.isin(times_array, np.array(list(discrete_excluded)))
+                if discrete_excluded
+                else np.zeros(len(X), dtype=bool)
+            )
 
-            # 4. Map datetimes back to boolean row masks
-            times_array = times.values
-            test_mask = np.isin(times_array, np.array(list(test_dt_set)))
-            train_mask = ~np.isin(times_array, np.array(list(excluded_from_train)))
+            train_mask = ~(test_mask | discrete_mask | horizon_purge_mask)
 
             train_indices = np.where(train_mask)[0]
             test_indices = np.where(test_mask)[0]

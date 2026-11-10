@@ -47,7 +47,8 @@ def get_sample_weights(
     if bar_index is not None and len(bar_index) > 0:
         b_idx = pd.to_datetime(bar_index, utc=True).tz_convert(None)
         bars = np.sort(b_idx.unique().values)
-        start_idx = np.searchsorted(bars, t1.index.values, side="left")
+        # Use half-open interval (t0, t1] on discrete timeline
+        start_idx = np.searchsorted(bars, t1.index.values, side="right")
     else:
         # Combine event start and end times to form the finest available timeline
         bars = np.unique(np.concatenate([t1.index.values, t1.values]))

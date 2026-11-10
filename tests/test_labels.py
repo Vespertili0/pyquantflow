@@ -171,14 +171,15 @@ class TestLabelsAndWeights(unittest.TestCase):
         organiser.apply_continuous_labels(price_col="Close")
 
         # Now apply sample weights
-        # Note: the first element of the returns will be NaN (due to pct_change)
-        # resulting in a NaN weight. This first row should be dropped.
+        # Note: Unobserved initial returns at t0 are handled cleanly (imputed with
+        # median absolute return or filled with 0.0) without lookahead backward-filling,
+        # ensuring that no valid rows are dropped.
         len_before_weights = len(organiser.multi_asset)
         organiser.apply_sample_weights(price_col="Close")
         len_after_weights = len(organiser.multi_asset)
 
-        # Ensure that the row with NaN weight was dropped
-        self.assertEqual(len_after_weights, len_before_weights - 1)
+        # Ensure that valid samples are preserved and all weights are populated
+        self.assertEqual(len_after_weights, len_before_weights)
         self.assertFalse(organiser.multi_asset["my_weight"].isna().any())
 
     def test_sample_weights_returns_utc_index(self):
@@ -240,15 +241,15 @@ class TestLabelsAndWeights(unittest.TestCase):
         # For overlapping intervals:
         # dates = [Jan1, Jan2, Jan3]
         # t1 = [Jan3, Jan3, Jan4]
-        # Concurrency c_t is actually:
-        # c_0=1, c_1=2, c_2=3. point=1.0, 0.5, 0.333
+        # Concurrency c_t:
+        # c_0=1, c_1=2, c_2=3, c_3=1. point=1.0, 0.5, 0.333333, 1.0
         # Sample Uniqueness (u_i) = avg pu over lifespan:
-        # u_0 = (1 + 0.5 + 0.333) / 3 = 0.6111
-        # u_1 = (0.5 + 0.333) / 2 = 0.4166
-        # u_2 = (0.333) / 1 = 0.333
+        # u_0 = (1.0 + 0.5 + 0.333333) / 3 = 0.61111111
+        # u_1 = (0.5 + 0.333333) / 2 = 0.41666667
+        # u_2 = (0.333333 + 1.0) / 2 = 0.66666667 (covers Jan 3 and Jan 4)
 
         weights = get_sample_weights(t1)
-        expected_weights = np.array([0.61111111, 0.41666667, 0.33333333])
+        expected_weights = np.array([0.61111111, 0.41666667, 0.66666667])
         np.testing.assert_allclose(weights.values, expected_weights, rtol=1e-5)
 
         # Test with returns
@@ -392,18 +393,23 @@ class TestTripleBarrierScenarios(unittest.TestCase):
         self.assertTrue(np.isnan(df["tbl_return"].iloc[0]))
 
     def test_tie_breaking(self):
-        # Hits SL and TP at the exact same timestep (offset 0 because of SL above price).
-        # Should be conservative and label as SL hit (0).
+        """
+        Hits SL and TP at the exact same timestep (tied).
+        Should be conservative and label as SL hit (0).
+        Because offset 0 is masked out (trades cannot resolve instantaneously at
+        entry bar t0 before holding period starts), the first valid evaluation
+        offset is offset 1 (self.dates[1]).
+        """
         prices = pd.Series([100, 105, 100, 100, 100], index=self.dates[:5])
         sl_col = pd.Series([110] * 5, index=self.dates[:5])
         # TP = 100 + 1 * (100 - 110) = 90
-        # at offset 0, price is 100. 100 <= 110 (SL hit) and 100 >= 90 (TP hit).
-        # Both hit at offset 0.
+        # at offset 1, price is 105. 105 <= 110 (SL hit) and 105 >= 90 (TP hit).
+        # Both hit at offset 1.
         df = apply_triple_barrier(prices, sl_col, tp_mult=1.0, horizon=3)
 
         # Tie break conservative rule: label = 0 (SL)
         self.assertEqual(df["label"].iloc[0], 0)
-        self.assertEqual(df["t1"].iloc[0], self.dates[0])
+        self.assertEqual(df["t1"].iloc[0], self.dates[1])
 
 
 if __name__ == "__main__":

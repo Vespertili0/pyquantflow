@@ -349,7 +349,10 @@ class TestFeatureEvaluation(unittest.TestCase):
 
     def test_feature_evaluator_gate1_nan_fallback(self):
         """
-        Verify that features resulting in NaN for ACF1 memory check are kept.
+        Mathematical Invariant Reconciliation:
+        Constant features have zero variance and undefined/NaN autocorrelation.
+        Retaining uninformative features introduces singular covariance structures.
+        Gate 1 must prune zero-information features with NaN autocorrelation.
         """
         idx = pd.MultiIndex.from_product(
             [pd.date_range("2020-01-01", periods=10), ["AAPL"]],
@@ -368,7 +371,7 @@ class TestFeatureEvaluation(unittest.TestCase):
             memory_threshold=0.10,
         )
         evaluator.fit_transform_features(df)
-        self.assertIn("const_feat", evaluator.features)
+        self.assertNotIn("const_feat", evaluator.features)
 
     def test_feature_evaluator_freq_parameter(self):
         evaluator = FeatureEvaluator(

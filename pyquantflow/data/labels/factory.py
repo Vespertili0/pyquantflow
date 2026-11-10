@@ -91,12 +91,25 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
         sl_col = prices - prices * vol * self.sl_mult
         tp_col = prices + prices * vol * self.pt_mult
 
+        high_col = None
+        low_col = None
+        for col in ["High", "high"]:
+            if col in ticker_df.columns:
+                high_col = ticker_df[col]
+                break
+        for col in ["Low", "low"]:
+            if col in ticker_df.columns:
+                low_col = ticker_df[col]
+                break
+
         labels_df = apply_triple_barrier(
             prices=prices,
             sl_col=sl_col,
             tp_mult=self.pt_mult,
             horizon=self.horizon,
             tp_col=tp_col,
+            high_col=high_col,
+            low_col=low_col,
         )
         return labels_df
 

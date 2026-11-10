@@ -328,10 +328,26 @@ class TestConcurrencyProfiler(unittest.TestCase):
         self.assertTrue(len(shapes) > 0)
 
     def test_effective_sample_size_with_weights(self):
+        """
+        Verify Kish's Effective Sample Size: N_eff = (sum w_i)^2 / sum w_i^2.
+        Reconciled from unnormalised sum(w_i) to Kish ESS to ensure scale-invariance
+        (N_eff(c * w) == N_eff(w)) and boundedness in [1, N].
+        """
         barrier_df = make_barrier_labels()
         weights = barrier_df["sample_weight"]
         res = plot_sample_concurrency(barrier_df["t1"], weight_series=weights)
-        self.assertAlmostEqual(res.metadata["effective_sample_size"], weights.sum())
+        expected_kish_ess = float((weights.sum() ** 2) / ((weights ** 2).sum()))
+        self.assertAlmostEqual(res.metadata["effective_sample_size"], expected_kish_ess)
+
+        # Scale invariance check: N_eff(c * w) == N_eff(w)
+        res_scaled = plot_sample_concurrency(
+            barrier_df["t1"], weight_series=weights * 100.0
+        )
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"],
+            res_scaled.metadata["effective_sample_size"],
+            places=4,
+        )
 
     def test_no_weight_series(self):
         barrier_df = make_barrier_labels()
@@ -593,7 +609,10 @@ class TestPBOPaths(unittest.TestCase):
         self.assertIsInstance(res, DiagnosticResult)
         self.assertEqual(res.metadata["n_paths"], 10)
         self.assertIn("pbo_estimate", res.metadata)
+        self.assertIn("pbo_matrix", res.metadata)
+        self.assertIn("rank_distribution", res.metadata)
         self.assertEqual(len(res.figure.data), 14)
+        self.assertTrue(0.0 <= res.metadata["pbo_estimate"] <= 1.0)
 
 
 class TestAccessors(unittest.TestCase):

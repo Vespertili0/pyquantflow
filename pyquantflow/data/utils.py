@@ -123,16 +123,20 @@ def align_and_ffill_multiasset(df, time_level="datetime", ticker_level="ticker")
     Aligns a multi-asset dataframe to a full timestamp × ticker grid
     and forward-fills each ticker independently.
     """
+    sorted_times = df.index.get_level_values(time_level).unique().sort_values()
+    unique_tickers = df.index.get_level_values(ticker_level).unique()
     full_index = pd.MultiIndex.from_product(
         [
-            df.index.get_level_values("datetime").unique(),
-            df.index.get_level_values("ticker").unique(),
+            sorted_times,
+            unique_tickers,
         ],
-        names=["datetime", "ticker"],
+        names=[time_level, ticker_level],
     )
     df = df.reindex(full_index)
 
+    df = df.sort_index(level=[ticker_level, time_level])
     df = df.groupby(level=ticker_level).ffill()
+    df = df.reindex(full_index)
 
     return df.dropna()
 

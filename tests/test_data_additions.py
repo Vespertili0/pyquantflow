@@ -190,33 +190,43 @@ class TestDataAdditions(unittest.TestCase):
                 self.assertIn(name, df_new.columns)
 
     def test_sk_transformers(self):
-        """Test sklearn transformers."""
+        """Test sklearn transformers with exact length preservation and 2D DataFrame contracts."""
         series = self.ohlc_data["Close"]
         df = self.ohlc_data.copy()
 
-        # Frac Diff
+        # Frac Diff: 1D Series preserves 1D, 2D DataFrame preserves 2D tabular dimensions
         transformer = FractionalDiffTransformer(d=0.4)
         res = transformer.fit_transform(series)
         self.assertIsInstance(res, pd.Series)
+        self.assertEqual(len(res), len(series))
 
         res_df = transformer.fit_transform(df[["Close"]])  # single col DF
-        self.assertTrue(isinstance(res_df, (pd.Series, pd.DataFrame)))
+        self.assertIsInstance(res_df, pd.DataFrame)
+        self.assertEqual(res_df.shape, df[["Close"]].shape)
 
-        # Trend Scanning
+        # Trend Scanning: preserves sample count len(out) == len(X)
         ts_trans = TrendScanningTransformer(windows=[10])
         res_ts = ts_trans.fit_transform(series)
         self.assertIsInstance(res_ts, pd.DataFrame)
         self.assertIn("t_value", res_ts.columns)
+        self.assertEqual(len(res_ts), len(series))
 
-        # GSADF
+        # Multi-column 2D contract
+        res_ts_df = ts_trans.fit_transform(df[["Open", "Close"]])
+        self.assertIsInstance(res_ts_df, pd.DataFrame)
+        self.assertEqual(len(res_ts_df), len(df))
+
+        # GSADF: preserves sample count len(out) == len(X) via NaN padding
         gsadf_trans = GSADFTransformer(min_length=20)
         res_gsadf = gsadf_trans.fit_transform(np.log(series))
         self.assertIsInstance(res_gsadf, pd.Series)
+        self.assertEqual(len(res_gsadf), len(series))
 
         # Triple Barrier
         tb_trans = TripleBarrierLabeler(price_col="Close", vertical_barrier_steps=5)
         res_tb = tb_trans.fit_transform(df)
         self.assertIsInstance(res_tb, pd.DataFrame)
+        self.assertEqual(len(res_tb), len(df))
 
     @patch("pyquantflow.data.quarterly_pull.yf.download")
     def test_fetch_quarterly_data(self, mock_download):

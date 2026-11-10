@@ -111,7 +111,7 @@ def _corwin_schultz_single(
     high_s: pd.Series, low_s: pd.Series, window: int
 ) -> np.ndarray:
     n = len(high_s)
-    if n < window + 2:
+    if n < window + 1:
         return np.full(n, np.nan)
 
     if (high_s.dropna() <= 0).any() or (low_s.dropna() <= 0).any():
@@ -124,20 +124,19 @@ def _corwin_schultz_single(
     composite_low = np.fmin(low_s, low_s.shift(1))
     gamma_raw = np.log(composite_high / composite_low) ** 2
 
-    # Smooth both beta and gamma over the rolling window for consistent scale
-    beta = two_day_sum.rolling(window=window).mean()
-    gamma = gamma_raw.rolling(window=window).mean()
-
+    # Compute daily alpha and daily spread BEFORE rolling window expectation averaging
+    # to satisfy Jensen's inequality and prevent spread collapse to zero after volatile periods.
     k = 3.0 - 2.0 * np.sqrt(2.0)
-    alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / k - np.sqrt(gamma / k)
+    alpha = (
+        np.sqrt(2.0 * two_day_sum) - np.sqrt(two_day_sum)
+    ) / k - np.sqrt(gamma_raw / k)
     alpha_clamped = alpha.clip(lower=0.0)
 
     exp_alpha = np.exp(alpha_clamped)
-    spread = 2.0 * (exp_alpha - 1.0) / (1.0 + exp_alpha)
+    daily_spread = 2.0 * (exp_alpha - 1.0) / (1.0 + exp_alpha)
+    rolling_spread = daily_spread.rolling(window=window).mean()
 
-    result = spread.to_numpy(dtype=np.float64, copy=True)
-    result[: window + 1] = np.nan
-    return result
+    return rolling_spread.to_numpy(dtype=np.float64, copy=True)
 
 
 def CORWIN_SCHULTZ(
@@ -177,7 +176,7 @@ def CORWIN_SCHULTZ(
         Daily low price series.
     window : int, default 20
         Rolling window for smoothing the :math:`\\beta` component.
-        Must be at least 2. The first ``window + 1`` values are ``np.nan``.
+        Must be at least 2. The first ``window`` values are ``np.nan``.
 
     Returns
     -------

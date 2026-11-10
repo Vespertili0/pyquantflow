@@ -34,6 +34,7 @@ class BaseModelEngine(ABC):
         X: pd.DataFrame | np.ndarray,
         y: pd.Series | np.ndarray,
         metric: Callable,
+        sample_weight: np.ndarray | None = None,
     ) -> dict[str, float]:
         """
         Validate the model on a hold-out set.
@@ -75,6 +76,7 @@ class ClassifierEngine(BaseModelEngine):
         metric: Callable = f1_score,
         metric_kwargs: dict | None = None,
         needs_proba: bool = False,
+        sample_weight: np.ndarray | None = None,
     ) -> dict[str, float]:
         """
         Computes the metric score on X, y.
@@ -91,7 +93,23 @@ class ClassifierEngine(BaseModelEngine):
         else:
             preds = model.predict(X)
 
-        score = metric(y, preds, **metric_kwargs)
+        score_kwargs = dict(metric_kwargs)
+        if sample_weight is not None:
+            try:
+                import inspect
+
+                sig = inspect.signature(metric)
+                if "sample_weight" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    score_kwargs["sample_weight"] = sample_weight
+                score = metric(y, preds, **score_kwargs)
+            except (TypeError, ValueError):
+                score = metric(y, preds, **metric_kwargs)
+        else:
+            score = metric(y, preds, **score_kwargs)
+
         return {metric.__name__: score}
 
     def register_mlflow_evaluation(
@@ -261,6 +279,10 @@ class ClassifierEngine(BaseModelEngine):
 
         # 4. Validate on Hold-out Test Set
         logger.info("Validating on hold-out test set...")
+        test_sample_weight = None
+        if weight_col and weight_col in X_test.columns:
+            test_sample_weight = X_test[weight_col].values
+
         validation_metrics = self.validate(
             self.best_estimator_,
             X_test[features],
@@ -268,6 +290,7 @@ class ClassifierEngine(BaseModelEngine):
             metric,
             metric_kwargs,
             needs_proba=needs_proba,
+            sample_weight=test_sample_weight,
         )
         logger.info(f"Validation Metrics: {validation_metrics}")
 

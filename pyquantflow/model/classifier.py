@@ -67,9 +67,35 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
         # Calculate Shannon Entropy: H = -sum(p * log(p))
         return entropy(probas, axis=1).reshape(-1, 1)
 
-    def fit(self, X, y, sample_weight=None):
-        from sklearn.model_selection import KFold
+    def _build_secondary_features(self, X, probas, proba_entropy, primary_preds):
+        """
+        Construct secondary feature matrix dynamically respecting the secondary model's
+        expected input dimension.
+        """
+        sec_features = X[self.secondary_features].values
+        n_sec = sec_features.shape[1]
+        expected_dim = getattr(self.secondary_model_, "n_features_in_", None)
 
+        if expected_dim is not None:
+            if expected_dim == n_sec + 1:
+                return np.hstack([sec_features, proba_entropy])
+            elif expected_dim == n_sec + 2:
+                return np.hstack(
+                    [sec_features, primary_preds.reshape(-1, 1), proba_entropy]
+                )
+            else:
+                return np.hstack(
+                    [sec_features, primary_preds.reshape(-1, 1), proba_entropy]
+                )
+
+        # If prefitted without n_features_in_, default to features + entropy for backward compatibility
+        if self.prefitted:
+            return np.hstack([sec_features, proba_entropy])
+
+        # Otherwise, pass directional signal alongside uncertainty metric
+        return np.hstack([sec_features, primary_preds.reshape(-1, 1), proba_entropy])
+
+    def fit(self, X, y, sample_weight=None):
         self.prefitted = False
         self.primary_model_ = clone(self.primary_model)
         self.secondary_model_ = clone(self.secondary_model)
@@ -89,9 +115,15 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
         sw = np.asarray(sample_weight) if sample_weight is not None else None
 
         if self.cv_generator is None:
-            cv = KFold(n_splits=5, shuffle=False)
+            from pyquantflow.model.cross_validation import PurgedKFoldCV
+
+            t1_arg = "t1" if "t1" in X.columns else None
+            cv = PurgedKFoldCV(n_splits=5, t1=t1_arg)
         elif isinstance(self.cv_generator, int):
-            cv = KFold(n_splits=self.cv_generator, shuffle=False)
+            from pyquantflow.model.cross_validation import PurgedKFoldCV
+
+            t1_arg = "t1" if "t1" in X.columns else None
+            cv = PurgedKFoldCV(n_splits=self.cv_generator, t1=t1_arg)
         else:
             cv = self.cv_generator
 
@@ -128,15 +160,58 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
                 X.iloc[val_idx][self.primary_features]
             )
 
-        # Causally fill any initial gaps with maximum uniform entropy ln(n_classes) — NEVER bfill!
+        # Causally fill any initial gaps with maximum uniform entropy ln(n_classes) — group by ticker if available
         if np.isnan(oof_entropy).any():
             n_classes = max(2, len(np.unique(np.asarray(y_primary))))
             max_entropy = float(np.log(n_classes))
-            oof_entropy = pd.DataFrame(oof_entropy).ffill().fillna(max_entropy).values
+            ent_df = pd.DataFrame(oof_entropy, index=X.index)
+            if isinstance(X.index, pd.MultiIndex) and "ticker" in X.index.names:
+                oof_entropy = (
+                    ent_df.groupby(level="ticker", group_keys=False)
+                    .ffill()
+                    .fillna(max_entropy)
+                    .values
+                )
+            elif "ticker" in X.columns:
+                oof_entropy = (
+                    ent_df.groupby(X["ticker"], group_keys=False)
+                    .ffill()
+                    .fillna(max_entropy)
+                    .values
+                )
+            else:
+                oof_entropy = ent_df.ffill().fillna(max_entropy).values
+
+        if np.isnan(oof_preds).any():
+            preds_df = pd.DataFrame(oof_preds, index=X.index)
+            if isinstance(X.index, pd.MultiIndex) and "ticker" in X.index.names:
+                oof_preds = (
+                    preds_df.groupby(level="ticker", group_keys=False)
+                    .ffill()
+                    .fillna(0)
+                    .values.ravel()
+                )
+            elif "ticker" in X.columns:
+                oof_preds = (
+                    preds_df.groupby(X["ticker"], group_keys=False)
+                    .ffill()
+                    .fillna(0)
+                    .values.ravel()
+                )
+            else:
+                oof_preds = preds_df.ffill().fillna(0).values.ravel()
 
         if y_secondary is None:
             y_prim_arr = np.asarray(y_primary).ravel()
-            y_secondary = (oof_preds == y_prim_arr).astype(int)
+            # In Triple Barrier labelling: 0 = SL (loss), 1 = timeout (non-actionable), 2 = TP (profit).
+            # Timeouts (label 1) and losses (label 0) must never be treated as actionable trade successes (y_secondary = 1).
+            y_secondary = np.zeros(len(y_prim_arr), dtype=int)
+            profit_mask = (
+                (y_prim_arr == 2)
+                | ((y_prim_arr > 1) & (oof_preds == y_prim_arr))
+                | ((y_prim_arr == -1) & (oof_preds == -1))
+            )
+            y_secondary[profit_mask & (oof_preds == y_prim_arr)] = 1
 
         # 2. Final Fits on all data
         if sw is not None:
@@ -146,7 +221,18 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
         else:
             self.primary_model_.fit(X[self.primary_features], y_primary)
 
-        X_secondary_train = np.hstack([X[self.secondary_features].values, oof_entropy])
+        X_secondary_train = np.hstack(
+            [X[self.secondary_features].values, oof_preds.reshape(-1, 1), oof_entropy]
+        )
+
+        if (
+            hasattr(self.secondary_model_, "strategy")
+            and getattr(self.secondary_model_, "strategy", None) == "constant"
+            and hasattr(self.secondary_model_, "constant")
+        ):
+            unique_sec = np.unique(y_secondary)
+            if self.secondary_model_.constant not in unique_sec:
+                self.secondary_model_.constant = unique_sec[0]
 
         if sw is not None:
             self.secondary_model_.fit(X_secondary_train, y_secondary, sample_weight=sw)
@@ -170,7 +256,8 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
         X_out = X.copy()
 
         # Primary outputs
-        X_out["primary_pred"] = self.primary_model_.predict(X[self.primary_features])
+        primary_preds = self.primary_model_.predict(X[self.primary_features])
+        X_out["primary_pred"] = primary_preds
         probas = self.primary_model_.predict_proba(X[self.primary_features])
         X_out["primary_proba"] = probas[:, self.proba_class_idx]
         if probas.shape[1] > 2:
@@ -179,36 +266,71 @@ class PrimarySecondaryClassifier(BaseQuantClassifier):
         X_out["primary_entropy"] = self._calculate_entropy(probas)
 
         # Prepare secondary inputs
-        X_secondary = np.hstack(
-            [
-                X[self.secondary_features].values,
-                X_out["primary_entropy"].values.reshape(-1, 1),
-            ]
+        X_secondary = self._build_secondary_features(
+            X, probas, X_out["primary_entropy"].values.reshape(-1, 1), primary_preds
         )
 
         # Secondary outputs
         sec_probas = self.secondary_model_.predict_proba(X_secondary)
-        X_out["secondary_proba"] = sec_probas[:, self.proba_class_idx]
+        if sec_probas.shape[1] > self.proba_class_idx:
+            X_out["secondary_proba"] = sec_probas[:, self.proba_class_idx]
+        else:
+            X_out["secondary_proba"] = sec_probas[:, -1]
         if sec_probas.shape[1] > 2:
             for i in range(sec_probas.shape[1]):
                 X_out[f"secondary_proba_{i}"] = sec_probas[:, i]
-        X_out["final_decision"] = self.secondary_model_.predict(X_secondary)
+        sec_preds = self.secondary_model_.predict(X_secondary)
+        X_out["final_decision"] = primary_preds * sec_preds
 
         return X_out
 
     def predict(self, X):
         # check_is_fitted(self)
+        primary_preds = self.primary_model_.predict(X[self.primary_features])
         probas = self.primary_model_.predict_proba(X[self.primary_features])
         proba_entropy = self._calculate_entropy(probas)
-        X_secondary = np.hstack([X[self.secondary_features].values, proba_entropy])
-        return self.secondary_model_.predict(X_secondary)
+        X_secondary = self._build_secondary_features(
+            X, probas, proba_entropy, primary_preds
+        )
+        sec_preds = self.secondary_model_.predict(X_secondary)
+        return primary_preds * sec_preds
 
     def predict_proba(self, X):
         # check_is_fitted(self)
+        primary_preds = self.primary_model_.predict(X[self.primary_features])
         probas = self.primary_model_.predict_proba(X[self.primary_features])
+        if probas.shape[1] < 2:
+            return probas
+
         proba_entropy = self._calculate_entropy(probas)
-        X_secondary = np.hstack([X[self.secondary_features].values, proba_entropy])
-        return self.secondary_model_.predict_proba(X_secondary)
+        X_secondary = self._build_secondary_features(
+            X, probas, proba_entropy, primary_preds
+        )
+        sec_probas = self.secondary_model_.predict_proba(X_secondary)
+
+        if sec_probas.ndim == 1:
+            sec_conf = sec_probas
+        elif sec_probas.shape[1] > self.proba_class_idx:
+            sec_conf = sec_probas[:, self.proba_class_idx]
+        else:
+            sec_conf = sec_probas[:, -1]
+
+        if probas.shape[1] == 2:
+            calibrated = probas.copy()
+            if self.proba_class_idx == 1:
+                calibrated[:, 1] = probas[:, 1] * sec_conf
+                calibrated[:, 0] = 1.0 - calibrated[:, 1]
+            else:
+                calibrated[:, 0] = probas[:, 0] * sec_conf
+                calibrated[:, 1] = 1.0 - calibrated[:, 0]
+            return calibrated
+        else:
+            calibrated = probas.copy()
+            if probas.shape[1] > self.proba_class_idx:
+                calibrated[:, self.proba_class_idx] *= sec_conf
+            row_sums = calibrated.sum(axis=1, keepdims=True)
+            row_sums[row_sums == 0] = 1.0
+            return calibrated / row_sums
 
 
 class IchimokuBaselineClassifier(BaseEstimator, ClassifierMixin):

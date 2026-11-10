@@ -74,7 +74,7 @@ class HyperparameterOptimiser:
         """
         metric_kwargs = metric_kwargs or {}
 
-        if t1_col is not None and hasattr(cv, "t1") and getattr(cv, "t1") is None:
+        if t1_col is not None and hasattr(cv, "t1") and cv.t1 is None:
             cv.t1 = t1_col
 
         # Define optuna objective function
@@ -133,7 +133,26 @@ class HyperparameterOptimiser:
                     preds = model.predict(X_val_features)
 
                 # Score
-                score = metric(y_val_fold, preds, **metric_kwargs)
+                score_kwargs = dict(metric_kwargs)
+                if weight_col and weight_col in X_val_fold.columns:
+                    val_sw = X_val_fold[weight_col].values
+                    try:
+                        import inspect
+
+                        sig = inspect.signature(metric)
+                        if "sample_weight" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        ):
+                            score_kwargs["sample_weight"] = val_sw
+                            score = metric(y_val_fold, preds, **score_kwargs)
+                        else:
+                            score = metric(y_val_fold, preds, **score_kwargs)
+                    except (TypeError, ValueError):
+                        score = metric(y_val_fold, preds, **metric_kwargs)
+                else:
+                    score = metric(y_val_fold, preds, **score_kwargs)
+
                 fold_scores.append(score)
 
                 # Report & Prune based on mean of current folds (or simply current fold)

@@ -8,6 +8,10 @@ def apply_triple_barrier(
     tp_mult: float,
     horizon: int,
     tp_col: pd.Series | None = None,
+    high_col: pd.Series | np.ndarray | None = None,
+    low_col: pd.Series | np.ndarray | None = None,
+    high: pd.Series | np.ndarray | None = None,
+    low: pd.Series | np.ndarray | None = None,
 ) -> pd.DataFrame:
     """
     prices: pd.Series of prices (Index must be Datetime)
@@ -15,12 +19,18 @@ def apply_triple_barrier(
     tp_mult: float, multiplier applied to distance between price and SL to compute TP
     horizon: int, number of bars before timeout
     tp_col: Optional[pd.Series] of take-profit levels (absolute price levels)
+    high_col, low_col (or high, low): Optional price extremes series/arrays for intrabar evaluation.
 
     Returns: pd.DataFrame with ['label', 't1', 'tbl_return']
              label: {0: SL hit, 1: timeout, 2: TP hit}
              t1: Datetime when the barrier was resolved
              tbl_return: Simple return between time t and t1
     """
+    if high_col is None and high is not None:
+        high_col = high
+    if low_col is None and low is not None:
+        low_col = low
+
     n = len(prices)
     prices_arr = prices.to_numpy(dtype=np.float64)
     sl_arr = sl_col.to_numpy(dtype=np.float64)
@@ -28,6 +38,24 @@ def apply_triple_barrier(
         tp_arr = tp_col.to_numpy(dtype=np.float64)
     else:
         tp_arr = prices_arr + tp_mult * (prices_arr - sl_arr)
+
+    if high_col is not None:
+        high_arr = (
+            high_col.to_numpy(dtype=np.float64)
+            if hasattr(high_col, "to_numpy")
+            else np.asarray(high_col, dtype=np.float64)
+        )
+    else:
+        high_arr = prices_arr
+
+    if low_col is not None:
+        low_arr = (
+            low_col.to_numpy(dtype=np.float64)
+            if hasattr(low_col, "to_numpy")
+            else np.asarray(low_col, dtype=np.float64)
+        )
+    else:
+        low_arr = prices_arr
 
     # 1. Build forward index matrix (offsets 0..horizon; mask offset 0 from barrier hits)
     max_h = horizon + 1
@@ -37,11 +65,12 @@ def apply_triple_barrier(
     valid_mask = offsets[None, :] <= (end_idx - np.arange(n))[:, None]
     idx_matrix = np.where(valid_mask, np.arange(n)[:, None] + offsets[None, :], -1)
 
-    forward_prices = np.where(idx_matrix >= 0, prices_arr[idx_matrix], np.nan)
+    forward_highs = np.where(idx_matrix >= 0, high_arr[idx_matrix], np.nan)
+    forward_lows = np.where(idx_matrix >= 0, low_arr[idx_matrix], np.nan)
 
     # 2. Find the EXACT index offset of the first hit (strictly forward: offset >= 1)
-    sl_mask = forward_prices <= sl_arr[:, None]
-    tp_mask = forward_prices >= tp_arr[:, None]
+    sl_mask = forward_lows <= sl_arr[:, None]
+    tp_mask = forward_highs >= tp_arr[:, None]
     sl_mask[:, 0] = False
     tp_mask[:, 0] = False
 

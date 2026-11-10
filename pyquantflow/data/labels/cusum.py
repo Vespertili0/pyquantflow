@@ -178,7 +178,8 @@ def _run_cusum_for_alphas(
     def _scan_one_alpha(alpha):
         threshold = alpha * vol_arr
         xs = (series_arr, threshold)
-        init_carry = (jnp.float32(0.0), jnp.float32(0.0))
+        dtype = series_arr.dtype
+        init_carry = (jnp.zeros((), dtype=dtype), jnp.zeros((), dtype=dtype))
         _, triggered = lax.scan(_cusum_scan_step, init_carry, xs)
         return triggered
 
@@ -268,10 +269,11 @@ def calibrate_cusum_alpha(
     # Generate alpha grid
     alphas = np.arange(alpha_min, alpha_max + alpha_step / 2.0, alpha_step)
 
-    # Convert to JAX arrays (float32 for XLA efficiency)
-    series_jax = jnp.array(series.values, dtype=jnp.float32)
-    vol_jax = jnp.array(vol.values, dtype=jnp.float32)
-    alphas_jax = jnp.array(alphas, dtype=jnp.float32)
+    # Convert to JAX arrays (preserve float64 if jax_enable_x64 is active)
+    dtype = jnp.float64 if getattr(jax.config, "jax_enable_x64", False) else jnp.float32
+    series_jax = jnp.array(series.values, dtype=dtype)
+    vol_jax = jnp.array(vol.values, dtype=dtype)
+    alphas_jax = jnp.array(alphas, dtype=dtype)
 
     # Vectorised CUSUM — shape: (num_alphas, N)
     event_mask_jax = _run_cusum_for_alphas(series_jax, vol_jax, alphas_jax)
@@ -308,7 +310,7 @@ def calibrate_cusum_alpha(
                 score = 0.0
             else:
                 weights = get_sample_weights(t1_slice)
-                score = float(weights.mean())
+                score = float(weights.sum())
 
         if score > best_score:
             best_score = score

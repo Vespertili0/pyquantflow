@@ -46,6 +46,9 @@ class PanelBuilder:
 
         multi_asset_train = multi_asset[datetime_vals < cutoff]
         multi_asset_test = multi_asset[datetime_vals >= cutoff]
+        if "t1" in multi_asset.columns:
+            t1_vals = pd.to_datetime(multi_asset_train["t1"], utc=True)
+            multi_asset_train = multi_asset_train[t1_vals.isna() | (t1_vals < cutoff)]
         return multi_asset_train, multi_asset_test
 
     def prepare(
@@ -400,10 +403,7 @@ class LabelPipeline:
         for tk in tickers:
             ticker_df = multi_asset.xs(tk, level="ticker")
             t1 = ticker_df["t1"]
-            if "tbl_return" in ticker_df.columns:
-                returns = ticker_df["tbl_return"].fillna(0.0)
-            else:
-                returns = ticker_df[price_col].pct_change().bfill().fillna(0.0)
+            returns = ticker_df[price_col].pct_change().fillna(0.0)
 
             weights = self.label_factory.generate_weights(t1, returns)
             weights.name = self.weight_col
@@ -444,7 +444,7 @@ class LabelPipeline:
         upper_cap = float(ref_scaled.quantile(0.99)) if len(ref_scaled) > 0 else 1.0
         upper_cap = max(upper_cap, 0.01)
         weights_concat[self.weight_col] = weights_concat[self.weight_col].clip(
-            lower=0.01, upper=upper_cap
+            lower=0.0, upper=upper_cap
         )
 
         if self.weight_col in multi_asset.columns:

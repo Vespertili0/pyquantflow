@@ -304,6 +304,33 @@ class TestCombinatorialPurgedKFoldTemporal(unittest.TestCase):
             test_times = set(self.panel.index[test_idx].get_level_values("datetime"))
             self.assertTrue(train_times.isdisjoint(test_times))
 
+    def test_combinatorial_purged_kfold_with_t1(self):
+        """CombinatorialPurgedKFold with t1 purges overlapping training samples."""
+        dates = pd.date_range("2020-01-01", periods=50, freq="B")
+        t1 = dates + pd.Timedelta(days=5)
+        df = pd.DataFrame({"feature": range(50), "t1": t1}, index=dates)
+        cv = CombinatorialPurgedKFold(n_splits=5, n_test_splits=2, t1="t1")
+        for train_idx, test_idx in cv.split(df):
+            train_t0 = dates[train_idx]
+            train_t1 = t1[train_idx]
+            # For each contiguous test block, verify no training sample overlaps its horizon
+            test_times = np.sort(dates[test_idx].unique())
+            # Group into contiguous blocks where step is 1 business day
+            diffs = pd.Series(test_times).diff()
+            split_points = np.where(diffs > pd.Timedelta(days=3))[0]
+            blocks = np.split(test_times, split_points)
+            for block in blocks:
+                if len(block) == 0:
+                    continue
+                block_mask = np.isin(dates, block)
+                block_min = block.min()
+                block_max_t1 = t1[block_mask].max()
+                overlap = (train_t0 <= block_max_t1) & (train_t1 >= block_min)
+                self.assertFalse(
+                    overlap.any(),
+                    "Training sample overlapped with active test block horizon in CombinatorialPurgedKFold",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

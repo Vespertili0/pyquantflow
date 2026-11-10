@@ -9,7 +9,11 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.subplots
-from scipy.stats import entropy as scipy_entropy
+
+try:
+    from scipy.integrate import trapezoid
+except ImportError:
+    from numpy import trapz as trapezoid
 from scipy.stats import gaussian_kde, wasserstein_distance
 
 from pyquantflow.data.features.fractional_differentiation import _adf_test_stat
@@ -45,7 +49,7 @@ def plot_downsampling_shift(
     DiagnosticResult
         Multi-subplot figure with KDE overlays and divergence scores.
     """
-    if divergence_metric not in ["kl", "wasserstein"]:
+    if divergence_metric not in ["kl", "wasserstein", "js"]:
         raise ValueError("divergence_metric must be 'kl' or 'wasserstein'")
 
     fig = plotly.subplots.make_subplots(
@@ -107,10 +111,51 @@ def plot_downsampling_shift(
             col=i + 1,
         )
 
-        if divergence_metric == "kl":
-            score = scipy_entropy(event_pdf + 1e-10, raw_pdf + 1e-10)
+        if divergence_metric in ["kl", "js"]:
+            # Evaluate continuous probability density functions over extended domain
+            # to prevent truncation of tail probability mass
+            sigma = max(
+                float(raw_vals.std()), float(event_vals.std()), 1e-6
+            )
+            support_min = (
+                min(float(raw_vals.min()), float(event_vals.min()))
+                - 3.5 * sigma
+            )
+            support_max = (
+                max(float(raw_vals.max()), float(event_vals.max()))
+                + 3.5 * sigma
+            )
+            eval_grid = np.linspace(
+                support_min, support_max, max(500, n_bins * 5)
+            )
+
+            dens_raw = raw_kde(eval_grid)
+            dens_event = event_kde(eval_grid)
+
+            # Ensure proper continuous probability measures: \int p(x) dx = 1
+            int_raw = trapezoid(dens_raw, eval_grid)
+            int_event = trapezoid(dens_event, eval_grid)
+            p_cont = dens_event / (int_event if int_event > 0 else 1.0)
+            q_cont = dens_raw / (int_raw if int_raw > 0 else 1.0)
+
+            eps = 1e-12
+            p_safe = np.maximum(p_cont, eps)
+            q_safe = np.maximum(q_cont, eps)
+
+            if divergence_metric == "kl":
+                # Continuous Kullback-Leibler divergence: \int p(x) * ln(p(x)/q(x)) dx
+                integrand = p_safe * np.log(p_safe / q_safe)
+                score = max(0.0, float(trapezoid(integrand, eval_grid)))
+            else:
+                # Jensen-Shannon divergence: 0.5 * KL(P || M) + 0.5 * KL(Q || M) where M = 0.5 * (P + Q)
+                m_safe = 0.5 * (p_safe + q_safe)
+                integrand = (
+                    0.5 * p_safe * np.log(p_safe / m_safe)
+                    + 0.5 * q_safe * np.log(q_safe / m_safe)
+                )
+                score = max(0.0, float(trapezoid(integrand, eval_grid)))
         else:
-            score = wasserstein_distance(event_vals, raw_vals)
+            score = float(wasserstein_distance(event_vals, raw_vals))
 
         divergence_scores[col] = float(score)
 
