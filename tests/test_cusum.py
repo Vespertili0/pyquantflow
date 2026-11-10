@@ -1,10 +1,12 @@
 import unittest
 
+from hypothesis import given, settings, strategies as st
 import numpy as np
 import pandas as pd
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.data.labels import calibrate_cusum_alpha, get_cusum_events
+from tests.strategies import ohlcv_series
 
 
 class TestCUSUMFilter(unittest.TestCase):
@@ -342,6 +344,68 @@ class TestAssetOrganiserDownsampling(unittest.TestCase):
         )
         with self.assertRaises(TypeError):
             organiser.downsample_to_events(12345)
+
+
+class TestCUSUMPropertyBased(unittest.TestCase):
+    """
+    Property-based testing for CUSUM filtering and alpha calibration invariants.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(df=ohlcv_series(min_bars=40, max_bars=80))
+    def test_cusum_event_ordering_property(self, df):
+        """
+        CUSUM Event Monotonicity & Containment Property:
+        For arbitrary price regimes, triggered events must be strictly increasing,
+        unique, and contained in the original timestamp index.
+        """
+        returns = df["Close"].pct_change()
+        events = get_cusum_events(returns, threshold=0.01)
+        self.assertTrue(events.is_monotonic_increasing)
+        self.assertTrue(events.is_unique)
+        self.assertTrue(set(events).issubset(set(df.index)))
+
+    @settings(max_examples=10, deadline=None)
+    @given(df=ohlcv_series(min_bars=60, max_bars=60))
+    def test_calibrate_cusum_alpha_budget_property(self, df):
+        """
+        CUSUM Alpha Calibration Property (Budget Objective):
+        Calibrated alpha must lie within the specified search bounds [alpha_min, alpha_max].
+        """
+        returns = df["Close"].pct_change().dropna()
+        alpha = calibrate_cusum_alpha(
+            returns,
+            target_events=8,
+            alpha_min=0.5,
+            alpha_max=2.5,
+            alpha_step=0.5,
+            objective="budget",
+        )
+        self.assertGreaterEqual(alpha, 0.5)
+        self.assertLessEqual(alpha, 2.5)
+
+    @settings(max_examples=10, deadline=None)
+    @given(df=ohlcv_series(min_bars=60, max_bars=60))
+    def test_calibrate_cusum_alpha_uniqueness_property(self, df):
+        """
+        CUSUM Alpha Calibration Property (Uniqueness Objective):
+        With valid event end-times (t1), calibrated alpha must lie within bounds
+        and successfully evaluate sample uniqueness.
+        """
+        returns = df["Close"].pct_change().dropna()
+        dates = returns.index
+        # Event resolutions shifted forward by 3 bars
+        t1 = pd.Series(dates[np.minimum(np.arange(len(dates)) + 3, len(dates) - 1)].values, index=dates)
+        alpha = calibrate_cusum_alpha(
+            returns,
+            t1=t1,
+            alpha_min=0.5,
+            alpha_max=2.5,
+            alpha_step=0.5,
+            objective="uniqueness",
+        )
+        self.assertGreaterEqual(alpha, 0.5)
+        self.assertLessEqual(alpha, 2.5)
 
 
 if __name__ == "__main__":

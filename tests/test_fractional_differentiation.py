@@ -1,9 +1,12 @@
 import os
+import sqlite3
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pyquantflow.data.database import DatabaseManager
 from pyquantflow.data.features.fractional_differentiation import (
@@ -12,6 +15,15 @@ from pyquantflow.data.features.fractional_differentiation import (
     adf_screened_ffd,
     frac_diff_ffd,
 )
+
+try:
+    from tests.strategies import ohlcv_series
+except ModuleNotFoundError:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from strategies import ohlcv_series
 
 
 class TestFractionalDifferentiation(unittest.TestCase):
@@ -30,7 +42,7 @@ class TestFractionalDifferentiation(unittest.TestCase):
                         self.ohlc_data = df
                         break
                 db_manager.conn.close()
-            except Exception:
+            except (sqlite3.Error, OSError):
                 pass
 
         if self.ohlc_data is None:
@@ -220,6 +232,70 @@ class TestFractionalDifferentiation(unittest.TestCase):
         result, d_star = adf_screened_ffd(series)
         self.assertIsInstance(result, pd.Series)
         self.assertGreaterEqual(d_star, 0.25)
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        ohlcv=ohlcv_series(min_bars=40, max_bars=80, regime="drift"),
+        lags=st.sampled_from([0, 1, 2, 3]),
+    )
+    def test_hypothesis_adf_exact_ols_equivalence(self, ohlcv, lags):
+        """
+        Property Test: Native Augmented Dickey-Fuller t-statistic must strictly match
+        the exact analytical OLS solution across any lag order p >= 0.
+        """
+        y = ohlcv["Close"].values
+        dy = np.diff(y)
+        if lags == 0:
+            Y_analytic = dy
+            X_analytic = np.column_stack([y[:-1], np.ones(len(Y_analytic))])
+        else:
+            Y_analytic = dy[lags:]
+            lagged_diffs = [
+                dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)
+            ]
+            X_analytic = np.column_stack(
+                [y[lags:-1], np.ones(len(Y_analytic))] + lagged_diffs
+            )
+
+        beta_analytic, _, _, _ = np.linalg.lstsq(X_analytic, Y_analytic, rcond=None)
+        dof_analytic = len(Y_analytic) - X_analytic.shape[1]
+        residuals_analytic = Y_analytic - X_analytic @ beta_analytic
+        mse_analytic = np.sum(residuals_analytic**2) / dof_analytic
+        cov_analytic = mse_analytic * np.linalg.inv(X_analytic.T @ X_analytic)
+        t_stat_analytic = float(beta_analytic[0] / np.sqrt(cov_analytic[0, 0]))
+
+        native_t_stat = _adf_test_stat(ohlcv["Close"], lags=lags)
+        self.assertFalse(np.isnan(native_t_stat))
+        np.testing.assert_allclose(native_t_stat, t_stat_analytic, atol=1e-4)
+
+    @settings(max_examples=10, deadline=None)
+    @given(
+        ohlcv=ohlcv_series(min_bars=30, max_bars=60, regime="flatline"),
+        lags=st.sampled_from([0, 1, 2]),
+    )
+    def test_hypothesis_adf_zero_dispersion_returns_nan(self, ohlcv, lags):
+        """
+        Property Test: Under completely flatline series, design matrix X is rank-deficient
+        or singular, and _adf_test_stat must cleanly return NaN without exception.
+        """
+        t_stat = _adf_test_stat(ohlcv["Close"], lags=lags)
+        self.assertTrue(np.isnan(t_stat))
+
+    @settings(max_examples=15, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=30, max_bars=60))
+    def test_hypothesis_frac_diff_first_difference(self, ohlcv):
+        """
+        Property Test: Fractional differentiation with d=1.0 must be mathematically
+        equivalent to standard first differencing with NaN at index 0.
+        """
+        series = ohlcv["Close"]
+        result = frac_diff_ffd(series, d=1.0, thres=1e-4)
+        expected = series.diff()
+
+        self.assertTrue(np.isnan(result.iloc[0]))
+        np.testing.assert_array_almost_equal(
+            result.iloc[1:].values, expected.iloc[1:].values
+        )
 
 
 if __name__ == "__main__":

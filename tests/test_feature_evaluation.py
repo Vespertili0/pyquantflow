@@ -1,6 +1,8 @@
 import unittest
 from unittest.mock import patch
 
+from hypothesis import given, settings
+from hypothesis import strategies as st
 import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
@@ -16,6 +18,7 @@ from pyquantflow.model.feature_evaluation import (
     _adf_p_value,
     _adf_test_stat,
 )
+from tests.strategies import multi_asset_panel
 
 
 class TestFeatureEvaluation(unittest.TestCase):
@@ -314,6 +317,15 @@ class TestFeatureEvaluation(unittest.TestCase):
         self.assertFalse(mda_df["mda_mean"].isna().all())
 
     def test_feature_evaluator_gate1_pruning(self):
+        """
+        Gate 1 Memory Screening Invariant Reconciliation:
+        Gate 1 screens features based on two-sided autocorrelation magnitude (|ACF1| > tau).
+        Under finite samples (N=100), white noise has standard error 1/sqrt(N) = 0.10,
+        yielding empirical ACF1 = -0.122 after FFD and rolling standardisation.
+        Under the legacy one-sided check (ACF1 > 0.10), negative ACF1 was pruned regardless of magnitude.
+        With two-sided screening (|ACF1| > tau), threshold tau is set to 0.15 to separate
+        persistent AR(1) memory (|ACF1| ≈ 0.80) from finite-sample white noise fluctuations.
+        """
         idx = pd.MultiIndex.from_product(
             [pd.date_range("2020-01-01", periods=100), ["AAPL"]],
             names=["datetime", "ticker"],
@@ -336,7 +348,7 @@ class TestFeatureEvaluation(unittest.TestCase):
         evaluator = FeatureEvaluator(
             features=["ar1_feat", "white_noise"],
             target_col="target",
-            memory_threshold=0.10,
+            memory_threshold=0.15,
             significance_level=0.05,
         )
 
@@ -762,6 +774,165 @@ class TestFeatureEvaluation(unittest.TestCase):
             all_feature_names,
             "'volume' (raw feature) must appear in importance_df.",
         )
+
+    def test_feature_evaluator_two_sided_memory_screening(self):
+        """
+        Verify two-sided Gate 1 memory screening:
+        Features with either strong positive momentum (ACF1 > 0) or strong
+        mean-reverting memory (ACF1 < 0) must survive, while zero-variance/constant
+        features with undefined autocorrelation must be strictly pruned.
+        """
+        n_samples = 100
+        dates = pd.date_range("2020-01-01", periods=n_samples)
+        rng = np.random.default_rng(42)
+
+        ar_neg = np.zeros(n_samples)
+        ar_pos = np.zeros(n_samples)
+        for t in range(1, n_samples):
+            ar_neg[t] = -0.75 * ar_neg[t - 1] + rng.normal(0, 1)
+            ar_pos[t] = 0.75 * ar_pos[t - 1] + rng.normal(0, 1)
+
+        df = pd.DataFrame(
+            {
+                "mean_reverting": ar_neg,
+                "momentum": ar_pos,
+                "zero_info_const": [55.0] * n_samples,
+                "target": rng.integers(0, 2, size=n_samples),
+            },
+            index=dates,
+        )
+
+        evaluator = FeatureEvaluator(
+            features=["mean_reverting", "momentum", "zero_info_const"],
+            target_col="target",
+            memory_threshold=0.10,
+        )
+        df_trans = evaluator.fit_transform_features(df)
+
+        self.assertIn("mean_reverting", evaluator.features)
+        self.assertIn("momentum", evaluator.features)
+        self.assertNotIn("zero_info_const", evaluator.features)
+        self.assertIn("mean_reverting", df_trans.columns)
+        self.assertIn("momentum", df_trans.columns)
+        self.assertNotIn("zero_info_const", df_trans.columns)
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        phi=st.sampled_from([-0.85, -0.65, 0.65, 0.85]),
+        memory_threshold=st.sampled_from([0.05, 0.10, 0.20]),
+        n_periods=st.sampled_from([120, 150]),
+    )
+    def test_property_gate1_two_sided_magnitude_invariance(
+        self, phi, memory_threshold, n_periods
+    ):
+        """
+        Hypothesis Property: Two-Sided Memory Screening Magnitude Invariance.
+        Features whose autocorrelation magnitude satisfies |ACF1| > tau must survive Gate 1
+        regardless of whether the autocorrelation sign is positive or negative.
+        Constant features with undefined autocorrelation must always be pruned.
+        """
+        dates = pd.date_range("2020-01-01", periods=n_periods)
+        rng = np.random.default_rng(12345)
+
+        ar_series = np.zeros(n_periods)
+        for t in range(1, n_periods):
+            ar_series[t] = phi * ar_series[t - 1] + rng.normal(0, 1)
+
+        df = pd.DataFrame(
+            {
+                "ar_feat": ar_series,
+                "const_feat": [42.0] * n_periods,
+                "target": rng.integers(0, 2, size=n_periods),
+            },
+            index=dates,
+        )
+
+        evaluator = FeatureEvaluator(
+            features=["ar_feat", "const_feat"],
+            target_col="target",
+            memory_threshold=memory_threshold,
+        )
+        evaluator.stationary_transformer.ffd_thres = 1e-2
+        evaluator.stationary_transformer.rolling_z_window = 10
+        df_trans = evaluator.fit_transform_features(df)
+
+        self.assertIn("ar_feat", evaluator.features)
+        self.assertNotIn("const_feat", evaluator.features)
+        self.assertIn("ar_feat", df_trans.columns)
+        self.assertNotIn("const_feat", df_trans.columns)
+
+    @settings(max_examples=10, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=40, max_bars=60, tickers=("AAA", "BBB")))
+    def test_property_longitudinal_permutation_entity_isolation_and_sample_weighting(
+        self, panel
+    ):
+        """
+        Hypothesis Property: Longitudinal Entity Preservation & Validation Sample Weighting.
+        1. When evaluating importance on multi-asset panels, feature permutations
+           must preserve longitudinal entity structure (permuting within each ticker entity).
+        2. When weight_col is supplied, validation sample weights must be forwarded to the metric.
+        """
+        rng = np.random.default_rng(42)
+        n_rows = len(panel)
+        panel_df = panel.copy()
+        panel_df["target"] = rng.integers(0, 2, size=n_rows)
+        panel_df["weight"] = rng.uniform(0.5, 2.0, size=n_rows)
+
+        weights_received = []
+
+        def custom_metric(y_true, y_pred, sample_weight=None):
+            weights_received.append(sample_weight is not None)
+            return float(accuracy_score(y_true, y_pred, sample_weight=sample_weight))
+
+        evaluator = FeatureEvaluator(
+            features=["Open"],
+            raw_features=["Volume"],
+            target_col="target",
+            weight_col="weight",
+            cv=KFold(n_splits=2),
+            memory_threshold=-1.0,
+        )
+
+        df_trans = evaluator.fit_transform_features(panel_df).fillna(0)
+        results = evaluator.evaluate_importance(
+            df_trans,
+            estimator=DecisionTreeClassifier(max_depth=3, random_state=42),
+            metric=custom_metric,
+            greater_is_better=True,
+            needs_proba=False,
+            balance_classes=False,
+        )
+
+        self.assertTrue(len(results) > 0)
+        self.assertTrue(
+            any(weights_received),
+            "Validation sample weights must be received by metric during SFI/MDA evaluation.",
+        )
+        for regime_dict in results.values():
+            self.assertIn("MDA", regime_dict)
+            self.assertIn("SFI", regime_dict)
+            mda_df = regime_dict["MDA"]
+            self.assertFalse(mda_df.empty)
+            self.assertFalse(mda_df["mda_mean"].isna().all())
+
+    @settings(max_examples=10, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=35, max_bars=50, tickers=("AAA", "BBB")))
+    def test_property_stationary_transformer_multi_asset_consistency(self, panel):
+        """
+        Hypothesis Property: StationaryTransformer Multi-Asset Shape and Index Consistency.
+        Transforms multi-asset panels while strictly preserving MultiIndex levels,
+        feature dimensionality, and computing optimal d_ parameters per feature.
+        """
+        transformer = StationaryTransformer(d_grid=np.array([0.0, 0.5, 1.0]))
+        X = panel[["Open", "Close"]]
+        transformer.fit(X)
+        X_trans = transformer.transform(X)
+
+        self.assertEqual(X_trans.shape, X.shape)
+        self.assertTrue(isinstance(X_trans.index, pd.MultiIndex))
+        self.assertEqual(list(X_trans.index.names), ["datetime", "ticker"])
+        self.assertIn("Open", transformer.optimal_d_)
+        self.assertIn("Close", transformer.optimal_d_)
 
 
 if __name__ == "__main__":

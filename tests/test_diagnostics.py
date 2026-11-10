@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.data.features.fractional_differentiation import frac_diff_ffd
@@ -28,6 +30,7 @@ from pyquantflow.diagnostics import (
 from pyquantflow.model.classifier import PrimarySecondaryClassifier
 from pyquantflow.model.cross_validation import CombinatorialPurgedKFold, PurgedKFoldCV
 from pyquantflow.model.feature_evaluation import FeatureEvaluator, StationaryTransformer
+from tests.strategies import multi_asset_panel, ohlcv_series
 
 # ==============================================================================
 # Synthetic Data Fixtures
@@ -944,6 +947,69 @@ class TestAccessorsCoverage(unittest.TestCase):
         gt = GSADFTransformer()
         gt.plot_sadf_regimes(pd.Series([1]), pd.Series([1]))
         mock_plot.assert_called_once()
+
+
+class TestDiagnosticsProperties(unittest.TestCase):
+    """Property-based verification of diagnostic event scaling and calendar consistency."""
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        df=ohlcv_series(min_bars=40, max_bars=100),
+        sample_frac=st.floats(min_value=0.1, max_value=0.5),
+    )
+    def test_property_cusum_event_density_calendar_scaling(self, df, sample_frac):
+        """
+        Verify that plot_cusum_events calculates event_density using exact calendar year
+        scaling: n_events / ((df.index[-1] - df.index[0]).days / 365.25).
+        """
+        n_events = max(1, int(len(df) * sample_frac))
+        step = max(1, len(df) // n_events)
+        events = df.index[::step][:n_events]
+
+        res = plot_cusum_events(df, events=events)
+        self.assertEqual(res.metadata["n_events"], len(events))
+
+        calendar_days = (df.index[-1] - df.index[0]).days
+        if calendar_days > 0:
+            expected_density = len(events) / (calendar_days / 365.25)
+            self.assertAlmostEqual(
+                res.metadata["event_density"], expected_density, places=4
+            )
+        else:
+            self.assertEqual(res.metadata["event_density"], 0.0)
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        panel=multi_asset_panel(tickers=("AAA", "BBB"), min_bars=40, max_bars=80),
+    )
+    def test_property_multi_asset_event_density_calendar_scaling(self, panel):
+        """
+        Verify that plot_multi_asset_events calculates multi-asset event density using
+        aggregated calendar year duration (days / 365.25) across tickers.
+        """
+        tickers = ["AAA", "BBB"]
+        events_map = {}
+        total_events = 0
+        total_calendar_years = 0.0
+
+        for tk in tickers:
+            df_tk = panel.xs(tk, level="ticker")
+            sub_events = df_tk.index[::4]
+            events_map[tk] = sub_events
+            total_events += len(sub_events)
+            if len(df_tk) > 1:
+                total_calendar_years += (df_tk.index[-1] - df_tk.index[0]).days / 365.25
+
+        res = plot_multi_asset_events(panel, tickers=tickers, events_map=events_map)
+        self.assertEqual(res.metadata["n_events"], total_events)
+
+        if total_calendar_years > 0:
+            expected_density = total_events / total_calendar_years
+            self.assertAlmostEqual(
+                res.metadata["event_density"], expected_density, places=4
+            )
+        else:
+            self.assertEqual(res.metadata["event_density"], 0.0)
 
 
 if __name__ == "__main__":

@@ -49,12 +49,20 @@ def get_sample_weights(
         bars = np.sort(b_idx.unique().values)
         # Use half-open interval (t0, t1] on discrete timeline
         start_idx = np.searchsorted(bars, t1.index.values, side="right")
+        end_idx = np.searchsorted(bars, t1.values, side="right")
+        # Ensure instantaneous single-bar events (t0 == t1) or sub-bar intervals
+        # retain a non-zero 1-bar lifespan [s, s+1) on the discrete bar timeline
+        instantaneous_mask = end_idx <= start_idx
+        if np.any(instantaneous_mask):
+            start_idx = np.where(
+                instantaneous_mask, np.maximum(0, start_idx - 1), start_idx
+            )
+            end_idx = np.where(instantaneous_mask, start_idx + 1, end_idx)
     else:
         # Combine event start and end times to form the finest available timeline
         bars = np.unique(np.concatenate([t1.index.values, t1.values]))
         start_idx = np.searchsorted(bars, t1.index.values, side="left")
-
-    end_idx = np.searchsorted(bars, t1.values, side="right")
+        end_idx = np.searchsorted(bars, t1.values, side="right")
 
     # 2. Fast Concurrency (c_t) via Difference Array
     # Add +1 when an event starts, -1 when it ends
@@ -77,12 +85,13 @@ def get_sample_weights(
     u_i = np.zeros(len(t1))
     for i, (s, e) in enumerate(zip(start_idx, end_idx)):
         e_clipped = min(e, len(bars))
-        count = e_clipped - s
-        if count > 0:
+        count = max(1, e_clipped - s)
+        if e_clipped > s:
             # Sum of point uniqueness in range [s, e_clipped) divided by lifespan
             u_i[i] = (cum_u[e_clipped] - cum_u[s]) / count
         else:
-            u_i[i] = 0.0
+            idx = min(s, len(point_uniqueness) - 1)
+            u_i[i] = point_uniqueness[idx] if idx >= 0 else 1.0
 
     # 5. Combine with Returns (Optional but highly recommended)
     # At this point t1.index is timezone-naive (UTC nanoseconds stripped of tz info),
@@ -96,10 +105,13 @@ def get_sample_weights(
 
         abs_rets = returns_naive.reindex(t1.index).abs()
         # Fill missing return on initial bar with median absolute return (or 1.0) so events are not dropped
-        fallback_ret = float(abs_rets.median()) if abs_rets.notna().any() else 1.0
+        valid_rets = abs_rets[abs_rets > 1e-7]
+        fallback_ret = float(valid_rets.median()) if len(valid_rets) > 0 else 1.0
         if np.isnan(fallback_ret) or fallback_ret <= 0.0:
             fallback_ret = 1.0
         abs_rets = abs_rets.fillna(fallback_ret)
+        if len(abs_rets) > 0 and (np.isnan(abs_rets.iloc[0]) or abs_rets.iloc[0] <= 1e-7):
+            abs_rets.iloc[0] = fallback_ret
         weights = weights * np.maximum(abs_rets, 1e-8)
 
     # Always return with a UTC-localised index, regardless of the caller's input timezone.

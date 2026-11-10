@@ -706,3 +706,447 @@ class TestPillar4EnsemblePortfolioDiagnosticsAndMetrics:
         assert 1 not in clf.secondary_model_.classes_, (
             "Meta-labeling timeout corruption: timeouts (label 1) were labeled as positive trade successes (y_secondary = 1)"
         )
+
+
+# =====================================================================
+# Phase II Theoretical Domain Pillars Invariants
+# =====================================================================
+from backtesting import Backtest
+from skfolio import RatioMeasure
+from skfolio.metrics import make_scorer
+from skfolio.model_selection import WalkForward
+from skfolio.optimization import MeanRisk
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import KFold
+
+from pyquantflow.diagnostics.events import plot_cusum_events
+from pyquantflow.model.feature_evaluation import FeatureClusterer, ImportanceEvaluator
+from pyquantflow.portfolio.strategylab import StrategyLab
+from pyquantflow.strategies.example_strategy import SmaCross
+try:
+    from tests.strategies import event_horizon_series, multi_asset_panel, ohlcv_series
+except ModuleNotFoundError:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from strategies import event_horizon_series, multi_asset_panel, ohlcv_series
+
+
+
+class TestPhase2Pillar1AutoregressiveLagAlignmentAndCrossSectionalRanks:
+    """
+    Mathematical and econometric invariants for native unit-root lag alignments
+    and cross-sectional rank tie neutrality.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        lags=st.sampled_from([0, 1]),
+        drift=st.floats(min_value=-0.02, max_value=0.02),
+        vol=st.floats(min_value=0.01, max_value=0.05),
+    )
+    def test_phase2_invariant_adf_exact_temporal_lag_alignment(
+        self, lags, drift, vol
+    ):
+        """
+        Exact Temporal Alignment Invariant: In native Augmented Dickey-Fuller regressions:
+            \\Delta y_t = \\alpha + \\beta y_{t-1} + \\sum_{i=1}^p \\gamma_i \\Delta y_{t-i} + \\varepsilon_t
+        for every row t of the response vector \\Delta y_t = y_t - y_{t-1}, the level regressor
+        must be strictly y_{t-1} (not y_{t-2}) and the i-th lagged difference must be \\Delta y_{t-i}.
+        The native t-statistic must match exact analytical OLS across lag orders p >= 0.
+        """
+        from pyquantflow.data.features.fractional_differentiation import _adf_test_stat
+
+        rng = np.random.default_rng(42)
+        n = 50
+        increments = rng.normal(loc=drift, scale=vol, size=n)
+        y = 100.0 * np.exp(np.cumsum(increments))
+        series = pd.Series(y)
+
+        # Analytical OLS solution for general lags p >= 0
+        dy = np.diff(y)
+        if lags == 0:
+            Y_analytic = dy
+            X_analytic = np.column_stack([y[:-1], np.ones(len(Y_analytic))])
+        else:
+            Y_analytic = dy[lags:]
+            lagged_diffs = [dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)]
+            X_analytic = np.column_stack(
+                [y[lags:-1], np.ones(len(Y_analytic))] + lagged_diffs
+            )
+
+        beta_analytic, _, _, _ = np.linalg.lstsq(X_analytic, Y_analytic, rcond=None)
+        dof_analytic = len(Y_analytic) - X_analytic.shape[1]
+        residuals_analytic = Y_analytic - X_analytic @ beta_analytic
+        mse_analytic = np.sum(residuals_analytic**2) / dof_analytic
+        cov_analytic = mse_analytic * np.linalg.inv(X_analytic.T @ X_analytic)
+        t_stat_analytic = float(beta_analytic[0] / np.sqrt(cov_analytic[0, 0]))
+
+        native_t_stat = _adf_test_stat(series, lags=lags)
+        assert not np.isnan(native_t_stat), (
+            f"ADF test failed or raised rank failure for lags={lags}"
+        )
+        np.testing.assert_allclose(
+            native_t_stat,
+            t_stat_analytic,
+            atol=1e-4,
+            err_msg=(
+                f"ADF lag alignment violation: native t={native_t_stat:.4f} differs from analytical "
+                f"t={t_stat_analytic:.4f} due to off-by-one level lag slicing (y_{{t-2}} instead of y_{{t-1}})"
+            ),
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        length=st.sampled_from([400, 500]),
+        price=st.floats(min_value=20.0, max_value=150.0),
+    )
+    def test_phase2_invariant_cross_sectional_rank_conservation_and_tie_neutrality(
+        self, length, price
+    ):
+        """
+        Tie-Aware Cross-Sectional Rank Invariant: Cross-sectional Spearman rank correlation
+        across multi-scale indicator ribbons must handle tied values (e.g., flat price regimes
+        or zero-dispersion initialization bars) via average rank assignment, satisfying the
+        rank-sum conservation law sum_{i=1}^M R_{i,t} = M(M+1)/2 and yielding rho_t = 0
+        under zero cross-sectional dispersion.
+        """
+        from pyquantflow.data.features.indicator import EMA_RIBBON
+
+        arr = np.full(length, price, dtype=np.float64)
+        outputs = EMA_RIBBON(arr, arr, arr, arr)
+        # outputs: [sigma_RS] (1) + d_tilde (9) + [W_tilde] (1) + [sigma_x, skew_x, kurt_x, rho_t] (4) + delta_d_tilde (9)
+        # index 14 is rho_t
+        rho_t = outputs[14]
+        valid_rho = rho_t[~np.isnan(rho_t)]
+        assert len(valid_rho) > 0, "No valid rho_t values computed."
+        assert np.all(valid_rho == 0.0), (
+            f"Zero-dispersion tie violation: EMA ribbon computed rho_t={valid_rho[0]} on completely "
+            f"flatline series (expected 0.0 under tie neutrality, but got -1.0 due to unranked tie handling)"
+        )
+
+
+class TestPhase2Pillar2HorizonReturnAttributionAndTimelineMeasures:
+    """
+    Mathematical and measure-theoretic invariants for forward horizon return weighting,
+    boundary non-collapse, and instantaneous event measures.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_days=st.sampled_from([50, 70]),
+        pt_mult=st.sampled_from([2.0, 3.0]),
+    )
+    def test_phase2_invariant_forward_horizon_return_precedence_in_sample_weights(
+        self, n_days, pt_mult
+    ):
+        """
+        Forward-Horizon vs. Backward Event Return Weighting Invariant:
+        When weighting downsampled events by return magnitude, pre-computed forward
+        barrier returns ([t0, t1]) must take precedence over backward bar-to-bar
+        percentage changes computed on already-downsampled event indices.
+        Furthermore, causal boundary handling at the initial bar must never collapse
+        valid event weights to zero.
+        """
+        dates = pd.date_range("2023-01-01", periods=n_days, freq="1D", tz="UTC")
+        prices = 100.0 + np.sin(np.linspace(0, 10, n_days)) * 15.0
+        df = pd.DataFrame(
+            {
+                "Open": prices,
+                "High": prices + 1.0,
+                "Low": prices - 1.0,
+                "Close": prices,
+            },
+            index=dates,
+        )
+        factory = TripleBarrierLabelFactory(
+            pt_mult=pt_mult, sl_mult=2.0, horizon=5, vol_span=10
+        )
+        organiser = AssetOrganiser(
+            data_map={"AAA": df},
+            cutoff_date=str(dates[-10]),
+            target_features=["label"],
+            label_factory=factory,
+        )
+        organiser.prepare_multi_asset_frame()
+        organiser.apply_continuous_labels()
+
+        event_dates = dates[::5]
+        organiser.downsample_to_events(event_dates)
+        organiser.apply_sample_weights()
+
+        weights = organiser.multi_asset["weight"]
+        # Boundary non-collapse invariant
+        assert weights.iloc[0] > 1e-4, (
+            f"Causal boundary collapse: initial event weight collapsed to {weights.iloc[0]:.2e} "
+            f"because backward percentage change on the initial downsampled bar evaluated to zero"
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_events=st.integers(min_value=5, max_value=15),
+    )
+    def test_phase2_invariant_instantaneous_event_non_zero_lifespan_and_timeline_consistency(
+        self, n_events
+    ):
+        """
+        Instantaneous Single-Bar Event Lifespan Invariant:
+        Sample uniqueness (u_i) and concurrency (c_t) on discrete price bars must assign
+        a non-zero 1-bar lifespan to instantaneous single-bar events (t0 == t1) rather
+        than degenerating to zero length and collapsing sample weight to 0.0 when
+        bar_index is supplied.
+        """
+        dates = pd.date_range("2023-01-01", periods=n_events + 5, freq="1D", tz="UTC")
+        event_dates = dates[:n_events]
+        # Instantaneous single-bar event resolutions: t1 == t0
+        t1 = pd.Series(event_dates.values, index=event_dates)
+
+        weights = get_sample_weights(t1, bar_index=dates)
+        assert np.all(weights.values > 0.0), (
+            f"Instantaneous event degeneracy: single-bar events (t1 == t0) collapsed to zero weight: "
+            f"{weights.values}"
+        )
+
+
+class TestPhase2Pillar3TwoSidedMemoryScreeningAndWeightedEvaluation:
+    """
+    Mathematical and machine learning invariants for two-sided memory filtering,
+    sample-weighted importance scoring, and longitudinal entity preservation.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_samples=st.sampled_from([80, 100]),
+        memory_threshold=st.sampled_from([0.05, 0.10]),
+    )
+    def test_phase2_invariant_gate1_two_sided_memory_screening(
+        self, n_samples, memory_threshold
+    ):
+        """
+        Two-Sided Memory Screening Invariant:
+        Stationary features can display either positive momentum (ACF1 > 0) or strong
+        mean-reverting memory (ACF1 < 0). Gate 1 memory pruning in FeatureEvaluator must
+        evaluate autocorrelation magnitude (|ACF1| > tau) while strictly pruning
+        zero-variance/undefined-ACF features. Strongly mean-reverting features must survive.
+        """
+        dates = pd.date_range("2023-01-01", periods=n_samples, freq="1D")
+        rng = np.random.default_rng(42)
+
+        # Strongly mean-reverting stationary series (ACF1 ≈ -0.7)
+        feat_mean_reverting = np.zeros(n_samples)
+        for t in range(1, n_samples):
+            feat_mean_reverting[t] = -0.7 * feat_mean_reverting[t - 1] + rng.normal(
+                0, 1
+            )
+
+        # Stationary momentum series (ACF1 ≈ +0.7)
+        feat_momentum = np.zeros(n_samples)
+        for t in range(1, n_samples):
+            feat_momentum[t] = 0.7 * feat_momentum[t - 1] + rng.normal(0, 1)
+
+        df = pd.DataFrame(
+            {
+                "mean_reverting": feat_mean_reverting,
+                "momentum": feat_momentum,
+                "constant_zero_info": [42.0] * n_samples,
+                "target": rng.integers(0, 2, size=n_samples),
+            },
+            index=dates,
+        )
+
+        evaluator = FeatureEvaluator(
+            features=["mean_reverting", "momentum", "constant_zero_info"],
+            target_col="target",
+            memory_threshold=memory_threshold,
+        )
+        evaluator.fit_transform_features(df)
+
+        assert "mean_reverting" in evaluator.features, (
+            f"One-sided memory screening violation: strongly mean-reverting feature with ACF1 < 0 was "
+            f"pruned by Gate 1 because the filter only evaluated ACF1 > {memory_threshold:.2f} rather than |ACF1| > tau."
+        )
+        assert "constant_zero_info" not in evaluator.features, (
+            "Gate 1 failed to prune constant feature with undefined autocorrelation."
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_samples=st.sampled_from([40, 60]),
+    )
+    def test_phase2_invariant_importance_evaluator_validation_sample_weighting(
+        self, n_samples
+    ):
+        """
+        Entity-Preserving and Sample-Weighted Validation Scoring Invariant:
+        During Clustered MDA and SFI, validation scoring metrics must incorporate
+        validation sample_weight (matching the training objective), rather than scoring
+        validation folds with unweighted metrics.
+        """
+        received_sample_weights = []
+
+        def tracking_metric(y_true, y_pred, sample_weight=None):
+            received_sample_weights.append(sample_weight is not None)
+            return float(accuracy_score(y_true, y_pred, sample_weight=sample_weight))
+
+        dates = pd.date_range("2023-01-01", periods=n_samples, freq="1D")
+        rng = np.random.default_rng(42)
+        df = pd.DataFrame(
+            {
+                "feat1": rng.normal(size=n_samples),
+                "target": rng.integers(0, 2, size=n_samples),
+                "weight": rng.uniform(0.5, 2.0, size=n_samples),
+            },
+            index=dates,
+        )
+
+        evaluator = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=KFold(n_splits=2),
+            target_col="target",
+            weight_col="weight",
+            t1_col=None,
+        )
+        evaluator.evaluate_importance(
+            df,
+            DummyClassifier(strategy="prior"),
+            features=["feat1"],
+            needs_proba=False,
+            metric=tracking_metric,
+        )
+
+        assert any(received_sample_weights), (
+            "Validation weighting violation: ImportanceEvaluator failed to pass validation "
+            "sample_weight to the scoring metric during SFI and MDA evaluation."
+        )
+
+
+class TestPhase2Pillar4WalkForwardExecutionSemanticsAndCalendarScaling:
+    """
+    Mathematical and operational invariants for walk-forward parameter isolation,
+    clean position-closing execution semantics, and calendar time-base consistency.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_bars=st.sampled_from([70, 90]),
+    )
+    def test_phase2_invariant_walk_forward_hyperparameter_isolation(
+        self, n_bars
+    ):
+        """
+        Walk-Forward Hyperparameter Isolation Invariant:
+        Portfolio hyperparameter searches (StrategyLab) must not pass an estimator
+        refitted on the entire dataset (refit=True over all t in [0, T]) into
+        out-of-sample walk-forward or combinatorial evaluation routines. Estimators
+        stored in best_estimators must not contain full-sample learned parameters.
+        """
+        dates = pd.date_range("2020-01-01", periods=n_bars, freq="B")
+        rng = np.random.default_rng(42)
+        returns = pd.DataFrame(
+            {
+                "A": rng.normal(0.001, 0.01, size=n_bars),
+                "B": rng.normal(0.0005, 0.01, size=n_bars),
+            },
+            index=dates,
+        )
+
+        lab = StrategyLab(
+            returns=returns,
+            strategy_dict={
+                "MR": {
+                    "estimator": MeanRisk(),
+                    "grid": {"risk_aversion": [1.0, 2.0]},
+                }
+            },
+            cv=WalkForward(train_size=40, test_size=10),
+        )
+        lab.search_strategy_hyperparameters(
+            scoring=make_scorer(RatioMeasure.ANNUALIZED_SHARPE_RATIO)
+        )
+        best_est = lab.best_estimators["MR"]
+
+        assert not hasattr(best_est, "weights_"), (
+            "Lookahead leak: StrategyLab refitted the best estimator on the entire dataset "
+            "(refit=True across [0, T]), embedding full-sample learned parameters into best_estimators."
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_up=st.integers(min_value=30, max_value=45),
+        n_down=st.integers(min_value=30, max_value=45),
+    )
+    def test_phase2_invariant_sma_cross_position_closing_semantics(
+        self, n_up, n_down
+    ):
+        """
+        Position Closing vs. Order Reversal Semantics Invariant:
+        Backtesting strategies (SmaCross) must distinguish between closing an existing
+        long position (self.position.close()) and issuing an unhedged short order (self.sell()).
+        Upon a bearish crossover, exposure must cleanly flatten rather than issuing an order
+        that fails margin checks and traps open positions until backtest completion.
+        """
+        prices = (
+            list(np.linspace(150.0, 100.0, 25))
+            + list(np.linspace(100.0, 180.0, n_up))
+            + list(np.linspace(180.0, 90.0, n_down))
+        )
+        total_bars = len(prices)
+        dates = pd.date_range("2023-01-01", periods=total_bars, freq="1D")
+        df = pd.DataFrame(
+            {
+                "Open": prices,
+                "High": [p + 1.0 for p in prices],
+                "Low": [p - 1.0 for p in prices],
+                "Close": prices,
+                "Volume": 1000,
+            },
+            index=dates,
+        )
+
+        bt = Backtest(df, SmaCross, cash=10000, finalize_trades=True)
+        stats = bt.run()
+        trades = stats._trades
+
+        assert len(trades) > 0, "No trades were generated."
+        # The first trade must exit on the bearish crossover well before the final simulation bar
+        first_exit = trades.iloc[0]["ExitBar"]
+        assert first_exit < total_bars - 1, (
+            f"Execution semantics flaw: SmaCross called self.sell() instead of self.position.close(), "
+            f"causing order rejection due to insufficient margin and leaving the position open until "
+            f"the final bar ({first_exit} == {total_bars - 1})."
+        )
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        n_events=st.integers(min_value=5, max_value=15),
+    )
+    def test_phase2_invariant_event_density_calendar_vs_trading_day_scaling(
+        self, n_events
+    ):
+        """
+        Calendar vs. Trading Day Annualization Consistency Invariant:
+        Diagnostic event density metrics (plot_cusum_events) must use consistent time bases
+        when converting timestamp deltas (calendar days vs. trading bars) into annualized rates.
+        A timedelta measured in calendar days must not be divided by 252 (trading days).
+        """
+        total_days = 365
+        dates = pd.date_range("2023-01-01", periods=total_days, freq="1D")
+        df = pd.DataFrame(
+            {"Close": np.linspace(100.0, 120.0, total_days)}, index=dates
+        )
+
+        step = max(1, total_days // n_events)
+        events = dates[::step][:n_events]
+
+        res = plot_cusum_events(df, events=events)
+        reported_density = res.metadata["event_density"]
+
+        # Expected density over calendar days: n_events / (calendar_days / 365.25)
+        calendar_years = (dates[-1] - dates[0]).days / 365.25
+        expected_density = len(events) / calendar_years
+
+        assert abs(reported_density - expected_density) < 1.0, (
+            f"Time-base scaling inconsistency: plot_cusum_events reported density {reported_density:.2f} "
+            f"instead of {expected_density:.2f} due to dividing calendar day differences by 252."
+        )

@@ -1,5 +1,6 @@
 import unittest
 
+from hypothesis import given, settings, strategies as st
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import KFold
@@ -9,6 +10,7 @@ from sklearn.tree import DecisionTreeClassifier
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.model.manager import ClassifierEngine
 from pyquantflow.model.training import HyperparameterOptimiser
+from tests.strategies import multi_asset_panel
 
 
 class MockEstimator:
@@ -309,6 +311,46 @@ class TestAssetOrganiserFlexibility(unittest.TestCase):
         # Test raising KeyError on invalid value_col
         with self.assertRaises(KeyError):
             organiser.to_tsfeatures_format(value_col="nonexistent", subset="all")
+
+
+class TestAssetOrganiserTrainingPropertyBased(unittest.TestCase):
+    """
+    Property-based testing for AssetOrganiser training payloads and split consistency.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=40, max_bars=70))
+    def test_classifierengine_payload_contract_property(self, panel):
+        """
+        ClassifierEngine payload property:
+        Payload features must strictly exclude weight_col, y_train/y_test shapes
+        must match X_train/X_test rows, and train/test partition must be strictly
+        disjoint in time across all tickers.
+        """
+        panel_copy = panel.copy()
+        panel_copy["target"] = np.random.default_rng(42).integers(0, 2, size=len(panel_copy))
+        panel_copy["weight"] = 1.0
+        dates = panel_copy.index.get_level_values("datetime").unique()
+        cutoff_date = str(dates[len(dates) // 2])
+
+        org = AssetOrganiser(
+            multi_asset=panel_copy,
+            cutoff_date=cutoff_date,
+            target_features=["target"],
+            weight_col="weight",
+        )
+        features = ["Open", "High", "Low", "Close", "Volume", "weight"]
+        payload = org.get_classifierengine_payload(features=features)
+
+        self.assertNotIn("weight", payload["features"])
+        self.assertEqual(len(payload["X_train"]), len(payload["y_train"]))
+        self.assertEqual(len(payload["X_test"]), len(payload["y_test"]))
+
+        train_dts = payload["X_train"].index.get_level_values("datetime")
+        test_dts = payload["X_test"].index.get_level_values("datetime")
+        cutoff_ts = pd.to_datetime(cutoff_date, utc=True)
+        self.assertTrue((pd.to_datetime(train_dts, utc=True) < cutoff_ts).all())
+        self.assertTrue((pd.to_datetime(test_dts, utc=True) >= cutoff_ts).all())
 
 
 if __name__ == "__main__":

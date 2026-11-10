@@ -1,12 +1,14 @@
 import os
 import unittest
 
+from hypothesis import given, settings, strategies as st
 import numpy as np
 import pandas as pd
 from sklearn.tree import DecisionTreeClassifier
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.data.database import DatabaseManager
+from tests.strategies import multi_asset_panel
 
 
 class MockLabelFactory:
@@ -853,6 +855,37 @@ class TestAssetOrganiserNewBranches(unittest.TestCase):
 
         self.assertIn("unique_id", df_test.columns)
         self.assertGreater(len(df_test), 0)
+
+
+class TestAssetOrganiserPropertyBased(unittest.TestCase):
+    """
+    Property-based testing for AssetOrganiser multi-asset framing and sample weighting.
+    """
+
+    @settings(max_examples=15, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=35, max_bars=60))
+    def test_multi_asset_panel_sample_weights_property(self, panel):
+        """
+        Multi-asset panel sample weight property:
+        For arbitrary generated multi-asset panels, sample weighting preserves
+        all valid rows, assigns strictly non-negative weights, and retains the
+        ['datetime', 'ticker'] MultiIndex structure.
+        """
+        panel_copy = panel.copy()
+        dates = panel_copy.index.get_level_values("datetime")
+        panel_copy["label"] = 1.0
+        panel_copy["t1"] = dates
+        cutoff_date = str(dates[len(dates) // 2])
+        org = AssetOrganiser(
+            multi_asset=panel_copy,
+            cutoff_date=cutoff_date,
+            target_features=["label"],
+            label_factory=MockLabelFactory(),
+        )
+        org.apply_sample_weights(price_col="Close")
+        self.assertIn("weight", org.multi_asset.columns)
+        self.assertTrue((org.multi_asset["weight"] >= 0.0).all())
+        self.assertEqual(org.multi_asset.index.names, ["datetime", "ticker"])
 
 
 if __name__ == "__main__":

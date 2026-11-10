@@ -309,7 +309,7 @@ def calibrate_cusum_alpha(
             if len(t1_slice) < 10:
                 score = 0.0
             else:
-                weights = get_sample_weights(t1_slice)
+                weights = get_sample_weights(t1_slice, bar_index=series.index)
                 score = float(weights.sum())
 
         if score > best_score:

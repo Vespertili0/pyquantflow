@@ -11,6 +11,7 @@ from skfolio.model_selection import (
     WalkForward,
     cross_val_predict,
 )
+from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV
 
 logger = logging.getLogger(__name__)
@@ -68,17 +69,20 @@ class StrategyLab:
 
         for name, config in self.strategy_dict.items():
             logger.info(f"Optimizing {name}...")
-            # 1. HYPERPARAMETER SEARCH ()
+            # 1. HYPERPARAMETER SEARCH
             grid_search = GridSearchCV(
                 estimator=config["estimator"],
                 param_grid=config["grid"],
                 cv=cv,
                 scoring=scoring,
-                refit=True,  # Automatically refit the best model on ALL data
+                refit=False,
                 n_jobs=-1,
             )
             grid_search.fit(self.returns)
-            self.best_estimators[name] = grid_search.best_estimator_
+            best_model = clone(config["estimator"]).set_params(
+                **grid_search.best_params_
+            )
+            self.best_estimators[name] = best_model
 
     def simulate_journey(self, cv: Any | None = None) -> Population:
         """
@@ -117,8 +121,6 @@ class StrategyLab:
             cv (Optional[Any]): Cross-validation strategy. Defaults to WalkForward.
             show (bool): Whether to display the interactive plots.
         """
-        from sklearn.base import clone
-
         if cv is None:
             cv = self.cv
 
@@ -129,13 +131,7 @@ class StrategyLab:
             )
 
         raw_model = self.best_estimators[strategy_name]
-        model = clone(raw_model)
-        for attr in ("fit_predict", "predict", "fit"):
-            val = getattr(raw_model, attr, None)
-            if val is not None and hasattr(val, "return_value"):
-                setattr(model, attr, val)
-
-        model.min_return = np.linspace(0.025, 0.20, 8) / 252  # frontier
+        min_return = np.linspace(0.025, 0.20, 8) / 252  # frontier
 
         cv_portfolios = Population([])
 
@@ -144,10 +140,18 @@ class StrategyLab:
             X_train, X_test = self.returns.iloc[train_idx], self.returns.iloc[test_idx]
             split_label = f"Split {i + 1}"
 
+            split_model = clone(raw_model)
+            for attr in ("fit_predict", "predict", "fit"):
+                val = getattr(raw_model, attr, None)
+                if val is not None and hasattr(val, "return_value"):
+                    setattr(split_model, attr, val)
+
+            split_model.min_return = min_return
+
             # 1. Generate and label Train portfolios
-            train_pop = model.fit_predict(X_train)
+            train_pop = split_model.fit_predict(X_train)
             train_pop.set_portfolio_params(name=f"{split_label} - Train", tag="Train")
-            test_pop = model.predict(X_test)
+            test_pop = split_model.predict(X_test)
             test_pop.set_portfolio_params(name=f"{split_label} - Test", tag="Test")
 
             cv_portfolios.extend(train_pop + test_pop)

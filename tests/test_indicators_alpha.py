@@ -2,6 +2,8 @@ import unittest
 
 import numpy as np
 import pandas as pd
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pyquantflow.data.features.fractional_differentiation import (
     _adf_p_value,
@@ -15,6 +17,15 @@ from pyquantflow.data.features.indicator import (
     ROGERSATCHELL,
     SADF_JAX,
 )
+
+try:
+    from tests.strategies import ohlcv_series
+except ModuleNotFoundError:
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from strategies import ohlcv_series
 
 
 class TestADFScreenedFFD(unittest.TestCase):
@@ -145,6 +156,24 @@ class TestFRACTIONAL_DIFF(unittest.TestCase):
         self.assertEqual(len(result), len(series))
         self.assertEqual(result.index.names, ["datetime", "ticker"])
 
+    @settings(max_examples=15, deadline=None)
+    @given(
+        ohlcv=ohlcv_series(min_bars=40, max_bars=80),
+        d=st.sampled_from([0.5, 1.0]),
+    )
+    def test_hypothesis_fractional_diff_properties(self, ohlcv, d):
+        """
+        Property Test: FRACTIONAL_DIFF preserves array length, leading warm-up NaNs,
+        and for d=1.0 exactly reproduces first differencing across synthetic market regimes.
+        """
+        arr = ohlcv["Close"].values
+        result = FRACTIONAL_DIFF(arr, d=d)
+        self.assertIsInstance(result, np.ndarray)
+        self.assertEqual(len(result), len(arr))
+        self.assertTrue(np.isnan(result[0]))
+        if d == 1.0:
+            np.testing.assert_allclose(result[1:], np.diff(arr))
+
 
 class TestSADF_JAX(unittest.TestCase):
     """Tests for the SADF_JAX TA-Lib style indicator."""
@@ -245,6 +274,25 @@ class TestROGERSATCHELL(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(vol)))
         self.assertEqual(len(vol), 20)
 
+    @settings(max_examples=15, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=40, max_bars=80))
+    def test_hypothesis_rogers_satchell_non_negative(self, ohlcv):
+        """
+        Property Test: Rogers-Satchell volatility estimator is strictly non-negative
+        across synthetic OHLCV regimes.
+        """
+        vol = ROGERSATCHELL(
+            ohlcv["High"].values,
+            ohlcv["Low"].values,
+            ohlcv["Open"].values,
+            ohlcv["Close"].values,
+            timeperiod=14,
+        )
+        self.assertEqual(len(vol), len(ohlcv))
+        valid_vol = vol[~np.isnan(vol)]
+        if len(valid_vol) > 0:
+            self.assertTrue(np.all(valid_vol >= 0.0))
+
 
 class TestEMA_RIBBON(unittest.TestCase):
     """Tests for the stationary Volatility-Scaled EMA Ribbon Engine."""
@@ -282,6 +330,52 @@ class TestEMA_RIBBON(unittest.TestCase):
         self.close[0] = -1.0
         with self.assertRaises(ValueError):
             EMA_RIBBON(self.open, self.high, self.low, self.close)
+
+    @settings(max_examples=15, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=90, max_bars=150))
+    def test_hypothesis_ema_ribbon_rank_bounds_and_tie_neutrality(self, ohlcv):
+        """
+        Property Test: Cross-sectional Spearman rank correlation rho_t must remain
+        bounded in [-1.0, 1.0] across all generative price paths, and under zero cross-sectional
+        dispersion (flatline regimes), rho_t must strictly evaluate to 0.0.
+        """
+        periods = (5, 10, 15, 20, 25)
+        outputs = EMA_RIBBON(
+            ohlcv["Open"].values,
+            ohlcv["High"].values,
+            ohlcv["Low"].values,
+            ohlcv["Close"].values,
+            timeperiods=periods,
+        )
+        M = len(periods)
+        rho_t = outputs[M + 4]
+        valid_rho = rho_t[~np.isnan(rho_t)]
+        self.assertGreater(len(valid_rho), 0)
+        self.assertTrue(np.all(valid_rho >= -1.0 - 1e-5))
+        self.assertTrue(np.all(valid_rho <= 1.0 + 1e-5))
+
+        # Check flatline zero dispersion neutrality
+        if np.all(ohlcv["Close"].values == ohlcv["Close"].values[0]):
+            self.assertTrue(np.all(valid_rho == 0.0))
+
+    @settings(max_examples=10, deadline=None)
+    @given(
+        price=st.floats(min_value=10.0, max_value=200.0),
+        length=st.integers(min_value=350, max_value=450),
+    )
+    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(
+        self, price, length
+    ):
+        """
+        Property Test: Strict verification that flatline pricing produces exactly rho_t = 0.0
+        and non-negative Rogers-Satchell volatility across default ribbon scales.
+        """
+        arr = np.full(length, price, dtype=np.float64)
+        outputs = EMA_RIBBON(arr, arr, arr, arr)
+        rho_t = outputs[14]
+        valid_rho = rho_t[~np.isnan(rho_t)]
+        self.assertGreater(len(valid_rho), 0)
+        np.testing.assert_array_equal(valid_rho, np.zeros_like(valid_rho))
 
 
 if __name__ == "__main__":

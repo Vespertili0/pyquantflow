@@ -329,10 +329,12 @@ class LabelPipeline:
         label_factory: BaseLabelFactory | None,
         weight_col: str,
         target_features: list[str],
+        data_map: dict[str, pd.DataFrame] | None = None,
     ) -> None:
         self.label_factory = label_factory
         self.weight_col = weight_col
         self.target_features = target_features
+        self.data_map = data_map
 
     def apply_continuous_labels(
         self, multi_asset: pd.DataFrame, price_col: str = "Close"
@@ -351,16 +353,6 @@ class LabelPipeline:
             labels_df = self.label_factory.generate_labels(
                 ticker_df, price_col=price_col
             )
-            if "tbl_return" not in labels_df.columns and "t1" in labels_df.columns:
-                prices = ticker_df[price_col]
-                t1_s = labels_df["t1"]
-                valid_mask = t1_s.notna()
-                fwd_ret = pd.Series(np.nan, index=labels_df.index, dtype=float)
-                if valid_mask.any():
-                    p_t0 = prices.loc[valid_mask].values
-                    p_t1 = prices.reindex(t1_s.loc[valid_mask]).values
-                    fwd_ret.loc[valid_mask] = (p_t1 / p_t0) - 1.0
-                labels_df["tbl_return"] = fwd_ret
 
             labels_df.index.name = "datetime"
             labels_df["ticker"] = tk
@@ -385,6 +377,7 @@ class LabelPipeline:
         multi_asset: pd.DataFrame,
         price_col: str = "Close",
         cutoff_date: str | None = None,
+        data_map: dict[str, pd.DataFrame] | None = None,
     ) -> pd.DataFrame:
         if multi_asset is None:
             raise ValueError("Multi-asset DataFrame not initialized.")
@@ -397,15 +390,62 @@ class LabelPipeline:
                 "The column 't1' is missing. Please run apply_continuous_labels() first."
             )
 
+        d_map = data_map if data_map is not None else getattr(self, "data_map", None)
+
         tickers = multi_asset.index.get_level_values("ticker").unique()
         all_weights = []
 
         for tk in tickers:
             ticker_df = multi_asset.xs(tk, level="ticker")
             t1 = ticker_df["t1"]
-            returns = ticker_df[price_col].pct_change().fillna(0.0)
 
-            weights = self.label_factory.generate_weights(t1, returns)
+            # Prioritise pre-computed forward barrier returns over backward pct_change
+            if "tbl_return" in ticker_df.columns:
+                returns = ticker_df["tbl_return"].copy()
+                valid_rets = returns[returns.abs() > 1e-7]
+                fallback_ret = (
+                    float(valid_rets.abs().median()) if len(valid_rets) > 0 else 0.01
+                )
+                if np.isnan(fallback_ret) or fallback_ret <= 0.0:
+                    fallback_ret = 0.01
+                returns = returns.fillna(fallback_ret)
+                if len(returns) > 0 and (np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7):
+                    returns.iloc[0] = fallback_ret
+            else:
+                is_downsampled = False
+                if (
+                    d_map is not None
+                    and tk in d_map
+                    and price_col in d_map[tk].columns
+                ):
+                    full_prices = d_map[tk][price_col]
+                    if len(ticker_df) < len(full_prices):
+                        is_downsampled = True
+                        p_t0 = full_prices.reindex(ticker_df.index)
+                        p_t1 = full_prices.reindex(t1)
+                        fwd_rets = (p_t1.values / p_t0.values) - 1.0
+                        returns = pd.Series(fwd_rets, index=ticker_df.index)
+                        valid_rets = returns[returns.abs() > 1e-7]
+                        fallback_ret = (
+                            float(valid_rets.abs().median()) if len(valid_rets) > 0 else 0.01
+                        )
+                        if np.isnan(fallback_ret) or fallback_ret <= 0.0:
+                            fallback_ret = 0.01
+                        returns = returns.fillna(fallback_ret)
+                        if len(returns) > 0 and (np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7):
+                            returns.iloc[0] = fallback_ret
+
+                if not is_downsampled:
+                    returns = ticker_df[price_col].pct_change().fillna(0.0)
+
+            bar_index = None
+            if d_map is not None and tk in d_map:
+                bar_index = d_map[tk].index
+
+            try:
+                weights = self.label_factory.generate_weights(t1, returns, bar_index=bar_index)
+            except TypeError:
+                weights = self.label_factory.generate_weights(t1, returns)
             weights.name = self.weight_col
 
             weights_df = weights.to_frame()
@@ -656,6 +696,7 @@ class AssetOrganiser:
             label_factory=self._label_factory,
             weight_col=self._weight_col,
             target_features=self.target_features,
+            data_map=self.data_map,
         )
 
         self.multi_asset: pd.DataFrame | None = multi_asset
@@ -761,7 +802,10 @@ class AssetOrganiser:
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
         self.multi_asset = self._labels.apply_sample_weights(
-            self.multi_asset, price_col, cutoff_date=self.cutoff_date
+            self.multi_asset,
+            price_col,
+            cutoff_date=self.cutoff_date,
+            data_map=self.data_map,
         )
         self._split_train_test()
 

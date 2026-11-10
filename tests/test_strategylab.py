@@ -5,12 +5,14 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
+from hypothesis import given, settings
 from skfolio import Population, RatioMeasure
 from skfolio.model_selection import WalkForward
 from skfolio.optimization import EqualWeighted, MeanRisk
 
 from pyquantflow.data.database import DatabaseManager
 from pyquantflow.portfolio.strategylab import StrategyLab
+from tests.strategies import multi_asset_panel
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +74,11 @@ class TestStrategyLab(unittest.TestCase):
         self.assertIsInstance(self.lab.cv, WalkForward)
 
     def test_search_strategy_hyperparameters(self):
-        """Test search_strategy_hyperparameters sets best_estimators."""
+        """
+        Test search_strategy_hyperparameters sets best_estimators with clean unfitted
+        models (refit=False), ensuring no full-sample learned parameters (e.g. weights_)
+        leak into walk-forward evaluation splits.
+        """
         from skfolio.metrics import make_scorer
 
         # We use a real skfolio ratio measure instead of mocking to test true estimator scoring.
@@ -86,6 +92,12 @@ class TestStrategyLab(unittest.TestCase):
 
         self.assertIsInstance(self.lab.best_estimators["EqualWeighted"], EqualWeighted)
         self.assertIsInstance(self.lab.best_estimators["MeanRisk"], MeanRisk)
+
+        # Walk-forward parameter isolation: winning estimators must NOT contain full-sample learned parameters
+        self.assertFalse(
+            hasattr(self.lab.best_estimators["MeanRisk"], "weights_"),
+            "Lookahead leak: best_estimators contains full-sample learned weights_.",
+        )
 
     def test_simulate_journey(self):
         """Test simulate_journey returns a Population of portfolios."""
@@ -216,6 +228,46 @@ class TestStrategyLabCVInjection(unittest.TestCase):
         lab = StrategyLab(returns=self._make_returns(), strategy_dict={}, cv=None)
         self.assertIsInstance(lab.cv, WalkForward)
         self.assertEqual(lab.cv.train_size, 126)
+
+
+class TestStrategyLabProperties(unittest.TestCase):
+    """Property-based verification of StrategyLab walk-forward parameter isolation."""
+
+    @settings(max_examples=10, deadline=None)
+    @given(
+        panel=multi_asset_panel(
+            tickers=("AAA", "BBB"), min_bars=60, max_bars=90, stagger=False
+        ),
+    )
+    def test_property_walk_forward_parameter_isolation(self, panel):
+        """
+        Verify that StrategyLab across arbitrary synthetic return panels never retains
+        full-sample learned weights_ in best_estimators (refit=False).
+        """
+        from skfolio.metrics import make_scorer
+
+        close_prices = panel["Close"].unstack("ticker")
+        returns = close_prices.pct_change().dropna()
+        if len(returns) >= 50:
+            strategy_dict = {
+                "MR": {
+                    "estimator": MeanRisk(),
+                    "grid": {"risk_aversion": [1.0, 2.0]},
+                }
+            }
+            lab = StrategyLab(
+                returns=returns,
+                strategy_dict=strategy_dict,
+                cv=WalkForward(train_size=35, test_size=10),
+            )
+            lab.search_strategy_hyperparameters(
+                scoring=make_scorer(RatioMeasure.ANNUALIZED_SHARPE_RATIO)
+            )
+            best_est = lab.best_estimators["MR"]
+            self.assertFalse(
+                hasattr(best_est, "weights_"),
+                "Lookahead leak: best_estimators contains full-sample learned weights_.",
+            )
 
 
 if __name__ == "__main__":

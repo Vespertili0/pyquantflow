@@ -1,11 +1,13 @@
 import unittest
 
+from hypothesis import given, settings, strategies as st
 import numpy as np
 import pandas as pd
 
 from pyquantflow.data.labels import TrendScanningLabelFactory
 from pyquantflow.data.labels.sample_weights import get_sample_weights
 from pyquantflow.data.labels.triple_barrier import apply_triple_barrier
+from tests.strategies import event_horizon_series, ohlcv_series
 
 
 class TestLabelsAndWeights(unittest.TestCase):
@@ -410,6 +412,83 @@ class TestTripleBarrierScenarios(unittest.TestCase):
         # Tie break conservative rule: label = 0 (SL)
         self.assertEqual(df["label"].iloc[0], 0)
         self.assertEqual(df["t1"].iloc[0], self.dates[1])
+
+
+class TestLabelsPropertyBased(unittest.TestCase):
+    """
+    Property-based testing for sample uniqueness and triple-barrier invariants.
+    """
+
+    @settings(max_examples=20, deadline=None)
+    @given(event_data=event_horizon_series())
+    def test_sample_weights_uniqueness_bounds_property(self, event_data):
+        """
+        Uniqueness property: For any event horizon configuration, sample uniqueness
+        u_i without returns weighting must lie strictly in (0.0, 1.0], and all
+        weights must retain UTC DatetimeIndex.
+        """
+        t1, bar_index = event_data
+        weights = get_sample_weights(t1, bar_index=bar_index)
+        self.assertEqual(len(weights), len(t1))
+        self.assertTrue((weights.values > 0.0).all())
+        self.assertTrue((weights.values <= 1.0 + 1e-7).all())
+        self.assertIsNotNone(weights.index.tz)
+
+    @settings(max_examples=20, deadline=None)
+    @given(event_data=event_horizon_series(pattern="instantaneous"))
+    def test_instantaneous_events_property(self, event_data):
+        """
+        Instantaneous single-bar event measure property:
+        Single-bar resolutions (t1 == t0) must retain non-zero 1-bar lifespan
+        and positive sample weight across arbitrary discrete bar timelines.
+        """
+        t1, bar_index = event_data
+        weights = get_sample_weights(t1, bar_index=bar_index)
+        self.assertTrue((weights.values > 0.0).all())
+
+    @settings(max_examples=15, deadline=None)
+    @given(df=ohlcv_series(min_bars=40, max_bars=80))
+    def test_triple_barrier_label_invariants_property(self, df):
+        """
+        Triple-barrier labelling invariant property:
+        Across arbitrary synthetic OHLCV regimes, valid labels are in {0, 1, 2},
+        t1 >= t0, and resolution timestamp t1 does not exceed the horizon.
+        """
+        prices = df["Close"]
+        vol = prices.pct_change().ewm(span=10).std().bfill().fillna(0.01)
+        sl_col = prices - prices * vol * 1.5
+        tp_col = prices + prices * vol * 2.0
+
+        res = apply_triple_barrier(
+            prices=prices,
+            sl_col=sl_col,
+            tp_mult=2.0,
+            horizon=5,
+            tp_col=tp_col,
+            high_col=df["High"],
+            low_col=df["Low"],
+        )
+        valid = res.dropna(subset=["label", "t1"])
+        if len(valid) > 0:
+            labels = valid["label"].values
+            self.assertTrue(set(labels).issubset({0.0, 1.0, 2.0}))
+            # t1 must be >= t0
+            self.assertTrue((valid["t1"].values >= valid.index.values).all())
+            # For Close-only barriers, TP hits have Close >= tp_col and SL hits have Close <= sl_col
+            res_close = apply_triple_barrier(
+                prices=prices,
+                sl_col=sl_col,
+                tp_mult=2.0,
+                horizon=5,
+                tp_col=tp_col,
+            )
+            valid_close = res_close.dropna(subset=["label", "t1"])
+            sl_hits = valid_close[valid_close["label"] == 0]
+            if len(sl_hits) > 0:
+                self.assertTrue((sl_hits["tbl_return"].values <= 1e-4).all())
+            tp_hits = valid_close[valid_close["label"] == 2]
+            if len(tp_hits) > 0:
+                self.assertTrue((tp_hits["tbl_return"].values >= -1e-4).all())
 
 
 if __name__ == "__main__":

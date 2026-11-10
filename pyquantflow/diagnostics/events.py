@@ -70,7 +70,7 @@ def plot_cusum_events(
         if len(df) > 1:
             days = (df.index[-1] - df.index[0]).days
             if days > 0:
-                event_density = n_events / (days / 252)
+                event_density = n_events / (days / 365.25)
 
         if isinstance(events, pd.DatetimeIndex):
             events_idx = events
@@ -158,7 +158,7 @@ def plot_multi_asset_events(
     )
 
     total_events = 0
-    total_trading_days = 0.0
+    total_calendar_years = 0.0
 
     for i, ticker in enumerate(tickers):
         row = i + 1
@@ -194,7 +194,7 @@ def plot_multi_asset_events(
             )
 
         if len(df_tk) > 1:
-            total_trading_days += (df_tk.index[-1] - df_tk.index[0]).days / 252.0
+            total_calendar_years += (df_tk.index[-1] - df_tk.index[0]).days / 365.25
 
         if events_map is not None and ticker in events_map:
             events = events_map[ticker]
@@ -252,8 +252,8 @@ def plot_multi_asset_events(
 
     metadata = {
         "n_events": total_events,
-        "event_density": float(total_events / total_trading_days)
-        if total_trading_days > 0
+        "event_density": float(total_events / total_calendar_years)
+        if total_calendar_years > 0
         else 0.0,
         "tickers": tickers,
     }

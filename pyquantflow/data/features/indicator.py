@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+from scipy.stats import rankdata
 
 
 def ICHIMOKU(
@@ -205,16 +206,25 @@ def EMA_RIBBON(
     kurt_x = np.mean((X - mu_x) ** 4, axis=0) / (sigma_x_safe**4)
 
     # 7. Structural Consensus Rank (Spearman Rank)
-    # R_t calculates the ascending cross-sectional ranks across the M dimension
-    R_t = np.argsort(np.argsort(X, axis=0), axis=0) + 1  # Shape: (M, T)
+    # R_t calculates the ascending cross-sectional ranks across the M dimension with average tie handling
+    R_t = rankdata(X, method="average", axis=0)  # Shape: (M, T)
+    mean_rank = (M + 1.0) / 2.0
+    R_c = R_t - mean_rank  # Shape: (M, T)
     rank_K = np.arange(1, M + 1, dtype=np.float64).reshape(M, 1)
+    K_c = rank_K - mean_rank  # Shape: (M, 1)
 
-    rank_diff_sq = (R_t - rank_K) ** 2
-    sum_d2 = np.sum(rank_diff_sq, axis=0)
+    SS_R = np.sum(R_c**2, axis=0)  # Shape: (T,)
+    SS_K = np.sum(K_c**2)  # Scalar: M * (M**2 - 1) / 12
+
+    cov_RK = np.sum(R_c * K_c, axis=0)  # Shape: (T,)
+    denom = np.sqrt(SS_R * SS_K)
 
     # Standard Spearman formulation inverted (*) to map +1.0 to perfect bullish alignment
-    # (where fast EMAs are larger than slow EMAs, driving a reversed mathematical rank)
-    rho_t = -(1 - (6 * sum_d2) / (M * (M**2 - 1)))
+    # (where fast EMAs are larger than slow EMAs, driving a reversed mathematical rank).
+    # Zero cross-sectional dispersion (e.g. flatline pricing where all EMAs are tied) yields rho_t = 0.0.
+    rho_t = np.zeros(T, dtype=np.float64)
+    valid_dispersion = SS_R > 1e-12
+    rho_t[valid_dispersion] = -(cov_RK[valid_dispersion] / denom[valid_dispersion])
 
     # 8. Kinematics (Ribbon Velocity)
     # \Delta \tilde{d}_{i, t} = \tilde{d}_{i, t} - \tilde{d}_{i, t-1}

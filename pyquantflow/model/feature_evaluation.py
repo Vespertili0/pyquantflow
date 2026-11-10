@@ -1,3 +1,4 @@
+import inspect
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -491,6 +492,36 @@ class ImportanceEvaluator:
             return preds
         return est.predict(X_eval)
 
+    @staticmethod
+    def _eval_metric(
+        metric: Callable,
+        y_true: Any,
+        y_pred: Any,
+        sample_weight: np.ndarray | None = None,
+        metric_kwargs: dict[str, Any] | None = None,
+    ) -> float:
+        kwargs = dict(metric_kwargs or {})
+        if sample_weight is not None and "sample_weight" not in kwargs:
+            try:
+                sig = inspect.signature(metric)
+                accepts_sw = any(
+                    p.name == "sample_weight" or p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            except (ValueError, TypeError):
+                accepts_sw = True
+
+            if accepts_sw:
+                try:
+                    return float(
+                        metric(y_true, y_pred, sample_weight=sample_weight, **kwargs)
+                    )
+                except TypeError as e:
+                    if "sample_weight" in str(e):
+                        return float(metric(y_true, y_pred, **kwargs))
+                    raise
+        return float(metric(y_true, y_pred, **kwargs))
+
     def evaluate_importance(
         self,
         df: pd.DataFrame,
@@ -601,9 +632,13 @@ class ImportanceEvaluator:
                 y_val = y.iloc[val_idx]
 
                 fit_params = {}
+                val_sample_weight = None
                 if self.weight_col and self.weight_col in df_regime.columns:
                     sample_weight = (
                         df_regime[self.weight_col].iloc[train_idx].values.copy()
+                    )
+                    val_sample_weight = (
+                        df_regime[self.weight_col].iloc[val_idx].values.copy()
                     )
                     if balance_classes:
                         from sklearn.utils.class_weight import compute_sample_weight
@@ -631,7 +666,9 @@ class ImportanceEvaluator:
                     )
 
                     try:
-                        score = metric(y_val, preds, **metric_kwargs)
+                        score = self._eval_metric(
+                            metric, y_val, preds, val_sample_weight, metric_kwargs
+                        )
                     except Exception:
                         score = np.nan
                     sfi_scores[c_id].append(score)
@@ -645,22 +682,51 @@ class ImportanceEvaluator:
                 )
 
                 try:
-                    baseline_score = metric(y_val, base_preds, **metric_kwargs)
+                    baseline_score = self._eval_metric(
+                        metric, y_val, base_preds, val_sample_weight, metric_kwargs
+                    )
                 except Exception:
                     baseline_score = np.nan
 
                 rng = np.random.default_rng(42)
                 for c_id, cols in feature_clusters.items():
                     X_val_pert = X_val.copy()
-                    perm_idx = rng.permutation(len(X_val_pert))
-                    X_val_pert[cols] = X_val_pert[cols].iloc[perm_idx].to_numpy()
+                    if (
+                        isinstance(X_val_pert.index, pd.MultiIndex)
+                        and (
+                            "ticker" in X_val_pert.index.names
+                            or (groupby_level and groupby_level in X_val_pert.index.names)
+                        )
+                    ):
+                        entity_level = (
+                            "ticker"
+                            if "ticker" in X_val_pert.index.names
+                            else groupby_level
+                        )
+                        tickers = X_val_pert.index.get_level_values(entity_level).unique()
+                        col_locs = X_val_pert.columns.get_indexer(cols)
+                        for tk in tickers:
+                            mask = (
+                                X_val_pert.index.get_level_values(entity_level) == tk
+                            )
+                            locs = np.where(mask)[0]
+                            if len(locs) > 1:
+                                perm = rng.permutation(len(locs))
+                                X_val_pert.iloc[locs, col_locs] = (
+                                    X_val.iloc[locs[perm]][cols].to_numpy()
+                                )
+                    else:
+                        perm_idx = rng.permutation(len(X_val_pert))
+                        X_val_pert[cols] = X_val_pert[cols].iloc[perm_idx].to_numpy()
 
                     pert_preds = self._predict_for_metric(
                         est_mda, X_val_pert, needs_proba, metric_kwargs
                     )
 
                     try:
-                        pert_score = metric(y_val, pert_preds, **metric_kwargs)
+                        pert_score = self._eval_metric(
+                            metric, y_val, pert_preds, val_sample_weight, metric_kwargs
+                        )
                     except Exception:
                         pert_score = np.nan
 
@@ -815,9 +881,10 @@ class FeatureEvaluator:
 
         **Transform path** (``self.features``)
             1. Apply ``StationaryTransformer`` (FFD + rolling z-score).
-            2. Gate 1 Pruning — drop features whose ACF1 falls below
-               ``self.memory_threshold``.  ``self.features`` is updated
-               in-place to reflect survivors.
+            2. Gate 1 Pruning — drop features whose autocorrelation magnitude
+               ``|ACF1|`` falls below ``self.memory_threshold`` or where
+               autocorrelation is undefined/NaN (zero-information/constant feature).
+               ``self.features`` is updated in-place to reflect survivors.
 
         **Raw pass-through path** (``self.raw_features``)
             Columns are extracted from ``df`` unchanged.  No FFD,
@@ -883,14 +950,18 @@ class FeatureEvaluator:
             except (ValueError, TypeError, KeyError, AttributeError, ZeroDivisionError):
                 acf1_val = np.nan
 
-            if pd.notna(acf1_val) and acf1_val > self.memory_threshold:
+            if (
+                pd.notna(acf1_val)
+                and np.isfinite(acf1_val)
+                and abs(acf1_val) > self.memory_threshold
+            ):
                 valid_features.append(feat)
             else:
-                if pd.isna(acf1_val):
+                if pd.isna(acf1_val) or not np.isfinite(acf1_val):
                     reason = "undefined or NaN autocorrelation (zero-information/constant feature)"
                 else:
                     reason = (
-                        f"ACF1 = {acf1_val:.4f} <= threshold {self.memory_threshold:.4f}"
+                        f"|ACF1| = {abs(acf1_val):.4f} <= threshold {self.memory_threshold:.4f}"
                     )
                 warnings.warn(
                     f"Feature '{feat}' failed Gate 1 memory check ({reason}) and was dropped."

@@ -12,22 +12,26 @@ def _adf_test_stat(series: pd.Series, lags: int = 1) -> float:
         return np.nan
 
     dy = np.diff(y)
-    y_lag = y[:-1]
-    Y = dy[lags:]
-    n = len(Y)
-
-    X = np.zeros((n, lags + 2))
-    X[:, 0] = y_lag[lags - 1 : -1]  # y_{t-1}
-    X[:, 1] = 1.0  # constant
-    for i in range(lags):
-        X[:, 2 + i] = dy[lags - 1 - i : -1 - i]  # lagged differences
+    if lags == 0:
+        Y = dy
+        n = len(Y)
+        if n < 2:
+            return np.nan
+        X = np.column_stack([y[:-1], np.ones(n)])
+    else:
+        Y = dy[lags:]
+        n = len(Y)
+        if n <= lags + 1:
+            return np.nan
+        lagged_diffs = [dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)]
+        X = np.column_stack([y[lags:-1], np.ones(n)] + lagged_diffs)
 
     if np.linalg.matrix_rank(X) < X.shape[1]:
         return np.nan
 
     try:
         # Solve OLS: X * beta = Y
-        beta, residuals, rank, s = np.linalg.lstsq(X, Y, rcond=None)
+        beta, residuals, _rank, _s = np.linalg.lstsq(X, Y, rcond=None)
     except np.linalg.LinAlgError:
         return np.nan
 
@@ -36,18 +40,20 @@ def _adf_test_stat(series: pd.Series, lags: int = 1) -> float:
     if len(residuals) == 0:
         residuals = np.sum((Y - X @ beta) ** 2)
     else:
-        residuals = residuals[0]
+        residuals = float(residuals[0])
 
-    dof = max(1, n - X.shape[1])
+    dof = n - X.shape[1]
+    if dof <= 0:
+        return np.nan
     mse = residuals / dof
 
     try:
         cov_matrix = mse * np.linalg.inv(X.T @ X)
-        se_gamma = np.sqrt(cov_matrix[0, 0])
+        var_gamma = cov_matrix[0, 0]
+        if var_gamma <= 0 or np.isnan(var_gamma):
+            return np.nan
+        se_gamma = np.sqrt(var_gamma)
     except np.linalg.LinAlgError:
-        return np.nan
-
-    if se_gamma == 0:
         return np.nan
 
     t_stat = beta[0] / se_gamma
