@@ -618,7 +618,47 @@ class TestPBOPaths(unittest.TestCase):
         self.assertTrue(0.0 <= res.metadata["pbo_estimate"] <= 1.0)
 
 
+_ACCESSOR_TARGETS = (
+    (AssetOrganiser, ("diagnostics", "plot_cusum_events", "plot_sample_concurrency")),
+    (StationaryTransformer, ("diagnostics", "plot_stationarity_profile")),
+    (FeatureEvaluator, ("diagnostics", "plot_feature_clusters")),
+    (PurgedKFoldCV, ("diagnostics", "plot_splits")),
+    (CombinatorialPurgedKFold, ("diagnostics", "plot_splits")),
+    (PrimarySecondaryClassifier, ("diagnostics", "plot_meta_diagnostics")),
+    (GSADFTransformer, ("diagnostics", "plot_sadf_regimes")),
+)
+
+
+def _bind_legacy_accessors() -> None:
+    import importlib
+    import sys
+
+    module_name = "pyquantflow.diagnostics._accessors"
+    if module_name in sys.modules:
+        importlib.reload(sys.modules[module_name])
+    else:
+        importlib.import_module(module_name)
+
+
+def _unbind_legacy_accessors() -> None:
+    import sys
+
+    for cls, attrs in _ACCESSOR_TARGETS:
+        for attr in attrs:
+            if attr in cls.__dict__:
+                delattr(cls, attr)
+    sys.modules.pop("pyquantflow.diagnostics._accessors", None)
+
+
 class TestAccessors(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _bind_legacy_accessors()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _unbind_legacy_accessors()
+
     def test_asset_organiser_accessors_bound(self):
         self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_cusum_events"))
         self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_sample_concurrency"))
@@ -844,6 +884,14 @@ class TestRegimesCoverage(unittest.TestCase):
 
 
 class TestAccessorsCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _bind_legacy_accessors()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _unbind_legacy_accessors()
+
     def test_ao_cusum_events(self):
         df, events = make_cusum_events()
         multi_asset = df.reset_index().set_index(["index"])
@@ -866,7 +914,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         ao = AssetOrganiser(
             multi_asset=multi_asset, cutoff_date="2020-01-01", target_features=["Close"]
         )
-        with self.assertRaises(AttributeError):
+        with self.assertRaisesRegex(AttributeError, "cusum_events_map is None"):
             ao.plot_cusum_events()
 
     def test_ao_sample_concurrency(self):

@@ -5,6 +5,7 @@ Shared pytest configuration, offline network/DB guards, and Oracle A–F fixture
 from __future__ import annotations
 
 import builtins
+import io
 import socket
 import sqlite3
 from pathlib import Path
@@ -53,7 +54,7 @@ def _enforce_offline_marker(
             f"Offline test violated DB isolation by opening disk SQLite DB: {db_str!r}"
         )
 
-    real_open = builtins.open
+    real_open = io.open
 
     def _guarded_open(file, *args, **kwargs):
         if isinstance(file, (str, Path)):
@@ -65,9 +66,11 @@ def _enforce_offline_marker(
         return real_open(file, *args, **kwargs)
 
     monkeypatch.setattr(socket.socket, "connect", _blocked_socket)
+    monkeypatch.setattr(socket.socket, "connect_ex", _blocked_socket)
     monkeypatch.setattr(socket, "create_connection", _blocked_socket)
     monkeypatch.setattr(sqlite3, "connect", _guarded_sqlite_connect)
     monkeypatch.setattr(builtins, "open", _guarded_open)
+    monkeypatch.setattr(io, "open", _guarded_open)
     yield
 
 

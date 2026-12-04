@@ -74,14 +74,7 @@ def normalise_utc_timestamps(values: pd.Series | pd.Index) -> pd.Series:
         elif pd.api.types.is_datetime64_any_dtype(values.dtype):
             converted = values.dt.tz_localize("UTC")
         else:
-            parsed = pd.to_datetime(values, utc=True, format="mixed")
-            converted = pd.Series(parsed.values, index=idx, name=name)
-            if not isinstance(converted.dtype, pd.DatetimeTZDtype):
-                converted = pd.Series(
-                    pd.DatetimeIndex(parsed).tz_convert("UTC"),
-                    index=idx,
-                    name=name,
-                )
+            converted = pd.to_datetime(values, utc=True, format="mixed")
         return converted.rename(name)
 
     if isinstance(values, pd.Index):
@@ -207,8 +200,7 @@ def apply_by_ticker(
             return data.copy()
 
         orig_names = list(data.index.names)
-        dt_name = orig_names[dt_pos]
-        tk_name = orig_names[tk_pos]
+        sub_dt_pos = dt_pos - 1 if tk_pos < dt_pos else dt_pos
 
         results: list[pd.DataFrame | pd.Series] = []
         for tk, group in data.groupby(level=tk_pos, sort=False):
@@ -216,7 +208,10 @@ def apply_by_ticker(
             if not allow_duplicates and not sub.index.is_unique:
                 raise ValueError(f"Duplicate index entries detected for ticker '{tk}'.")
             if sort_chronologically:
-                sub = sub.sort_index()
+                if isinstance(sub.index, pd.MultiIndex):
+                    sub = sub.sort_index(level=sub_dt_pos)
+                else:
+                    sub = sub.sort_index()
 
             res = func(sub)
             if not isinstance(res, (pd.DataFrame, pd.Series)):
@@ -226,19 +221,21 @@ def apply_by_ticker(
                 )
 
             res = res.copy()
-            tk_array = np.full(len(res), tk, dtype=object)
-            if dt_pos < tk_pos:
-                res.index = pd.MultiIndex.from_arrays(
-                    [res.index, tk_array], names=[dt_name, tk_name]
-                )
+            if isinstance(res.index, pd.MultiIndex):
+                remaining_arrays = [
+                    res.index.get_level_values(i) for i in range(res.index.nlevels)
+                ]
             else:
-                res.index = pd.MultiIndex.from_arrays(
-                    [tk_array, res.index], names=[tk_name, dt_name]
-                )
+                remaining_arrays = [res.index]
+            tk_array = np.full(len(res), tk, dtype=object)
+            rebuilt_arrays = (
+                remaining_arrays[:tk_pos] + [tk_array] + remaining_arrays[tk_pos:]
+            )
+            res.index = pd.MultiIndex.from_arrays(rebuilt_arrays, names=orig_names)
             results.append(res)
 
         combined = pd.concat(results, axis=0)
-        return combined.sort_index()
+        return combined.sort_index() if sort_chronologically else combined
 
     # Single-asset path (requires DatetimeIndex)
     if not isinstance(data.index, pd.DatetimeIndex):
@@ -356,9 +353,26 @@ def align_t1_to_X(
             "Cannot ambiguously align a MultiIndex t1 Series to a single-level X index."
         )
 
+    def _try_utc_index(idx: pd.Index) -> pd.DatetimeIndex | None:
+        if isinstance(idx, pd.DatetimeIndex):
+            return _normalise_single_index_to_utc(idx)
+        if len(idx) > 0 and (
+            idx.dtype == object or pd.api.types.is_string_dtype(idx.dtype)
+        ):
+            try:
+                return _normalise_single_index_to_utc(idx)
+            except (TypeError, ValueError):
+                return None
+        return None
+
     if isinstance(X.index, pd.DatetimeIndex) or isinstance(t1.index, pd.DatetimeIndex):
         x_idx_utc = _normalise_single_index_to_utc(X.index)
         t1_idx_utc = _normalise_single_index_to_utc(t1.index)
+    else:
+        x_idx_utc = _try_utc_index(X.index)
+        t1_idx_utc = _try_utc_index(t1.index)
+
+    if x_idx_utc is not None and t1_idx_utc is not None:
         if not x_idx_utc.is_unique or not t1_idx_utc.is_unique:
             raise ValueError(
                 "Ambiguous duplicate timestamps detected after UTC normalisation."

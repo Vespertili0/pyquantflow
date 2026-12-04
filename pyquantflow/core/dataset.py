@@ -126,13 +126,15 @@ class _LocIndexer:
 
     def __getitem__(self, key: Any) -> QuantDataset:
         X_sub = self._ds.X.loc[key]
-        if isinstance(X_sub, pd.Series):
-            X_sub = X_sub.to_frame().T
+        is_single_row = isinstance(X_sub, pd.Series)
+        loc_key: Any = [key] if is_single_row else key
+        if is_single_row:
+            X_sub = self._ds.X.loc[loc_key]
 
         def _slice_series(s: pd.Series | None) -> pd.Series | None:
             if s is None:
                 return None
-            sub = s.loc[key]
+            sub = s.loc[loc_key]
             if not isinstance(sub, pd.Series):
                 return pd.Series([sub], index=X_sub.index, name=s.name)
             return sub
@@ -207,11 +209,20 @@ class QuantDataset:
             schema = LabelSchema(self.label_schema)
         object.__setattr__(self, "label_schema", schema)
 
-        # Build forbidden metadata column name set
+        # Validate metadata container types and build forbidden column name set
         forbidden: set[str] = set(reserved)
-        for meta_series in (self.y, self.t1, self.sample_weight):
-            if meta_series is not None and isinstance(meta_series.name, str):
-                forbidden.add(meta_series.name)
+        for field_name, meta_series in (
+            ("y", self.y),
+            ("t1", self.t1),
+            ("sample_weight", self.sample_weight),
+        ):
+            if meta_series is not None:
+                if not isinstance(meta_series, pd.Series):
+                    raise TypeError(
+                        f"{field_name} must be a pd.Series, got {type(meta_series).__name__}."
+                    )
+                if isinstance(meta_series.name, str):
+                    forbidden.add(meta_series.name)
 
         overlap = set(X_copy.columns) & forbidden
         if overlap:
@@ -221,8 +232,6 @@ class QuantDataset:
 
         # Validate y
         if self.y is not None:
-            if not isinstance(self.y, pd.Series):
-                raise TypeError(f"y must be a pd.Series, got {type(self.y).__name__}.")
             if not self.y.index.equals(X_copy.index):
                 raise ValueError("y index must exactly match X.index.")
             if schema is None:
@@ -235,10 +244,6 @@ class QuantDataset:
 
         # Validate and UTC-normalise t1
         if self.t1 is not None:
-            if not isinstance(self.t1, pd.Series):
-                raise TypeError(
-                    f"t1 must be a pd.Series, got {type(self.t1).__name__}."
-                )
             if not self.t1.index.equals(X_copy.index):
                 raise ValueError("t1 index must exactly match X.index.")
             t1_utc = normalise_utc_timestamps(self.t1)
@@ -258,10 +263,6 @@ class QuantDataset:
 
         # Validate sample_weight
         if self.sample_weight is not None:
-            if not isinstance(self.sample_weight, pd.Series):
-                raise TypeError(
-                    f"sample_weight must be a pd.Series, got {type(self.sample_weight).__name__}."
-                )
             if not self.sample_weight.index.equals(X_copy.index):
                 raise ValueError("sample_weight index must exactly match X.index.")
             if pd.api.types.is_bool_dtype(
@@ -343,6 +344,32 @@ class QuantDataset:
         )
 
 
+def _normalise_index_for_overlap(index: pd.Index) -> pd.Index:
+    """Normalise datetime-like indices to UTC so overlap checks catch mixed-TZ collisions."""
+    if isinstance(index, pd.DatetimeIndex):
+        return normalise_utc_index(index)
+    if isinstance(index, pd.MultiIndex):
+        if DEFAULT_DATETIME_LEVEL in index.names:
+            return normalise_utc_index(index, datetime_level=DEFAULT_DATETIME_LEVEL)
+        arrays = [index.get_level_values(i) for i in range(index.nlevels)]
+        changed = False
+        for i, lvl in enumerate(arrays):
+            if isinstance(lvl, pd.DatetimeIndex):
+                arrays[i] = normalise_utc_index(lvl)
+                changed = True
+        if changed:
+            return pd.MultiIndex.from_arrays(arrays, names=list(index.names))
+        return index
+    if len(index) > 0 and (
+        index.dtype == object or pd.api.types.is_string_dtype(index.dtype)
+    ):
+        try:
+            return normalise_utc_index(index)
+        except (TypeError, ValueError):
+            return index
+    return index
+
+
 @dataclass(frozen=True)
 class TrainTestSplit:
     """
@@ -375,7 +402,9 @@ class TrainTestSplit:
                 f"and test ({self.test.label_schema})."
             )
 
-        overlap = self.train.index.intersection(self.test.index)
+        train_idx_norm = _normalise_index_for_overlap(self.train.index)
+        test_idx_norm = _normalise_index_for_overlap(self.test.index)
+        overlap = train_idx_norm.intersection(test_idx_norm)
         if len(overlap) > 0:
             raise ValueError(
                 f"TrainTestSplit has {len(overlap)} overlapping index entries between train and test."
@@ -383,6 +412,8 @@ class TrainTestSplit:
 
         if self.cutoff_date is not None:
             cutoff = normalise_utc_timestamp(self.cutoff_date)
+            if pd.isna(cutoff):
+                raise ValueError("cutoff_date cannot be NaT.")
             object.__setattr__(self, "cutoff_date", cutoff)
 
             train_dt = _extract_datetime_index_if_present(self.train.index)

@@ -681,3 +681,202 @@ class TestSyntheticOraclesAndStrategies:
         assert df_nan["Close"].notna().iloc[0] and df_nan["Close"].notna().iloc[-1]
         assert len(df_vol) >= 20
         assert (df_vol["Close"] > 0).all()
+
+
+# =====================================================================
+# 5. Review Remediation Regression Contracts
+# =====================================================================
+class TestCoreReviewRegressions:
+    def test_quant_dataset_loc_single_row_preserves_index_names_and_dtypes(self):
+        dates = pd.date_range("2023-01-01", periods=3, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        X = pd.DataFrame(
+            {
+                "int_col": np.arange(len(midx), dtype=np.int64),
+                "float_col": np.linspace(0.5, 3.0, len(midx), dtype=np.float64),
+            },
+            index=midx,
+        )
+        y = pd.Series([0, 1] * 3, index=midx, name="target")
+        t1 = pd.Series(
+            midx.get_level_values("datetime") + pd.Timedelta(days=1),
+            index=midx,
+            name="t1",
+        )
+        w = pd.Series(np.ones(len(midx)), index=midx, name="sample_weight")
+        ds = QuantDataset(X=X, y=y, t1=t1, sample_weight=w, label_schema="binary")
+
+        # MultiIndex single-row loc selection
+        sub = ds.loc[(dates[0], "AAA")]
+        assert len(sub) == 1
+        assert sub.X.index.names == ["datetime", "ticker"]
+        assert sub.X["int_col"].dtype == np.int64
+        assert sub.X["float_col"].dtype == np.float64
+        # Remains compatible with downstream panel primitives
+        train_df, _ = slice_purged_train(
+            sub.X.assign(t1=sub.t1), cutoff_date=dates[2], t1_col="t1"
+        )
+        assert len(train_df) == 1
+
+        # Named single-level DatetimeIndex single-row loc selection
+        named_dates = pd.date_range(
+            "2023-01-01", periods=3, freq="1D", tz="UTC", name="datetime"
+        )
+        X_flat = pd.DataFrame(
+            {
+                "int_col": np.array([1, 2, 3], dtype=np.int64),
+                "float_col": [1.5, 2.5, 3.5],
+            },
+            index=named_dates,
+        )
+        ds_flat = QuantDataset(
+            X=X_flat,
+            y=pd.Series([0, 1, 0], index=named_dates),
+            t1=pd.Series(named_dates + pd.Timedelta(days=1), index=named_dates),
+            label_schema="binary",
+        )
+        sub_flat = ds_flat.loc[named_dates[0]]
+        assert sub_flat.X.index.name == "datetime"
+        assert sub_flat.X["int_col"].dtype == np.int64
+        assert sub_flat.X["float_col"].dtype == np.float64
+
+    def test_quant_dataset_rejects_non_series_metadata_with_type_error(self):
+        dates = pd.date_range("2023-01-01", periods=3, freq="1D", tz="UTC")
+        X = pd.DataFrame({"f1": [1.0, 2.0, 3.0]}, index=dates)
+        y_ok = pd.Series([0, 1, 0], index=dates)
+
+        with pytest.raises(TypeError, match="y must be a pd.Series"):
+            QuantDataset(X=X, y=[0, 1, 0], label_schema="binary")  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="t1 must be a pd.Series"):
+            QuantDataset(X=X, y=y_ok, t1=list(dates), label_schema="binary")  # type: ignore[arg-type]
+
+        with pytest.raises(TypeError, match="sample_weight must be a pd.Series"):
+            QuantDataset(
+                X=X,
+                y=y_ok,
+                sample_weight=np.array([1.0, 1.0, 1.0]),  # type: ignore[arg-type]
+                label_schema="binary",
+            )
+
+    def test_train_test_split_rejects_nat_cutoff_date(self):
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        X = pd.DataFrame({"f1": np.arange(6, dtype=float)}, index=dates)
+        y = pd.Series([0, 1] * 3, index=dates)
+        t1 = pd.Series(dates + pd.Timedelta(days=1), index=dates)
+        ds = QuantDataset(X=X, y=y, t1=t1, label_schema="binary")
+
+        for bad_cutoff in (pd.NaT, "NaT"):
+            with pytest.raises(ValueError, match="NaT"):
+                TrainTestSplit(
+                    train=ds.iloc[3:], test=ds.iloc[:3], cutoff_date=bad_cutoff
+                )
+
+    def test_train_test_split_rejects_mixed_tz_overlap_when_cutoff_none(self):
+        d_naive = pd.date_range("2023-01-01", periods=3, freq="1D")
+        d_utc = pd.date_range("2023-01-01", periods=3, freq="1D", tz="UTC")
+        ds_naive = QuantDataset(
+            X=pd.DataFrame({"f1": [1.0, 2.0, 3.0]}, index=d_naive),
+            y=pd.Series([0, 1, 0], index=d_naive),
+            label_schema="binary",
+        )
+        ds_utc = QuantDataset(
+            X=pd.DataFrame({"f1": [1.0, 2.0, 3.0]}, index=d_utc),
+            y=pd.Series([0, 1, 0], index=d_utc),
+            label_schema="binary",
+        )
+        with pytest.raises(ValueError, match="overlapping"):
+            TrainTestSplit(train=ds_naive, test=ds_utc, cutoff_date=None)
+
+        # MultiIndex mixed-tz overlap
+        midx_naive = pd.MultiIndex.from_product(
+            [d_naive, ["AAA"]], names=["datetime", "ticker"]
+        )
+        midx_sydney = pd.MultiIndex.from_product(
+            [d_utc.tz_convert("Australia/Sydney"), ["AAA"]],
+            names=["datetime", "ticker"],
+        )
+        ds_m1 = QuantDataset(
+            X=pd.DataFrame({"f1": [1.0, 2.0, 3.0]}, index=midx_naive),
+            y=pd.Series([0, 1, 0], index=midx_naive),
+            label_schema="binary",
+        )
+        ds_m2 = QuantDataset(
+            X=pd.DataFrame({"f1": [1.0, 2.0, 3.0]}, index=midx_sydney),
+            y=pd.Series([0, 1, 0], index=midx_sydney),
+            label_schema="binary",
+        )
+        with pytest.raises(ValueError, match="overlapping"):
+            TrainTestSplit(train=ds_m1, test=ds_m2, cutoff_date=None)
+
+    def test_apply_by_ticker_respects_sort_chronologically_false_and_3_level_multiindex(
+        self,
+    ):
+        dates = pd.date_range("2023-01-01", periods=3, freq="1D", tz="UTC")
+        # Unsorted order within BBB and AAA
+        rows = [
+            (dates[2], "BBB", 20.0),
+            (dates[0], "BBB", 10.0),
+            (dates[1], "AAA", 5.0),
+            (dates[0], "AAA", 1.0),
+        ]
+        midx = pd.MultiIndex.from_tuples(
+            [(r[0], r[1]) for r in rows], names=["datetime", "ticker"]
+        )
+        df = pd.DataFrame({"Close": [r[2] for r in rows]}, index=midx)
+
+        out_unsorted = apply_by_ticker(df, lambda s: s, sort_chronologically=False)
+        assert list(out_unsorted.index) == list(midx)
+
+        # 3-level MultiIndex(['datetime', 'ticker', 'exchange'])
+        midx3 = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"], ["ASX", "NYSE"]],
+            names=["datetime", "ticker", "exchange"],
+        )
+        df3 = pd.DataFrame({"Close": np.arange(len(midx3), dtype=float)}, index=midx3)
+        out3 = apply_by_ticker(df3, lambda s: s * 2.0)
+        assert out3.index.names == ["datetime", "ticker", "exchange"]
+        assert len(out3) == len(df3)
+        np.testing.assert_allclose(
+            out3.loc[midx3, "Close"].values, df3["Close"].values * 2.0
+        )
+
+    def test_align_t1_to_X_aligns_mixed_offset_object_string_indices(self):
+        ix_a = pd.Index(
+            ["2023-01-01T11:00:00+11:00", "2023-07-01T10:00:00+10:00"],
+            dtype=object,
+        )
+        ix_b = pd.Index(
+            ["2023-01-01T00:00:00+00:00", "2023-07-01T00:00:00+00:00"],
+            dtype=object,
+        )
+        X_obj = pd.DataFrame({"f": [1.0, 2.0]}, index=ix_a)
+        t1_obj = pd.Series(["2023-01-02T00:00:00Z", "2023-07-02T00:00:00Z"], index=ix_b)
+
+        aligned = align_t1_to_X(X_obj, t1_obj)
+        assert aligned.notna().all()
+        assert aligned.index.equals(ix_a)
+        assert aligned.iloc[0] == pd.Timestamp("2023-01-02T00:00:00Z")
+        assert aligned.iloc[1] == pd.Timestamp("2023-07-02T00:00:00Z")
+
+    def test_offline_guard_blocks_path_open_and_socket_connect_ex(self):
+        import socket
+        from pathlib import Path
+
+        with pytest.raises(RuntimeError, match="binary DB"):
+            Path("tests/stocks.db").read_bytes()
+
+        with (
+            pytest.raises(RuntimeError, match="binary DB"),
+            Path("tests/stocks.db").open("rb"),
+        ):
+            pass
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with pytest.raises(RuntimeError, match="network isolation"):
+                sock.connect_ex(("127.0.0.1", 80))
+        finally:
+            sock.close()
