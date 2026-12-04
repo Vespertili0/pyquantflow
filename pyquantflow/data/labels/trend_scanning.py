@@ -5,9 +5,6 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
-# Enable 64-bit precision
-jax.config.update("jax_enable_x64", True)
-
 
 @partial(jax.jit, static_argnames=["window"])
 def _rolling_ols_t_stat_opt(prices, window):
@@ -52,28 +49,29 @@ def trend_scanning(
     """
     An optimised, memory-safe execution of Trend Scanning via JAX.
     """
-    arr = jnp.array(series.values, dtype=jnp.float64)
     n = len(series)
 
     if isinstance(windows, int):
         windows = [windows]
 
-    t_stats_collection = []
+    with jax.enable_x64():
+        arr = jnp.array(series.values, dtype=jnp.float64)
+        t_stats_collection = []
 
-    # 1. Loop and process entirely on-device
-    for w in windows:
-        if w >= n:
-            t_stats_collection.append(jnp.full(n, jnp.nan))
-            continue
+        # 1. Loop and process entirely on-device
+        for w in windows:
+            if w >= n:
+                t_stats_collection.append(jnp.full(n, jnp.nan, dtype=jnp.float64))
+                continue
 
-        t_vals = _rolling_ols_t_stat_opt(arr, w)
+            t_vals = _rolling_ols_t_stat_opt(arr, w)
 
-        # Pad with NaNs on-device using JAX instead of breaking out to NumPy
-        padded = jnp.pad(t_vals, (0, n - t_vals.shape[0]), constant_values=jnp.nan)
-        t_stats_collection.append(padded)
+            # Pad with NaNs on-device using JAX instead of breaking out to NumPy
+            padded = jnp.pad(t_vals, (0, n - t_vals.shape[0]), constant_values=jnp.nan)
+            t_stats_collection.append(padded)
 
-    # 2. Stack and bring back to Host memory only ONCE at the end
-    all_t = np.array(jnp.stack(t_stats_collection, axis=1))
+        # 2. Stack and bring back to Host memory only ONCE at the end
+        all_t = np.array(jnp.stack(t_stats_collection, axis=1), dtype=np.float64)
     abs_t = np.abs(all_t)
 
     valid_rows = ~np.isnan(abs_t).all(axis=1)
