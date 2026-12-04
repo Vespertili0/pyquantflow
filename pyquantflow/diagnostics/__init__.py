@@ -6,9 +6,6 @@ including CUSUM event overlays, sample concurrency and uniqueness profiling, and
 trajectory auditing.
 """
 
-from . import (
-    _accessors,  # noqa: F401  # side-effect: injects methods onto AssetOrganiser
-)
 from ._renderer import DiagnosticResult, DiagnosticWarning, FigureFactory
 from .barriers import plot_barrier_trajectories
 from .clustering import plot_feature_clusters

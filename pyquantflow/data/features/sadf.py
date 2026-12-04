@@ -5,9 +5,6 @@ import jax.numpy as jnp
 import numpy as np
 import pandas as pd
 
-# Enable 64-bit precision for JAX (crucial for matrix inversion stability in finance)
-jax.config.update("jax_enable_x64", True)
-
 
 def _get_y_x(
     series: pd.Series, model: str, lags: int | list, add_const: bool
@@ -297,27 +294,31 @@ def get_sadf_jax(
     # 1. Prepare Data (Pandas/Numpy)
     X_df, y_df = _get_y_x(series, model, lags, add_const)
 
-    # 2. Convert to JAX Arrays
-    X_jax = jnp.array(X_df.values, dtype=jnp.float64)
-    y_jax = jnp.array(y_df.values.reshape(-1, 1), dtype=jnp.float64)
-
-    # 3. Determine specific logic flags
+    # 2. Determine specific logic flags
     # Original logic: if model[:2] == "sm", we use abs(adf) / length^phi
     use_abs_penalty = model.startswith("sm")
 
-    # 4. Run JAX Kernel
-    # The Kernel returns an array of size N (same as X rows).
-    sadf_values = _run_sadf_kernel(
-        X_jax, y_jax, min_length=min_length, phi=phi, use_abs_penalty=use_abs_penalty
-    )
+    # 3. Convert to JAX Arrays & Run Kernel inside a local float64 context
+    # (avoids mutating global jax_enable_x64 state for unrelated callers)
+    with jax.enable_x64():
+        X_jax = jnp.array(X_df.values, dtype=jnp.float64)
+        y_jax = jnp.array(y_df.values.reshape(-1, 1), dtype=jnp.float64)
+        sadf_values = _run_sadf_kernel(
+            X_jax,
+            y_jax,
+            min_length=min_length,
+            phi=phi,
+            use_abs_penalty=use_abs_penalty,
+        )
+        sadf_np = np.array(sadf_values, dtype=np.float64)
 
-    # 5. Convert back to Pandas
+    # 4. Convert back to Pandas
     # The JAX output aligns with the X rows.
     # We should slice the output to match the valid range if necessary,
     # but the original code returns a series indexed by molecule.
     # The JAX kernel computes for all t. Indices < min_length will be NaN.
 
-    sadf_series = pd.Series(np.array(sadf_values), index=y_df.index)
+    sadf_series = pd.Series(sadf_np, index=y_df.index)
 
     # Filter to valid min_length start (compatible with original behavior)
     sadf_series = sadf_series.iloc[min_length:]

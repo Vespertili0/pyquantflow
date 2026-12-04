@@ -8,7 +8,8 @@ Provides fast, in-memory generators for:
    and instantaneous single-bar resolutions.
 """
 
-from typing import Sequence
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 from hypothesis import strategies as st
@@ -96,7 +97,9 @@ def ohlcv_series(
 
         high_p = np.maximum(open_p, close_p) * high_mult
         low_p = np.minimum(open_p, close_p) * low_mult
-        volume = np.random.default_rng(42).integers(500, 5000, size=n_bars).astype(float)
+        volume = (
+            np.random.default_rng(42).integers(500, 5000, size=n_bars).astype(float)
+        )
 
     else:  # 'drift'
         annual_drift = draw(st.floats(min_value=-0.3, max_value=0.3))
@@ -209,9 +212,13 @@ def event_horizon_series(
         total_bars = len(dates)
 
     if pattern is None:
-        pattern = draw(st.sampled_from(["multi_bar", "back_to_back", "instantaneous", "mixed"]))
+        pattern = draw(
+            st.sampled_from(["multi_bar", "back_to_back", "instantaneous", "mixed"])
+        )
 
-    n_events = draw(st.integers(min_value=min_events, max_value=min(max_events, total_bars - 2)))
+    n_events = draw(
+        st.integers(min_value=min_events, max_value=min(max_events, total_bars - 2))
+    )
 
     if pattern == "back_to_back":
         # Strictly consecutive events: [t0, t1], [t1, t2], [t2, t3], ...
@@ -282,3 +289,246 @@ def event_horizon_series(
         t1 = pd.Series(t1_vals.values, index=t0_vals, name="t1")
 
     return t1, dates
+
+
+@st.composite
+def mixed_tz_panel(
+    draw,
+    min_bars: int = 25,
+    max_bars: int = 75,
+    include_naive: bool = True,
+) -> dict[str, pd.DataFrame]:
+    """
+    Generate a ticker-keyed dict of OHLCV DataFrames across heterogeneous
+    timezones (including DST-observing zones and optional tz-naive frames)
+    with staggered listing dates.
+    """
+    tz_choices: list[str | None] = [
+        "Australia/Sydney",
+        "America/New_York",
+        "Europe/London",
+        "UTC",
+    ]
+    if include_naive:
+        tz_choices.append(None)
+
+    n_tickers = draw(st.integers(min_value=2, max_value=4))
+    n_bars = draw(st.integers(min_value=min_bars, max_value=max_bars))
+    selected_tzs = draw(
+        st.lists(
+            st.sampled_from(tz_choices),
+            min_size=n_tickers,
+            max_size=n_tickers,
+        )
+    )
+
+    data_map: dict[str, pd.DataFrame] = {}
+    for i, tz in enumerate(selected_tzs):
+        stagger_days = (
+            draw(st.integers(min_value=1, max_value=min(20, n_bars // 2)))
+            if i > 0
+            else 0
+        )
+        start_ts = pd.Timestamp("2023-02-15") + pd.Timedelta(days=stagger_days)
+        tk_bars = max(10, n_bars - stagger_days)
+        dates = pd.date_range(start_ts, periods=tk_bars, freq="1D", tz=tz)
+
+        rng = np.random.default_rng(draw(st.integers(min_value=0, max_value=100_000)))
+        base = draw(st.floats(min_value=20.0, max_value=200.0))
+        rets = rng.normal(0.0003, 0.015, size=tk_bars)
+        close = base * np.exp(np.cumsum(rets))
+        open_p = np.roll(close, 1)
+        open_p[0] = base
+        high = np.maximum(open_p, close) * (
+            1.0 + rng.uniform(0.001, 0.02, size=tk_bars)
+        )
+        low = np.minimum(open_p, close) * (1.0 - rng.uniform(0.001, 0.02, size=tk_bars))
+        volume = rng.uniform(1000.0, 50000.0, size=tk_bars)
+
+        data_map[f"SYM_{i}"] = pd.DataFrame(
+            {
+                "Open": open_p,
+                "High": high,
+                "Low": low,
+                "Close": close,
+                "Volume": volume,
+            },
+            index=dates,
+        )
+
+    return data_map
+
+
+@st.composite
+def non_unique_index_frame(
+    draw,
+    min_rows: int = 6,
+    max_rows: int = 30,
+    multi_index: bool | None = None,
+) -> pd.DataFrame:
+    """
+    Generate a DataFrame guaranteed to contain at least one duplicated index
+    entry (either flat DatetimeIndex or MultiIndex(['datetime', 'ticker'])).
+    """
+    n_rows = draw(st.integers(min_value=min_rows, max_value=max_rows))
+    if multi_index is None:
+        multi_index = draw(st.booleans())
+
+    base_dates = pd.date_range("2023-01-01", periods=n_rows, freq="1D", tz="UTC")
+    dup_src = draw(st.integers(min_value=0, max_value=n_rows - 2))
+    dup_dst = draw(st.integers(min_value=dup_src + 1, max_value=n_rows - 1))
+
+    dates_list = list(base_dates)
+    dates_list[dup_dst] = dates_list[dup_src]
+
+    if multi_index:
+        tickers = ["AAA"] * n_rows
+        idx: pd.Index = pd.MultiIndex.from_arrays(
+            [pd.DatetimeIndex(dates_list), tickers],
+            names=["datetime", "ticker"],
+        )
+    else:
+        idx = pd.DatetimeIndex(dates_list, name="datetime")
+
+    return pd.DataFrame(
+        {
+            "f1": np.linspace(0.0, 1.0, n_rows),
+            "Close": 100.0 + np.arange(n_rows, dtype=np.float64),
+        },
+        index=idx,
+    )
+
+
+@st.composite
+def interior_nan_ohlcv(
+    draw,
+    min_bars: int = 25,
+    max_bars: int = 80,
+    tz: str | None = "UTC",
+) -> pd.DataFrame:
+    """
+    Generate an OHLCV DataFrame with valid leading and trailing bars and at
+    least one interior NaN gap.
+    """
+    df = draw(ohlcv_series(min_bars=min_bars, max_bars=max_bars, regime="drift", tz=tz))
+    df = df.copy()
+    n_bars = len(df)
+    n_holes = draw(st.integers(min_value=1, max_value=min(5, max(1, n_bars // 6))))
+    hole_positions = draw(
+        st.lists(
+            st.integers(min_value=2, max_value=n_bars - 3),
+            min_size=n_holes,
+            max_size=n_holes,
+            unique=True,
+        )
+    )
+    for pos in hole_positions:
+        df.iloc[pos, df.columns.get_loc("Close")] = np.nan
+        if draw(st.booleans()):
+            df.iloc[pos, df.columns.get_loc("High")] = np.nan
+            df.iloc[pos, df.columns.get_loc("Low")] = np.nan
+    return df
+
+
+@st.composite
+def extreme_vol_ohlcv(
+    draw,
+    min_bars: int = 25,
+    max_bars: int = 80,
+    allow_inverted_hl: bool = False,
+    tz: str | None = "UTC",
+) -> pd.DataFrame:
+    """
+    Generate an extreme-volatility OHLCV DataFrame with large jump shocks
+    (capable of driving rolling volatility > 1.0) while keeping Close > 0.
+    """
+    n_bars = draw(st.integers(min_value=min_bars, max_value=max_bars))
+    dates = pd.date_range("2023-01-01", periods=n_bars, freq="1D", tz=tz)
+    rng = np.random.default_rng(draw(st.integers(min_value=0, max_value=100_000)))
+    vol = draw(st.floats(min_value=0.15, max_value=0.60))
+
+    # Log-normal extreme shocks keep Close strictly positive
+    log_rets = rng.normal(0.0, vol, size=n_bars)
+    # Inject at least one massive jump shock
+    shock_idx = draw(st.integers(min_value=2, max_value=n_bars - 2))
+    log_rets[shock_idx] = draw(st.sampled_from([-1.5, 1.5, -2.0, 2.0]))
+    close = np.maximum(100.0 * np.exp(np.cumsum(log_rets)), 1e-3)
+    open_p = np.roll(close, 1)
+    open_p[0] = 100.0
+    high = np.maximum(open_p, close) * (1.0 + rng.uniform(0.01, 0.25, size=n_bars))
+    low = np.maximum(
+        np.minimum(open_p, close) * (1.0 - rng.uniform(0.01, 0.25, size=n_bars)),
+        1e-4,
+    )
+    if allow_inverted_hl and draw(st.booleans()):
+        inv_idx = draw(st.integers(min_value=1, max_value=n_bars - 1))
+        high[inv_idx], low[inv_idx] = low[inv_idx] * 0.9, high[inv_idx] * 1.1
+
+    volume = rng.uniform(100.0, 50000.0, size=n_bars)
+    return pd.DataFrame(
+        {
+            "Open": open_p,
+            "High": high,
+            "Low": low,
+            "Close": close,
+            "Volume": volume,
+        },
+        index=dates,
+    )
+
+
+@st.composite
+def quant_dataset_strategy(
+    draw,
+    min_samples: int = 8,
+    max_samples: int = 40,
+    multi_asset: bool | None = None,
+):
+    """
+    Generate a valid, immutable ``QuantDataset`` across all three
+    ``LabelSchema`` variants (``binary``, ``signed_ternary``,
+    ``ordinal_ternary``) with aligned UTC ``t1`` and non-negative finite
+    ``sample_weight``.
+    """
+    from pyquantflow.core import LabelSchema, QuantDataset
+
+    schema = draw(
+        st.sampled_from(
+            [
+                LabelSchema.BINARY,
+                LabelSchema.SIGNED_TERNARY,
+                LabelSchema.ORDINAL_TERNARY,
+            ]
+        )
+    )
+    if multi_asset is None:
+        multi_asset = draw(st.booleans())
+
+    n_days = draw(st.integers(min_value=min_samples, max_value=max_samples))
+    dates = pd.date_range("2023-01-01", periods=n_days, freq="1D", tz="UTC")
+    if multi_asset:
+        idx: pd.Index = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        dt_vals = idx.get_level_values("datetime")
+    else:
+        idx = dates
+        dt_vals = dates
+
+    n = len(idx)
+    rng = np.random.default_rng(draw(st.integers(min_value=0, max_value=100_000)))
+    n_feats = draw(st.integers(min_value=1, max_value=4))
+    X = pd.DataFrame(
+        {f"feat_{i}": rng.normal(0.0, 1.0, size=n) for i in range(n_feats)},
+        index=idx,
+    )
+
+    allowed = sorted(schema.allowed_values)
+    y_vals = rng.choice(allowed, size=n)
+    y = pd.Series(y_vals, index=idx, name="target")
+
+    horizon = draw(st.integers(min_value=1, max_value=5))
+    t1 = pd.Series(dt_vals + pd.Timedelta(days=horizon), index=idx, name="t1")
+    w = pd.Series(rng.uniform(0.0, 2.0, size=n), index=idx, name="sample_weight")
+
+    return QuantDataset(X=X, y=y, t1=t1, sample_weight=w, label_schema=schema)
