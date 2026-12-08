@@ -95,7 +95,7 @@ def fetch_quarterly_data(
     for year, timeframes in time_dict.items():
         year_int = int(year)
         for t in timeframes:
-            if t not in all_period:
+            if isinstance(t, bool) or t not in all_period:
                 raise ValueError(
                     f"Invalid quarter {t!r} for year {year_int}; expected one of 1, 2, 3, 4."
                 )

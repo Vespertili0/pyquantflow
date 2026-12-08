@@ -197,7 +197,9 @@ class TestTripleBarrier:
 
         # Incomplete window
         prices_inc = pd.Series([100.0, 105.0, 100.0], index=dates[:3])
-        df_inc = apply_triple_barrier(prices_inc, sl_col.iloc[:3], tp_mult=2.0, horizon=5)
+        df_inc = apply_triple_barrier(
+            prices_inc, sl_col.iloc[:3], tp_mult=2.0, horizon=5
+        )
         assert np.isnan(df_inc["label"].iloc[0])
         assert pd.isna(df_inc["t1"].iloc[0])
         assert np.isnan(df_inc["tbl_return"].iloc[0])
@@ -405,7 +407,6 @@ class TestSampleWeights:
         bars_with_nat = bars_ns.as_unit("us").insert(2, pd.NaT)
         w_nat_bars = get_sample_weights(t1_s, bar_index=bars_with_nat)
         np.testing.assert_allclose(w_nat_bars.values, expected, rtol=1e-12)
-
 
     def test_no_full_series_median_leakage_and_no_iloc0_overwrite(self):
         """

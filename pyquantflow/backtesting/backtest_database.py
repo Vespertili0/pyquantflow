@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import sqlite3
+
 import numpy as np
 
 logger = logging.getLogger(__name__)

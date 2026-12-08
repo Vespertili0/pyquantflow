@@ -43,7 +43,9 @@ class TestAsxUniverseIntegrity:
             ("asx100", asx.asx100),
             ("asx200", asx.asx200),
         ):
-            assert "AMCDD.AX" not in universe, f"Deferred ticker AMCDD.AX found in {name}"
+            assert "AMCDD.AX" not in universe, (
+                f"Deferred ticker AMCDD.AX found in {name}"
+            )
 
         assert "AMC.AX" in asx.asx100
         assert "AMC.AX" in asx.asx200

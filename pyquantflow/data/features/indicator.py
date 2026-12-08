@@ -70,10 +70,35 @@ def ICHIMOKU(
         ``(tenkan_sen, kijun_sen, span_a, span_b, span_a_shifted, span_b_shifted, None)``
     """
     _ = close
+    for name, val in (
+        ("tenkan_period", tenkan_period),
+        ("kijun_period", kijun_period),
+        ("senkou_b_period", senkou_b_period),
+    ):
+        if val < 1:
+            raise ValueError(f"'{name}' must be at least 1, got {val}.")
+    if displacement < 0:
+        raise ValueError(
+            f"'displacement' must be non-negative to prevent lookahead leakage, got {displacement}."
+        )
+
     if isinstance(high, pd.Series) and isinstance(low, pd.Series):
         if not high.index.equals(low.index):
-            raise ValueError("Input 'high' and 'low' Series must have identical indices.")
+            raise ValueError(
+                "Input 'high' and 'low' Series must have identical indices."
+            )
         if isinstance(high.index, pd.MultiIndex):
+            if len(high) == 0:
+                empty = np.empty(0, dtype=np.float64)
+                return (
+                    empty.copy(),
+                    empty.copy(),
+                    empty.copy(),
+                    empty.copy(),
+                    empty.copy(),
+                    empty.copy(),
+                    None,
+                )
             panel = pd.DataFrame({"high": high, "low": low}, index=high.index)
             res_df = apply_by_ticker(
                 panel,
@@ -144,14 +169,21 @@ def _rogersatchell_single(
     if not (h_var.shape == l_var.shape == o_var.shape == c_var.shape):
         raise ValueError("All input arrays must have the same shape.")
 
-    for name, arr in (("high", h_var), ("low", l_var), ("open", o_var), ("close", c_var)):
+    for name, arr in (
+        ("high", h_var),
+        ("low", l_var),
+        ("open", o_var),
+        ("close", c_var),
+    ):
         valid = arr[~np.isnan(arr)]
         if np.any(valid <= 0.0):
             raise ValueError(f"Input '{name}' prices must be strictly positive (> 0).")
 
     valid_hl = ~np.isnan(h_var) & ~np.isnan(l_var)
     if np.any(h_var[valid_hl] < l_var[valid_hl]):
-        raise ValueError("Input 'high' prices must be greater than or equal to 'low' prices.")
+        raise ValueError(
+            "Input 'high' prices must be greater than or equal to 'low' prices."
+        )
 
     n = h_var.shape[0]
     if timeperiod > n:
@@ -161,7 +193,7 @@ def _rogersatchell_single(
     term2 = np.log(l_var / c_var) * np.log(l_var / o_var)
     rs_daily = term1 + term2
 
-    if np.isnan(rs_daily).any():
+    if not np.isfinite(rs_daily).all():
         rs_mean = pd.Series(rs_daily).rolling(window=timeperiod).mean().to_numpy()
     else:
         ret = np.cumsum(rs_daily, dtype=np.float64)
@@ -196,9 +228,7 @@ def ROGERSATCHELL(high, low, open, close, timeperiod: int = 30):
     if timeperiod < 1:
         raise ValueError(f"'timeperiod' must be at least 1, got {timeperiod}.")
 
-    series_inputs = [
-        isinstance(x, pd.Series) for x in (high, low, open, close)
-    ]
+    series_inputs = [isinstance(x, pd.Series) for x in (high, low, open, close)]
     if all(series_inputs):
         if not (
             high.index.equals(low.index)
@@ -207,6 +237,8 @@ def ROGERSATCHELL(high, low, open, close, timeperiod: int = 30):
         ):
             raise ValueError("All input OHLC Series must have identical indices.")
         if isinstance(high.index, pd.MultiIndex):
+            if len(high) == 0:
+                return np.empty(0, dtype=np.float64)
             panel = pd.DataFrame(
                 {"high": high, "low": low, "open": open, "close": close},
                 index=high.index,
@@ -386,6 +418,11 @@ def EMA_RIBBON(
         ):
             raise ValueError("All input OHLC Series must have identical indices.")
         if isinstance(close.index, pd.MultiIndex):
+            if len(close) == 0:
+                w_start = max(sorted_periods[-1], rs_period) * 3
+                raise ValueError(
+                    f"Input series length (0) must exceed warm-up length W_start ({w_start})."
+                )
             panel = pd.DataFrame(
                 {"open": open, "high": high, "low": low, "close": close},
                 index=close.index,

@@ -951,11 +951,15 @@ class TestIntegerOrdinalIndexSupport:
         ],
     )
     def test_float_and_bool_indices_still_rejected(self, bad_index):
-        X = pd.DataFrame({"f1": np.arange(len(bad_index), dtype=float)}, index=bad_index)
+        X = pd.DataFrame(
+            {"f1": np.arange(len(bad_index), dtype=float)}, index=bad_index
+        )
         with pytest.raises(TypeError, match="datetime-like"):
             list(PurgedKFoldCV(n_splits=2, t1=None).split(X))
         with pytest.raises(TypeError, match="datetime-like"):
-            list(CombinatorialPurgedKFold(n_splits=2, n_test_splits=1, t1=None).split(X))
+            list(
+                CombinatorialPurgedKFold(n_splits=2, n_test_splits=1, t1=None).split(X)
+            )
 
 
 if __name__ == "__main__":

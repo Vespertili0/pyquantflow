@@ -365,9 +365,7 @@ class TestEMA_RIBBON(unittest.TestCase):
         price=st.floats(min_value=10.0, max_value=200.0),
         length=st.integers(min_value=350, max_value=450),
     )
-    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(
-        self, price, length
-    ):
+    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(self, price, length):
         """
         Property Test: Strict verification that flatline pricing produces exactly rho_t = 0.0
         and non-negative Rogers-Satchell volatility across default ribbon scales.
@@ -443,7 +441,9 @@ class TestWave1BIndicatorContracts:
         df_b = oracle_c_short_t200_series(seed=2).iloc[:100].copy()
         df_a.index = dates
         df_b.index = dates
-        panel = pd.concat({"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]).swaplevel()
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
 
         out_panel = EMA_RIBBON(
             panel["Open"],
@@ -461,7 +461,7 @@ class TestWave1BIndicatorContracts:
             timeperiods=(5, 10, 15),
             rs_period=5,
         )
-        b_mask = (panel.index.get_level_values("ticker") == "BBB")
+        b_mask = panel.index.get_level_values("ticker") == "BBB"
         for arr_panel, arr_b in zip(out_panel, out_b, strict=True):
             np.testing.assert_allclose(arr_panel[b_mask], arr_b, equal_nan=True)
 
@@ -487,7 +487,9 @@ class TestWave1BIndicatorContracts:
         df_b = oracle_c_short_t200_series(seed=20).iloc[:50].copy()
         df_a.index = dates
         df_b.index = dates
-        panel = pd.concat({"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]).swaplevel()
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
 
         vol_panel = ROGERSATCHELL(
             panel["High"], panel["Low"], panel["Open"], panel["Close"], timeperiod=10
@@ -511,7 +513,9 @@ class TestWave1BIndicatorContracts:
         df_b = oracle_c_short_t200_series(seed=4).iloc[:70].copy()
         df_a.index = dates_a
         df_b.index = dates_a
-        panel = pd.concat({"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]).swaplevel()
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
 
         out_panel = ICHIMOKU(panel["High"], panel["Low"])
         out_b = ICHIMOKU(df_b["High"], df_b["Low"])
@@ -522,7 +526,9 @@ class TestWave1BIndicatorContracts:
 
     def test_fractional_diff_explicit_d_zero_naming_on_multiindex(self):
         dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
-        idx = pd.MultiIndex.from_product([dates, ["AAA", "BBB"]], names=["datetime", "ticker"])
+        idx = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
         s = pd.Series(np.linspace(100.0, 180.0, len(idx)), index=idx)
 
         res = FRACTIONAL_DIFF(s, d=0.0)
@@ -537,9 +543,9 @@ class TestWave1BIndicatorContracts:
         close = df["Close"]
 
         res_indicator = SADF_JAX(close, model="sm_poly_1", lags=1, min_length=15)
-        res_direct = get_sadf_jax(close, model="sm_poly_1", lags=1, min_length=15).reindex(
-            close.index
-        )
+        res_direct = get_sadf_jax(
+            close, model="sm_poly_1", lags=1, min_length=15
+        ).reindex(close.index)
         np.testing.assert_allclose(
             res_indicator.to_numpy(), res_direct.to_numpy(), equal_nan=True
         )

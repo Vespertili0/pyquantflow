@@ -237,7 +237,9 @@ class PSCDiagnostics:
 
         enriched = self._obj.transform(X).copy()
         if hasattr(y_true, "ndim") and y_true.ndim == 2:
-            enriched["label"] = y_true.iloc[:, 0] if hasattr(y_true, "iloc") else y_true[:, 0]
+            enriched["label"] = (
+                y_true.iloc[:, 0] if hasattr(y_true, "iloc") else y_true[:, 0]
+            )
         else:
             enriched["label"] = y_true
 

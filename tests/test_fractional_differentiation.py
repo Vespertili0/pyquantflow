@@ -128,7 +128,9 @@ class TestADFAndFFDContracts:
         assert np.isfinite(t_native)
         np.testing.assert_allclose(t_native, t_ref, rtol=1e-6, atol=1e-6)
 
-    def test_adf_test_stat_handles_large_offset_without_normal_equation_instability(self):
+    def test_adf_test_stat_handles_large_offset_without_normal_equation_instability(
+        self,
+    ):
         """QR/SVD covariance estimation must remain accurate under large constant offsets."""
         rng = np.random.default_rng(99)
         n = 120
@@ -157,7 +159,9 @@ class TestADFAndFFDContracts:
         assert isinstance(res_empty, pd.Series)
         assert len(res_empty) == 0
 
-        short = pd.Series([100.0], index=pd.date_range("2023-01-01", periods=1, tz="UTC"))
+        short = pd.Series(
+            [100.0], index=pd.date_range("2023-01-01", periods=1, tz="UTC")
+        )
         res_short = frac_diff_ffd(short, d=0.5, thres=1e-4)
         assert len(res_short) == 1
         assert np.isnan(res_short.iloc[0])
@@ -165,7 +169,9 @@ class TestADFAndFFDContracts:
     def test_adf_test_stat_short_and_rank_deficient_return_nan(self):
         assert np.isnan(_adf_test_stat(pd.Series([10.0, 11.0]), lags=1))
         assert np.isnan(_adf_test_stat(pd.Series([5.0] * 10), lags=1))
-        assert np.isnan(_adf_test_stat(pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), lags=1))
+        assert np.isnan(
+            _adf_test_stat(pd.Series([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), lags=1)
+        )
 
     @patch("numpy.linalg.lstsq")
     def test_adf_test_stat_lstsq_linalg_error_returns_nan(self, mock_lstsq):
@@ -303,9 +309,7 @@ class TestHypothesisFFDAndADF:
             X_analytic = np.column_stack([y[:-1], np.ones(len(Y_analytic))])
         else:
             Y_analytic = dy[lags:]
-            lagged_diffs = [
-                dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)
-            ]
+            lagged_diffs = [dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)]
             X_analytic = np.column_stack(
                 [y[lags:-1], np.ones(len(Y_analytic))] + lagged_diffs
             )

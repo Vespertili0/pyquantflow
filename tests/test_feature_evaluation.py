@@ -1,10 +1,10 @@
 import unittest
 from unittest.mock import patch
 
-from hypothesis import given, settings
-from hypothesis import strategies as st
 import numpy as np
 import pandas as pd
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, f1_score, log_loss
 from sklearn.model_selection import KFold

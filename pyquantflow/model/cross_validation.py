@@ -83,6 +83,8 @@ def _prepare_temporal_arrays(
         return times_arr, unique_times, None, None
 
     times_arr = normalise_utc_timestamps(raw_times).dt.tz_convert(None).to_numpy()
+    if np.isnat(times_arr).any():
+        raise ValueError("X datetime index contains NaT timestamps.")
 
     if t1 is not None:
         aligned_t1 = align_t1_to_X(X, t1, datetime_level=datetime_level)

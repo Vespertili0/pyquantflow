@@ -30,8 +30,12 @@ class TestFeatureTransformersMultiIndexAndParams:
         """MultiIndex panels must be transformed per ticker with zero cross-ticker bleed."""
         dates = pd.date_range("2023-01-01", periods=60, freq="1D", tz="UTC")
         rng = np.random.default_rng(42)
-        s_a = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 60))), index=dates)
-        s_b = pd.Series(500.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, 60))), index=dates)
+        s_a = pd.Series(
+            100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 60))), index=dates
+        )
+        s_b = pd.Series(
+            500.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, 60))), index=dates
+        )
 
         midx = pd.MultiIndex.from_arrays(
             [
@@ -40,7 +44,9 @@ class TestFeatureTransformersMultiIndexAndParams:
             ],
             names=["datetime", "ticker"],
         )
-        panel_df = pd.DataFrame({"Close": np.concatenate([s_a.values, s_b.values])}, index=midx)
+        panel_df = pd.DataFrame(
+            {"Close": np.concatenate([s_a.values, s_b.values])}, index=midx
+        )
         panel_s = panel_df["Close"]
 
         t = FractionalDiffTransformer(d=0.4, thres=1e-3)
@@ -71,12 +77,12 @@ class TestFeatureTransformersMultiIndexAndParams:
         df = oracle_c_short_t200_series(seed=17)
         log_close = np.log(df["Close"].iloc[:80])
 
-        res_no_trend = GSADFTransformer(min_length=20, add_trend=False, lags=1).fit_transform(
-            log_close
-        )
-        res_with_trend = GSADFTransformer(min_length=20, add_trend=True, lags=1).fit_transform(
-            log_close
-        )
+        res_no_trend = GSADFTransformer(
+            min_length=20, add_trend=False, lags=1
+        ).fit_transform(log_close)
+        res_with_trend = GSADFTransformer(
+            min_length=20, add_trend=True, lags=1
+        ).fit_transform(log_close)
 
         assert len(res_no_trend) == len(log_close)
         assert len(res_with_trend) == len(log_close)
@@ -91,14 +97,20 @@ class TestFeatureTransformersMultiIndexAndParams:
         """GSADFTransformer must isolate tickers on MultiIndex panels."""
         dates = pd.date_range("2023-01-01", periods=50, freq="1D", tz="UTC")
         rng = np.random.default_rng(7)
-        s_a = pd.Series(np.log(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 50)))), index=dates)
-        s_b = pd.Series(np.log(500.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, 50)))), index=dates)
+        s_a = pd.Series(
+            np.log(100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 50)))), index=dates
+        )
+        s_b = pd.Series(
+            np.log(500.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, 50)))), index=dates
+        )
 
         midx = pd.MultiIndex.from_arrays(
             [np.concatenate([dates, dates]), ["AAA"] * 50 + ["BBB"] * 50],
             names=["datetime", "ticker"],
         )
-        panel_s = pd.Series(np.concatenate([s_a.values, s_b.values]), index=midx, name="Close")
+        panel_s = pd.Series(
+            np.concatenate([s_a.values, s_b.values]), index=midx, name="Close"
+        )
 
         t = GSADFTransformer(min_length=15, add_trend=False, lags=1)
         out_panel = t.fit_transform(panel_s)
@@ -243,9 +255,9 @@ class TestForwardLookingLabellersAntiLeakage:
             equal_nan=True,
         )
         aaa_t1 = out_panel.xs("AAA", level="ticker")["t1"].dropna()
-        assert all(
-            not isinstance(val, tuple) for val in aaa_t1
-        ), "AAA t1 values must not contain cross-ticker MultiIndex tuples."
+        assert all(not isinstance(val, tuple) for val in aaa_t1), (
+            "AAA t1 values must not contain cross-ticker MultiIndex tuples."
+        )
 
     def test_triple_barrier_labeler_uses_geometric_barriers_matching_factory(
         self, oracle_a_extreme_vol

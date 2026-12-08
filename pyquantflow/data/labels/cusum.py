@@ -97,6 +97,8 @@ def get_cusum_events(
             s_neg = 0.0
             t_events.append(times[i])
 
+    if not t_events:
+        return pd.DatetimeIndex([], tz=series.index.tz)
     return pd.DatetimeIndex(t_events)
 
 

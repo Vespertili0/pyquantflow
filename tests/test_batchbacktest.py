@@ -194,7 +194,7 @@ def test_calculate_averages_empty(backtester):
 def test_calculate_averages_with_errors_and_nans(backtester):
     """
     Test averaging logic with errors, NaNs, and Timedelta values.
-    
+
     Mathematically reconciled:
     Non-additive portfolio metrics such as Win Rate and Profit Factor must not
     be averaged arithmetically across assets. Win Rate must be pooled:

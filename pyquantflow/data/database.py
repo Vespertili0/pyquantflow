@@ -59,6 +59,10 @@ class DatabaseManager:
             if db_dir and not os.path.exists(db_dir):
                 os.makedirs(db_dir)
         self.split_drift_tol = float(split_drift_tol)
+        if not np.isfinite(self.split_drift_tol) or self.split_drift_tol < 0.0:
+            raise ValueError(
+                f"split_drift_tol must be finite and non-negative, got {split_drift_tol!r}."
+            )
         self.conn = sqlite3.connect(db_path)
         self.create_tables()
 
@@ -204,6 +208,7 @@ class DatabaseManager:
         clean = df.copy()
         if isinstance(clean.columns, pd.MultiIndex):
             clean.columns = clean.columns.get_level_values(0)
+            clean = clean.loc[:, ~clean.columns.duplicated(keep="first")]
 
         clean = normalise_utc_index(clean)
 
@@ -216,9 +221,7 @@ class DatabaseManager:
             return clean
 
         # Ensure all required OHLCV columns are finite numbers
-        ohlcv_values = clean[list(_OHLCV_COLUMNS)].apply(
-            pd.to_numeric, errors="coerce"
-        )
+        ohlcv_values = clean[list(_OHLCV_COLUMNS)].apply(pd.to_numeric, errors="coerce")
         finite_mask = np.isfinite(ohlcv_values.to_numpy(dtype=np.float64)).all(axis=1)
         dropped = int((~finite_mask).sum())
         if dropped > 0:
@@ -573,9 +576,7 @@ class DatabaseManager:
                         skip_max_date_lookup=True,
                     )
             except _BATCH_ERRORS as exc:
-                logger.error(
-                    f"Error updating {ticker} in batch: {type(exc).__name__}"
-                )
+                logger.error(f"Error updating {ticker} in batch: {type(exc).__name__}")
 
         self.conn.commit()
         logger.info(f"Batch update completed for {len(unique_tickers)} tickers.")
@@ -617,7 +618,7 @@ class DatabaseManager:
             self._SQL_SELECT_PRICE_DATA,
             self.conn,
             params=(ticker_id,),
-            parse_dates={"datetime": {"utc": True}},
+            parse_dates={"datetime": {"utc": True, "format": "mixed"}},
         )
 
         if not df.empty:

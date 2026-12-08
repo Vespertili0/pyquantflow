@@ -278,7 +278,9 @@ class TestCorwinSchultz(unittest.TestCase):
         """
         high = np.array([101.0, 102.0, 101.5, 103.0, 102.0, 103.5])
         low = np.array([99.0, 98.0, 99.5, 97.0, 98.0, 96.5])
-        expected = np.array([np.nan, np.nan, np.nan, 0.01014864, 0.01609489, 0.02087844])
+        expected = np.array(
+            [np.nan, np.nan, np.nan, 0.01014864, 0.01609489, 0.02087844]
+        )
 
         result = CORWIN_SCHULTZ(high, low, window=3)
         np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-8)
@@ -325,8 +327,12 @@ class TestWave1BMicrostructureContracts:
 
     def test_corwin_schultz_multiindex_checks_low_index_and_isolates_tickers(self):
         dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
-        midx_a = pd.MultiIndex.from_product([dates, ["AAA", "BBB"]], names=["datetime", "ticker"])
-        midx_b = pd.MultiIndex.from_product([dates, ["AAA", "CCC"]], names=["datetime", "ticker"])
+        midx_a = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        midx_b = pd.MultiIndex.from_product(
+            [dates, ["AAA", "CCC"]], names=["datetime", "ticker"]
+        )
         h = pd.Series(np.full(len(midx_a), 102.0), index=midx_a)
         l_bad = pd.Series(np.full(len(midx_b), 98.0), index=midx_b)
         with pytest.raises(ValueError, match="indices"):

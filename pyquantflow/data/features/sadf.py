@@ -22,9 +22,11 @@ def _get_y_x(
     x["y_lagged"] = series_df.shift(1)
     y = series_diff.copy()
 
-    # Drop any row with missing response, lagged level, or lagged differences
-    # without stitching across interior NaN gaps.
-    valid_mask = y.notna().all(axis=1) & x.notna().all(axis=1)
+    # Drop any row with missing or non-finite response, lagged level, or lagged
+    # differences without stitching across interior gaps.
+    valid_mask = np.isfinite(y.to_numpy(dtype=np.float64)).all(axis=1) & np.isfinite(
+        x.to_numpy(dtype=np.float64)
+    ).all(axis=1)
     x = x.loc[valid_mask].copy()
     y = y.loc[valid_mask].copy()
 
@@ -88,9 +90,15 @@ def _get_y_x(
 def _lag_df(df: pd.DataFrame, lags: int | list[int]) -> pd.DataFrame:
     """Apply lags to a DataFrame without dropping intermediate NaNs."""
     if isinstance(lags, int):
+        if lags < 0:
+            raise ValueError(f"'lags' must be non-negative, got {lags}.")
         lags = list(range(1, lags + 1))
     else:
         lags = [int(lag) for lag in lags]
+        if any(lag < 1 for lag in lags):
+            raise ValueError(
+                f"Explicit lag orders must be strictly positive (>= 1), got {lags}."
+            )
 
     lagged_dfs = []
     for lag in lags:
@@ -179,7 +187,7 @@ def _run_sadf_kernel(
         stats_processed = jnp.where(use_abs_penalty, jnp.abs(t_stats), t_stats)
 
         if phi > 0.0:
-            penalty = lengths**phi
+            penalty = jnp.maximum(lengths, 1) ** phi
             stats_processed = stats_processed / penalty
 
         stats_masked = jnp.where(
@@ -238,6 +246,8 @@ def get_sadf_jax(
 
     if min_length <= 0:
         raise ValueError(f"'min_length' must be positive, got {min_length}.")
+    if not np.isfinite(phi) or phi < 0.0:
+        raise ValueError(f"'phi' must be finite and non-negative, got {phi}.")
 
     X_df, y_df = _get_y_x(series, model, lags, add_const)
     n_regressors = X_df.shape[1]

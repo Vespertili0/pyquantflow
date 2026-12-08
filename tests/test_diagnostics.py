@@ -339,7 +339,7 @@ class TestConcurrencyProfiler(unittest.TestCase):
         barrier_df = make_barrier_labels()
         weights = barrier_df["sample_weight"]
         res = plot_sample_concurrency(barrier_df["t1"], weight_series=weights)
-        expected_kish_ess = float((weights.sum() ** 2) / ((weights ** 2).sum()))
+        expected_kish_ess = float((weights.sum() ** 2) / ((weights**2).sum()))
         self.assertAlmostEqual(res.metadata["effective_sample_size"], expected_kish_ess)
 
         # Scale invariance check: N_eff(c * w) == N_eff(w)

@@ -422,15 +422,11 @@ def test_oracle_f_split_seam_triggers_atomic_full_history_refresh(oracle_f_split
             oracle_f_split_seam.expected_adjusted["Volume"].to_numpy(),
             rtol=1e-9,
         )
-        post_split_ret = (
-            stored["Close"].iloc[-1] / stored["Close"].iloc[-2]
-        ) - 1.0
+        post_split_ret = (stored["Close"].iloc[-1] / stored["Close"].iloc[-2]) - 1.0
         assert np.isclose(
             post_split_ret, oracle_f_split_seam.expected_post_split_return
         )
-        assert not np.isclose(
-            post_split_ret, oracle_f_split_seam.naive_cliff_return
-        )
+        assert not np.isclose(post_split_ret, oracle_f_split_seam.naive_cliff_return)
 
 
 @pytest.mark.offline
@@ -528,9 +524,7 @@ def test_interval_routing_non_1d_non_1h_uses_yf_download():
         assert mock_yf.call_args.kwargs["interval"] == "15m"
 
         cursor = db.conn.cursor()
-        cursor.execute(
-            "SELECT interval FROM tickers WHERE ticker = ?", ("INTRA.AX",)
-        )
+        cursor.execute("SELECT interval FROM tickers WHERE ticker = ?", ("INTRA.AX",))
         assert cursor.fetchone()[0] == "15m"
         assert len(db.get_data("INTRA.AX")) == 2
 
@@ -936,7 +930,9 @@ def test_malformed_upstream_ohlcv_handled_safely_without_uncaught_error():
     )
 
     with DatabaseManager(":memory:") as db:
-        with patch("pyquantflow.data.database.yf.download", return_value=df_missing_col):
+        with patch(
+            "pyquantflow.data.database.yf.download", return_value=df_missing_col
+        ):
             db.add_ticker("BADCOL.AX", start_date="2023-01-01", interval="1d")
         assert db.get_data("BADCOL.AX").empty
 
@@ -947,7 +943,9 @@ def test_malformed_upstream_ohlcv_handled_safely_without_uncaught_error():
         with patch("pyquantflow.data.database.yf.download", return_value=df_valid):
             db.add_ticker("GOOD.AX", start_date="2023-01-01", interval="1d")
 
-        with patch("pyquantflow.data.database.yf.download", return_value=df_missing_col):
+        with patch(
+            "pyquantflow.data.database.yf.download", return_value=df_missing_col
+        ):
             db.update_ticker("GOOD.AX")
         with patch("pyquantflow.data.database.yf.download", return_value=df_bad_ts):
             db.update_ticker("GOOD.AX")
@@ -997,7 +995,9 @@ def test_split_refresh_commit_false_stays_uncommitted_for_rollback(oracle_f_spli
         patch("pyquantflow.data.database.yf.download") as mock_yf,
     ):
         mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
-        db.add_ticker("ROLLBACK.AX", start_date="2023-01-02", interval="1d", commit=True)
+        db.add_ticker(
+            "ROLLBACK.AX", start_date="2023-01-02", interval="1d", commit=True
+        )
         assert not db.conn.in_transaction
 
         mock_yf.side_effect = [

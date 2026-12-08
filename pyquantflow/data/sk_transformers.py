@@ -46,7 +46,9 @@ class FractionalDiffTransformer(BaseEstimator, TransformerMixin):
         _ = X, y
         return self
 
-    def _transform_single(self, obj: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
+    def _transform_single(
+        self, obj: pd.DataFrame | pd.Series
+    ) -> pd.DataFrame | pd.Series:
         if isinstance(obj, pd.DataFrame):
             out = obj.apply(lambda col: frac_diff_ffd(col, self.d, self.thres))
             return pd.DataFrame(out, index=obj.index, columns=obj.columns)
@@ -76,17 +78,23 @@ def _scan_single_series(
     if pd.api.types.is_datetime64_any_dtype(series.index) and series.index.is_unique:
         return trend_scanning(series, win_arg)
 
-    # Use a unique temporary DatetimeIndex to avoid NaT/dtype or duplicate-index clashes
+    # Use a unique temporary second-frequency DatetimeIndex to avoid NaT/dtype,
+    # duplicate-index, and OutOfBoundsDatetime clashes on long series.
     orig_index = series.index
-    dummy_dates = pd.date_range("2000-01-01", periods=len(series))
+    dummy_dates = pd.date_range("2000-01-01", periods=len(series), freq="s")
     series_dt = pd.Series(series.to_numpy(dtype=np.float64), index=dummy_dates)
     res = trend_scanning(series_dt, win_arg)
 
     valid_mask = res["t1"].notna().to_numpy()
     t1_arr = np.full(len(series), np.nan, dtype=object)
     if valid_mask.any():
-        day_diffs = (res.loc[valid_mask, "t1"] - dummy_dates[0]).dt.days.to_numpy()
-        t1_arr[valid_mask] = orig_index[day_diffs]
+        sec_diffs = (
+            (res.loc[valid_mask, "t1"] - dummy_dates[0])
+            .dt.total_seconds()
+            .astype(np.int64)
+            .to_numpy()
+        )
+        t1_arr[valid_mask] = orig_index[sec_diffs]
 
     return pd.DataFrame(
         {"t_value": res["t_value"].to_numpy(), "t1": t1_arr},
@@ -145,7 +153,7 @@ class TrendScanningTransformer(BaseEstimator):
         """
         windows = self._resolve_windows()
         if isinstance(X, (pd.DataFrame, pd.Series)):
-            if isinstance(X.index, pd.MultiIndex):
+            if isinstance(X.index, pd.MultiIndex) and len(X) > 0:
                 return apply_by_ticker(
                     X, lambda sub: self._transform_frame_or_series(sub, windows)
                 ).reindex(X.index)
@@ -176,7 +184,9 @@ class GSADFTransformer(BaseEstimator, TransformerMixin):
         _ = X, y
         return self
 
-    def _transform_single_series(self, s: pd.Series, min_len: int, model: str) -> pd.Series:
+    def _transform_single_series(
+        self, s: pd.Series, min_len: int, model: str
+    ) -> pd.Series:
         res = gsadf_values(
             s,
             model=model,
@@ -191,7 +201,9 @@ class GSADFTransformer(BaseEstimator, TransformerMixin):
     ) -> pd.DataFrame | pd.Series:
         if isinstance(obj, pd.DataFrame):
             out = obj.apply(
-                lambda col: self._transform_single_series(col, min_len=min_len, model=model)
+                lambda col: self._transform_single_series(
+                    col, min_len=min_len, model=model
+                )
             )
             return pd.DataFrame(out, index=obj.index, columns=obj.columns)
         return self._transform_single_series(obj, min_len=min_len, model=model)
@@ -206,13 +218,20 @@ class GSADFTransformer(BaseEstimator, TransformerMixin):
         if isinstance(X, (pd.DataFrame, pd.Series)):
             if isinstance(X.index, pd.MultiIndex):
                 return apply_by_ticker(
-                    X, lambda sub: self._transform_single(sub, min_len=min_len, model=model)
+                    X,
+                    lambda sub: self._transform_single(
+                        sub, min_len=min_len, model=model
+                    ),
                 ).reindex(X.index)
             return self._transform_single(X, min_len=min_len, model=model)
         if isinstance(X, np.ndarray):
             if X.ndim == 2:
-                return self._transform_single(pd.DataFrame(X), min_len=min_len, model=model)
-            return self._transform_single_series(pd.Series(X), min_len=min_len, model=model)
+                return self._transform_single(
+                    pd.DataFrame(X), min_len=min_len, model=model
+                )
+            return self._transform_single_series(
+                pd.Series(X), min_len=min_len, model=model
+            )
         return self._transform_single_series(pd.Series(X), min_len=min_len, model=model)
 
 
@@ -306,8 +325,10 @@ class TripleBarrierLabeler(BaseEstimator):
             ``X.index``, where ``label`` uses the ordinal ternary schema
             ``{0: stop-loss, 1: vertical barrier, 2: take-profit}``.
         """
-        if isinstance(X, (pd.DataFrame, pd.Series)) and isinstance(
-            X.index, pd.MultiIndex
+        if (
+            isinstance(X, (pd.DataFrame, pd.Series))
+            and isinstance(X.index, pd.MultiIndex)
+            and len(X) > 0
         ):
             return apply_by_ticker(X, self._label_single).reindex(X.index)
         return self._label_single(X)

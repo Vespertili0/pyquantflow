@@ -19,7 +19,9 @@ def _adf_test_stat(series: pd.Series, lags: int = 1) -> float:
     if lags < 0:
         raise ValueError(f"'lags' must be non-negative, got {lags}.")
 
-    y = np.asarray(series.values if isinstance(series, pd.Series) else series, dtype=np.float64)
+    y = np.asarray(
+        series.values if isinstance(series, pd.Series) else series, dtype=np.float64
+    )
     if len(y) < lags + 2:
         return np.nan
 
@@ -218,7 +220,9 @@ def frac_diff_ffd(
         Fractionally differentiated series aligned to ``series.index``.
     """
     if not np.isfinite(d) or d < 0.0:
-        raise ValueError(f"Differencing order 'd' must be finite and non-negative, got {d}.")
+        raise ValueError(
+            f"Differencing order 'd' must be finite and non-negative, got {d}."
+        )
     if not np.isfinite(thres) or thres <= 0.0:
         raise ValueError(
             f"Weight cutoff threshold 'thres' must be finite and strictly positive, got {thres}."
@@ -232,15 +236,24 @@ def frac_diff_ffd(
 
     arr = np.asarray(series.values, dtype=np.float64)
 
-    # Calculate binomial weights truncated at |w_k| < thres
+    # Calculate binomial weights truncated at |w_k| < thres.
+    # Bound kernel growth by len(arr) + 1: once len(weights) - 1 >= len(arr),
+    # every output bar falls inside the cold-start cutoff and is guaranteed NaN.
     w = [1.0]
     k = 1
-    while True:
+    max_weights = len(arr) + 1
+    while len(w) < max_weights:
         w_k = -w[-1] / k * (d - k + 1)
         if abs(w_k) < thres:
             break
         w.append(w_k)
         k += 1
+    if len(w) > len(arr):
+        return pd.Series(
+            np.full(len(arr), np.nan, dtype=np.float64),
+            index=series.index,
+            name=f"frac_diff_{d}",
+        )
     weights = np.array(w, dtype=np.float64)
 
     res = np.convolve(arr, weights, mode="full")

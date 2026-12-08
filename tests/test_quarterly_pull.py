@@ -131,7 +131,9 @@ class TestQuarterlyPull(unittest.TestCase):
 
         def side_effect(*args, **kwargs):
             if "multi_level_index" in kwargs:
-                raise TypeError("download() got an unexpected keyword argument 'multi_level_index'")
+                raise TypeError(
+                    "download() got an unexpected keyword argument 'multi_level_index'"
+                )
             return df_ok
 
         mock_download.side_effect = side_effect
@@ -155,12 +157,8 @@ class TestQuarterlyPull(unittest.TestCase):
         tz_aedt = timezone(timedelta(hours=11))
         tz_aest = timezone(timedelta(hours=10))
 
-        idx_q1 = pd.DatetimeIndex(
-            [pd.Timestamp("2023-03-31 10:00:00", tz=tz_aedt)]
-        )
-        idx_q2 = pd.DatetimeIndex(
-            [pd.Timestamp("2023-04-03 10:00:00", tz=tz_aest)]
-        )
+        idx_q1 = pd.DatetimeIndex([pd.Timestamp("2023-03-31 10:00:00", tz=tz_aedt)])
+        idx_q2 = pd.DatetimeIndex([pd.Timestamp("2023-04-03 10:00:00", tz=tz_aest)])
         df_q1 = pd.DataFrame({"Close": [50.0]}, index=idx_q1)
         df_q2 = pd.DataFrame({"Close": [51.0]}, index=idx_q2)
 
@@ -172,12 +170,8 @@ class TestQuarterlyPull(unittest.TestCase):
         self.assertEqual(str(result.index.tz), "UTC")
         self.assertEqual(len(result), 2)
         self.assertEqual(list(result["Close"].values), [50.0, 51.0])
-        self.assertEqual(
-            result.index[0], pd.Timestamp("2023-03-30 23:00:00+00:00")
-        )
-        self.assertEqual(
-            result.index[1], pd.Timestamp("2023-04-03 00:00:00+00:00")
-        )
+        self.assertEqual(result.index[0], pd.Timestamp("2023-03-30 23:00:00+00:00"))
+        self.assertEqual(result.index[1], pd.Timestamp("2023-04-03 00:00:00+00:00"))
 
 
 if __name__ == "__main__":

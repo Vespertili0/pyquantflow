@@ -96,9 +96,7 @@ def _corwin_schultz_single(
 
     valid_hl = high_s.notna() & low_s.notna()
     if (high_s[valid_hl] < low_s[valid_hl]).any():
-        raise ValueError(
-            "'high' prices must be greater than or equal to 'low' prices."
-        )
+        raise ValueError("'high' prices must be greater than or equal to 'low' prices.")
 
     if n < window + 1:
         return np.full(n, np.nan, dtype=np.float64)
@@ -114,9 +112,9 @@ def _corwin_schultz_single(
     # Compute daily alpha and daily spread BEFORE rolling window expectation averaging
     # to satisfy Jensen's inequality and prevent spread collapse after volatile periods.
     k = 3.0 - 2.0 * np.sqrt(2.0)
-    alpha = (
-        np.sqrt(2.0 * two_day_sum) - np.sqrt(two_day_sum)
-    ) / k - np.sqrt(gamma_raw / k)
+    alpha = (np.sqrt(2.0 * two_day_sum) - np.sqrt(two_day_sum)) / k - np.sqrt(
+        gamma_raw / k
+    )
     alpha_clamped = alpha.clip(lower=0.0)
 
     exp_alpha = np.exp(alpha_clamped)
@@ -160,6 +158,8 @@ def CORWIN_SCHULTZ(
         if not high.index.equals(low.index):
             raise ValueError("'high' and 'low' Series must have identical indices.")
         if isinstance(high.index, pd.MultiIndex):
+            if len(high) == 0:
+                return np.empty(0, dtype=np.float64)
             panel = pd.DataFrame({"high": high, "low": low}, index=high.index)
             res = apply_by_ticker(
                 panel,
