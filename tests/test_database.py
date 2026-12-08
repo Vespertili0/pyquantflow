@@ -1,11 +1,17 @@
+import sqlite3
 import unittest
-from unittest.mock import patch
+from datetime import UTC, timedelta, timezone
+from datetime import datetime as real_datetime
+from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pandas as pd
+import pytest
 
 from pyquantflow.data.database import DatabaseManager
 
 
+@pytest.mark.offline
 class TestDatabaseManager(unittest.TestCase):
     def setUp(self):
         # Use in-memory database for testing
@@ -154,7 +160,7 @@ class TestDatabaseManager(unittest.TestCase):
             skip_max_date_lookup=False,
         ):
             if ticker == "ERROR.AX":
-                raise Exception("Mock error")
+                raise RuntimeError("Mock error")
 
         mock_update_ticker_internal.side_effect = side_effect
 
@@ -268,7 +274,7 @@ class TestDatabaseManager(unittest.TestCase):
             db.conn.execute("SELECT 1")
 
         # Verify connection is closed
-        with self.assertRaises(Exception):
+        with self.assertRaises(sqlite3.ProgrammingError):
             db.conn.execute("SELECT 1")
 
     def test_insert_duplicate_row(self):
@@ -367,6 +373,432 @@ class TestDatabaseManager(unittest.TestCase):
         self.assertFalse(
             hasattr(self.db, "_TZ_DEFAULT"),
             "_TZ_DEFAULT attribute must be removed from DatabaseManager.",
+        )
+
+
+# =====================================================================
+# AGY-86 Wave 1D Contracts (Offline :memory: + Oracle F)
+# =====================================================================
+
+
+@pytest.mark.offline
+def test_oracle_f_split_seam_triggers_atomic_full_history_refresh(oracle_f_split_seam):
+    """
+    Oracle F: When an incremental auto-adjusted fetch overlaps on the boundary
+    bar with a corporate-action price drift (2-for-1 split: 204 -> 102),
+    update_ticker must detect the drift and atomically replace stored history
+    with the fully adjusted series rather than appending a cliff.
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        # Initial ingestion: pre-split [200, 202, 204]
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("SPLIT.AX", start_date="2023-01-02", interval="1d")
+
+        # Incremental update: first call returns post-split overlap [102, 103];
+        # drift detection triggers full-history refresh returning [100, 101, 102, 103].
+        mock_yf.reset_mock()
+        mock_yf.side_effect = [
+            oracle_f_split_seam.post_split_overlap.copy(),
+            oracle_f_split_seam.expected_adjusted.copy(),
+        ]
+        db.update_ticker("SPLIT.AX")
+
+        assert mock_yf.call_count == 2, (
+            "Expected incremental fetch followed by full-history refresh on split drift."
+        )
+
+        stored = db.get_data("SPLIT.AX")
+        assert len(stored) == 4
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.expected_adjusted["Close"].to_numpy(),
+            rtol=1e-9,
+        )
+        np.testing.assert_allclose(
+            stored["Volume"].to_numpy(),
+            oracle_f_split_seam.expected_adjusted["Volume"].to_numpy(),
+            rtol=1e-9,
+        )
+        post_split_ret = (
+            stored["Close"].iloc[-1] / stored["Close"].iloc[-2]
+        ) - 1.0
+        assert np.isclose(
+            post_split_ret, oracle_f_split_seam.expected_post_split_return
+        )
+        assert not np.isclose(
+            post_split_ret, oracle_f_split_seam.naive_cliff_return
+        )
+
+
+@pytest.mark.offline
+def test_oracle_f_split_refresh_failure_preserves_existing_history(oracle_f_split_seam):
+    """
+    Atomicity guarantee: If a split-triggered full-history refresh returns empty
+    or fails, existing stored history must remain intact (no partial deletion).
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("ATOMIC.AX", start_date="2023-01-02", interval="1d")
+
+        mock_yf.reset_mock()
+        mock_yf.side_effect = [
+            oracle_f_split_seam.post_split_overlap.copy(),
+            pd.DataFrame(),  # Failed/empty full-history refresh
+        ]
+        db.update_ticker("ATOMIC.AX")
+
+        stored = db.get_data("ATOMIC.AX")
+        assert len(stored) == 3
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.pre_split["Close"].to_numpy(),
+        )
+
+
+@pytest.mark.offline
+def test_overlap_without_drift_does_not_trigger_full_refresh(oracle_f_split_seam):
+    """
+    When the overlapping boundary bar matches the stored Close within tolerance,
+    update_ticker must append only strictly newer bars without re-fetching history.
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("CLEAN.AX", start_date="2023-01-02", interval="1d")
+
+        # Boundary bar Jan 4 matches 204.0; Jan 5 is 206.0
+        dates = pd.date_range("2023-01-04", periods=2, freq="1D", tz="UTC")
+        unsplit_update = pd.DataFrame(
+            {
+                "Open": [204.0, 206.0],
+                "High": [206.04, 208.06],
+                "Low": [201.96, 203.94],
+                "Close": [204.0, 206.0],
+                "Volume": [1000.0, 1000.0],
+            },
+            index=dates,
+        )
+        mock_yf.reset_mock()
+        mock_yf.return_value = unsplit_update
+        db.update_ticker("CLEAN.AX")
+
+        assert mock_yf.call_count == 1
+        stored = db.get_data("CLEAN.AX")
+        assert len(stored) == 4
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(), [200.0, 202.0, 204.0, 206.0]
+        )
+
+
+@pytest.mark.offline
+def test_interval_routing_non_1d_non_1h_uses_yf_download():
+    """
+    Non-'1d' intervals other than '1h' (e.g. '15m') must be routed to
+    yf.download(interval='15m'), never silently fetched as '1h' via
+    fetch_quarterly_data.
+    """
+    dates = pd.date_range("2023-06-01 09:30", periods=2, freq="15min", tz="UTC")
+    df_15m = pd.DataFrame(
+        {
+            "Open": [10.0, 10.5],
+            "High": [11.0, 11.5],
+            "Low": [9.5, 10.0],
+            "Close": [10.5, 11.0],
+            "Volume": [500.0, 600.0],
+        },
+        index=dates,
+    )
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download", return_value=df_15m) as mock_yf,
+        patch("pyquantflow.data.database.fetch_quarterly_data") as mock_q,
+    ):
+        db.add_ticker("INTRA.AX", start_date="2023-06-01", interval="15m")
+
+        mock_q.assert_not_called()
+        mock_yf.assert_called_once()
+        assert mock_yf.call_args.kwargs["interval"] == "15m"
+
+        cursor = db.conn.cursor()
+        cursor.execute(
+            "SELECT interval FROM tickers WHERE ticker = ?", ("INTRA.AX",)
+        )
+        assert cursor.fetchone()[0] == "15m"
+        assert len(db.get_data("INTRA.AX")) == 2
+
+
+@pytest.mark.offline
+def test_add_ticker_1h_respects_start_date_month_and_day():
+    """
+    For interval='1h', start_date='2023-08-15' must omit earlier quarters (Q1/Q2)
+    from time_dict and filter out bars prior to 2023-08-15.
+    """
+    dates = pd.DatetimeIndex(
+        [
+            "2023-07-10 00:00:00+00:00",
+            "2023-08-14 23:00:00+00:00",
+            "2023-08-15 00:00:00+00:00",
+            "2023-09-01 00:00:00+00:00",
+        ]
+    )
+    df_1h = pd.DataFrame(
+        {
+            "Open": [1.0, 2.0, 3.0, 4.0],
+            "High": [1.5, 2.5, 3.5, 4.5],
+            "Low": [0.5, 1.5, 2.5, 3.5],
+            "Close": [1.2, 2.2, 3.2, 4.2],
+            "Volume": [100.0, 200.0, 300.0, 400.0],
+        },
+        index=dates,
+    )
+    with (
+        DatabaseManager(":memory:") as db,
+        patch(
+            "pyquantflow.data.database.fetch_quarterly_data", return_value=df_1h
+        ) as mock_q,
+    ):
+        db.add_ticker("HOURLY.AX", start_date="2023-08-15", interval="1h")
+
+        mock_q.assert_called_once()
+        time_dict = mock_q.call_args.args[1]
+        assert time_dict[2023] == [3, 4], (
+            f"Expected 2023 quarters [3, 4] for August start, got {time_dict[2023]}"
+        )
+
+        stored = db.get_data("HOURLY.AX")
+        assert len(stored) == 2
+        assert stored.index.min() >= pd.Timestamp("2023-08-15 00:00:00+00:00")
+
+
+@pytest.mark.offline
+def test_default_start_year_is_computed_dynamically():
+    """
+    Default start year must be evaluated dynamically per call from current
+    datetime rather than frozen at class import time.
+    """
+    dates = pd.date_range("2025-01-02", periods=1, freq="1D", tz="UTC")
+    df_ok = pd.DataFrame(
+        {
+            "Open": [10.0],
+            "High": [11.0],
+            "Low": [9.0],
+            "Close": [10.5],
+            "Volume": [100.0],
+        },
+        index=dates,
+    )
+    fake_dt = MagicMock()
+    fake_dt.now.return_value = real_datetime(2030, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.datetime", fake_dt),
+        patch("pyquantflow.data.database.yf.download", return_value=df_ok) as mock_yf,
+    ):
+        db.add_ticker("DYN.AX", interval="1d")
+        assert mock_yf.call_args.kwargs["start"] == "2025-01-01"
+
+
+@pytest.mark.offline
+def test_pragma_foreign_keys_enabled():
+    """PRAGMA foreign_keys must be ON and reject orphan price_data inserts."""
+    with DatabaseManager(":memory:") as db:
+        fk_state = db.conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        assert fk_state == 1, "Expected PRAGMA foreign_keys = ON (1)."
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.conn.execute(
+                """
+                INSERT INTO price_data (ticker_id, datetime, open, high, low, close, volume)
+                VALUES (99999, '2023-01-01 00:00:00+00:00', 1, 1, 1, 1, 1)
+                """
+            )
+
+
+@pytest.mark.offline
+def test_insert_price_data_filters_nan_and_non_finite_ohlcv_rows():
+    """NaN or infinite OHLCV rows must be filtered out rather than stored as SQL NULL."""
+    dates = pd.date_range("2023-01-01", periods=4, freq="1D", tz="UTC")
+    df_dirty = pd.DataFrame(
+        {
+            "Open": [10.0, np.nan, 12.0, 13.0],
+            "High": [11.0, 12.0, np.inf, 14.0],
+            "Low": [9.0, 10.0, 11.0, 12.0],
+            "Close": [10.5, 11.5, 12.5, 13.5],
+            "Volume": [100.0, 200.0, 300.0, np.nan],
+        },
+        index=dates,
+    )
+    with DatabaseManager(":memory:") as db:
+        with patch("pyquantflow.data.database.yf.download", return_value=df_dirty):
+            db.add_ticker("NAN.AX", start_date="2023-01-01", interval="1d")
+
+        stored = db.get_data("NAN.AX")
+        assert len(stored) == 1
+        assert stored.index[0] == pd.Timestamp("2023-01-01 00:00:00+00:00")
+        assert not stored.isna().any().any()
+
+
+@pytest.mark.offline
+def test_add_ticker_all_nan_does_not_register_empty_ticker():
+    """If all fetched OHLCV rows are NaN, add_ticker must not insert an empty ticker."""
+    dates = pd.date_range("2023-01-01", periods=2, freq="1D", tz="UTC")
+    df_all_nan = pd.DataFrame(
+        {
+            "Open": [np.nan, np.nan],
+            "High": [np.nan, np.nan],
+            "Low": [np.nan, np.nan],
+            "Close": [np.nan, np.nan],
+            "Volume": [np.nan, np.nan],
+        },
+        index=dates,
+    )
+    with DatabaseManager(":memory:") as db:
+        with patch("pyquantflow.data.database.yf.download", return_value=df_all_nan):
+            db.add_ticker("ALLNAN.AX", start_date="2023-01-01", interval="1d")
+
+        row = db.conn.execute(
+            "SELECT id FROM tickers WHERE ticker = ?", ("ALLNAN.AX",)
+        ).fetchone()
+        assert row is None
+
+
+@pytest.mark.offline
+def test_update_tickers_batch_deduplicates_new_and_existing_tickers():
+    """
+    Duplicate tickers in update_tickers_batch must be deduplicated so a new
+    ticker does not trigger sqlite3.IntegrityError on UNIQUE(ticker).
+    """
+    dates = pd.date_range("2023-01-02", periods=2, freq="1D", tz="UTC")
+    df_new = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0],
+            "High": [11.0, 12.0],
+            "Low": [9.0, 10.0],
+            "Close": [10.5, 11.5],
+            "Volume": [100.0, 200.0],
+        },
+        index=dates,
+    )
+    with (
+        DatabaseManager(":memory:") as db,
+        patch(
+            "pyquantflow.data.database.fetch_quarterly_data", return_value=df_new
+        ) as mock_q,
+    ):
+        db.update_tickers_batch(["DUP.AX", "DUP.AX", "DUP.AX"])
+        assert mock_q.call_count == 1
+        stored = db.get_data("DUP.AX")
+        assert len(stored) == 2
+
+
+@pytest.mark.offline
+def test_canonical_utc_iso8601_ordering_for_mixed_offset_object_index():
+    """
+    Mixed-offset object-dtype timestamps (e.g. AEDT +11:00 and AEST +10:00)
+    must be normalised to canonical UTC ISO-8601 (+00:00) so SQLite MAX(datetime)
+    and ORDER BY datetime preserve true chronological order.
+    """
+    tz_plus11 = timezone(timedelta(hours=11))
+    tz_minus5 = timezone(timedelta(hours=-5))
+    # 2023-01-02 01:00+11:00 == 2023-01-01 14:00+00:00 (EARLIER!)
+    # 2023-01-01 15:00-05:00 == 2023-01-01 20:00+00:00 (LATER!)
+    # Naive string sort would wrongly place '2023-01-02 01:00+11:00' AFTER '2023-01-01 15:00-05:00'.
+    mixed_idx = pd.Index(
+        [
+            pd.Timestamp("2023-01-02 01:00:00", tz=tz_plus11),
+            pd.Timestamp("2023-01-01 15:00:00", tz=tz_minus5),
+        ],
+        dtype=object,
+        name="Datetime",
+    )
+    df_mixed = pd.DataFrame(
+        {
+            "Open": [10.0, 20.0],
+            "High": [11.0, 21.0],
+            "Low": [9.0, 19.0],
+            "Close": [10.5, 20.5],
+            "Volume": [100.0, 200.0],
+        },
+        index=mixed_idx,
+    )
+    with DatabaseManager(":memory:") as db:
+        cursor = db.conn.cursor()
+        cursor.execute(
+            "INSERT INTO tickers (ticker, interval, last_updated) VALUES (?, ?, ?)",
+            ("MIXED.AX", "1h", "2023-01-01"),
+        )
+        ticker_id = cursor.lastrowid
+        db._insert_price_data(ticker_id, df_mixed)
+        db.conn.commit()
+
+        max_dt = cursor.execute(
+            "SELECT MAX(datetime) FROM price_data WHERE ticker_id = ?", (ticker_id,)
+        ).fetchone()[0]
+        assert max_dt == "2023-01-01 20:00:00+00:00"
+
+        stored = db.get_data("MIXED.AX")
+        assert list(stored["Close"].to_numpy()) == [10.5, 20.5]
+        assert stored.index.is_monotonic_increasing
+
+
+@pytest.mark.offline
+def test_malformed_start_date_raises_value_error():
+    """Malformed start_date must raise ValueError instead of silently falling back."""
+    with DatabaseManager(":memory:") as db, pytest.raises(ValueError):
+        db.add_ticker("BADDATE.AX", start_date="not-a-valid-date", interval="1d")
+
+
+@pytest.mark.offline
+def test_add_ticker_propagates_unexpected_programming_errors():
+    """Unexpected programming errors (e.g. AttributeError) must not be swallowed."""
+    with (
+        DatabaseManager(":memory:") as db,
+        patch(
+            "pyquantflow.data.database.yf.download",
+            side_effect=AttributeError("internal bug"),
+        ),
+        pytest.raises(AttributeError),
+    ):
+        db.add_ticker("BUG.AX", start_date="2023-01-01", interval="1d")
+
+
+def test_tmp_path_sqlite_persistence_oracle_f(tmp_path, oracle_f_split_seam):
+    """
+    Disk SQLite persistence test (using tmp_path, mocked yf.download, zero
+    access to tests/stocks.db): verify Oracle F split reconciliation and
+    PRAGMA foreign_keys persist cleanly across close/reopen.
+    """
+    db_file = tmp_path / "split_seam_persistence.db"
+
+    with (
+        DatabaseManager(str(db_file)) as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("PERSIST.AX", start_date="2023-01-02", interval="1d")
+
+        mock_yf.side_effect = [
+            oracle_f_split_seam.post_split_overlap.copy(),
+            oracle_f_split_seam.expected_adjusted.copy(),
+        ]
+        db.update_ticker("PERSIST.AX")
+
+    with DatabaseManager(str(db_file)) as db_reopened:
+        assert db_reopened.conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        stored = db_reopened.get_data("PERSIST.AX")
+        assert len(stored) == 4
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.expected_adjusted["Close"].to_numpy(),
         )
 
 

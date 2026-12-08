@@ -3,6 +3,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 import pandas as pd
 
+from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
+
 from .sample_weights import get_sample_weights
 from .trend_scanning import trend_scanning
 from .triple_barrier import apply_triple_barrier
@@ -26,7 +28,7 @@ class BaseLabelFactory(ABC):
         ticker_df : pd.DataFrame
             DataFrame containing the price data and any pre-computed features.
             The index must be a DatetimeIndex.
-        price_col : str, default='close'
+        price_col : str, default='Close'
             The column name representing the price series.
 
         Returns
@@ -38,7 +40,12 @@ class BaseLabelFactory(ABC):
         """
 
     @abstractmethod
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
         """
         Calculates sample uniqueness or concurrency-adjusted weights.
 
@@ -46,8 +53,11 @@ class BaseLabelFactory(ABC):
         ----------
         t1 : pd.Series
             Resolution timestamps (index must be DatetimeIndex).
-        returns : pd.Series
+        returns : pd.Series, optional
             Returns corresponding to the entry timestamps.
+        bar_index : pd.Index, optional
+            Underlying continuous price bar index for discrete half-open
+            ``(t0, t1]`` concurrency calculation.
 
         Returns
         -------
@@ -66,7 +76,7 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
         pt_mult: float = 1.0,
         sl_mult: float = 1.0,
         horizon: int = 10,
-        vol_span: int = 100,
+        vol_span: int = DEFAULT_VOLATILITY_SPAN,
     ):
         """
         Initialises the TripleBarrierLabelFactory.
@@ -75,8 +85,7 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
             pt_mult (float): Multiplier for the take-profit barrier.
             sl_mult (float): Multiplier for the stop-loss barrier.
             horizon (int): The maximum number of bars to hold before timeout (vertical barrier).
-            vol_span (int): The EWMA span used to calculate dynamic volatility if `sl_col`
-                            is not pre-computed in the DataFrame.
+            vol_span (int): The EWMA span used to calculate dynamic volatility.
         """
         self.pt_mult = pt_mult
         self.sl_mult = sl_mult
@@ -88,8 +97,10 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
     ) -> pd.DataFrame:
         prices = ticker_df[price_col]
         vol = prices.pct_change().ewm(span=self.vol_span).std()
-        sl_col = prices - prices * vol * self.sl_mult
-        tp_col = prices + prices * vol * self.pt_mult
+        # Geometric (log-normal) barriers ensure SL remains strictly positive
+        # even under extreme volatility where sl_mult * vol >= 1.0.
+        sl_col = prices * np.exp(-vol * self.sl_mult)
+        tp_col = prices * np.exp(vol * self.pt_mult)
 
         high_col = None
         low_col = None
@@ -113,8 +124,13 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
         )
         return labels_df
 
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
-        return get_sample_weights(t1=t1, returns=returns)
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
+        return get_sample_weights(t1=t1, returns=returns, bar_index=bar_index)
 
 
 class TrendScanningLabelFactory(BaseLabelFactory):
@@ -141,8 +157,8 @@ class TrendScanningLabelFactory(BaseLabelFactory):
         if isinstance(windows, int):
             self.windows = [windows]
         else:
-            self.windows = windows
-        self.bins = bins
+            self.windows = list(windows)
+        self.bins = list(bins) if isinstance(bins, list) else bins
 
     def generate_labels(
         self, ticker_df: pd.DataFrame, price_col: str = "Close"
@@ -163,5 +179,10 @@ class TrendScanningLabelFactory(BaseLabelFactory):
 
         return labels_df
 
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
-        return get_sample_weights(t1=t1, returns=returns)
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
+        return get_sample_weights(t1=t1, returns=returns, bar_index=bar_index)

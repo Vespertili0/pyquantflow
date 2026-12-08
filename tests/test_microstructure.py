@@ -8,8 +8,19 @@ bid-ask spreads so the estimators can be verified for approximate recovery.
 import unittest
 
 import numpy as np
+import pandas as pd
+import pytest
+from hypothesis import given, settings
 
 from pyquantflow.data.features.microstructure import CORWIN_SCHULTZ, ROLL_MEASURE
+from tests.oracles import (
+    oracle_c_bid_ask_bounce,
+    oracle_c_high_below_low,
+    oracle_c_interior_nans,
+)
+from tests.strategies import multi_asset_panel, ohlcv_series
+
+pytestmark = pytest.mark.offline
 
 
 class TestRollMeasure(unittest.TestCase):
@@ -271,6 +282,94 @@ class TestCorwinSchultz(unittest.TestCase):
 
         result = CORWIN_SCHULTZ(high, low, window=3)
         np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-8)
+
+
+class TestWave1BMicrostructureContracts:
+    """AGY-84 Oracle C and Hypothesis contract tests for microstructure estimators."""
+
+    def test_corwin_schultz_rejects_high_below_low(self):
+        df = oracle_c_high_below_low(n_bars=40)
+        with pytest.raises(ValueError, match="high"):
+            CORWIN_SCHULTZ(df["High"], df["Low"], window=5)
+
+    def test_corwin_schultz_propagates_interior_nans_via_maximum_minimum(self):
+        """
+        Interior NaNs must propagate through 2-day composite high/low (np.maximum/np.minimum)
+        rather than being silently ignored by np.fmax/np.fmin.
+        """
+        df = oracle_c_interior_nans(n_bars=60)
+        # Index 20 has High=NaN, Low=valid; Index 21 has High=valid, Low=NaN
+        res = CORWIN_SCHULTZ(df["High"], df["Low"], window=3)
+        # Bar 20 is NaN -> daily spread at 20 and 21 is NaN -> rolling(3) at 20, 21, 22, 23 is NaN
+        assert np.isnan(res[20])
+        assert np.isnan(res[21])
+        assert np.isnan(res[22])
+
+        # Specifically verify single-bar High=NaN (while Low is valid) produces NaN at t and t+1
+        high = pd.Series(np.full(20, 102.0))
+        low = pd.Series(np.full(20, 98.0))
+        high.iloc[8] = np.nan
+        res_single = CORWIN_SCHULTZ(high, low, window=2)
+        # Because bar 8 High is NaN, 2-day composite at bar 8 and bar 9 must be NaN -> rolling(2) at 8, 9, 10 is NaN
+        assert np.isnan(res_single[8])
+        assert np.isnan(res_single[9])
+        assert np.isnan(res_single[10])
+
+    def test_corwin_schultz_rejects_misaligned_series_indices(self):
+        d1 = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        d2 = pd.date_range("2023-01-02", periods=30, freq="1D", tz="UTC")
+        h = pd.Series(np.full(30, 102.0), index=d1)
+        l = pd.Series(np.full(30, 98.0), index=d2)
+        with pytest.raises(ValueError, match="indices"):
+            CORWIN_SCHULTZ(h, l, window=5)
+
+    def test_corwin_schultz_multiindex_checks_low_index_and_isolates_tickers(self):
+        dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
+        midx_a = pd.MultiIndex.from_product([dates, ["AAA", "BBB"]], names=["datetime", "ticker"])
+        midx_b = pd.MultiIndex.from_product([dates, ["AAA", "CCC"]], names=["datetime", "ticker"])
+        h = pd.Series(np.full(len(midx_a), 102.0), index=midx_a)
+        l_bad = pd.Series(np.full(len(midx_b), 98.0), index=midx_b)
+        with pytest.raises(ValueError, match="indices"):
+            CORWIN_SCHULTZ(h, l_bad, window=5)
+
+    def test_roll_measure_bid_ask_bounce_oracle_and_warmup_parity(self):
+        df = oracle_c_bid_ask_bounce(n_bars=60)
+        window = 10
+        res = ROLL_MEASURE(df["Close"], window=window)
+        assert np.all(np.isnan(res[: window + 1]))
+        assert np.all(res[window + 1 :] > 0.0)
+        # Docstring warm-up parity check
+        assert "window + 1" in (ROLL_MEASURE.__doc__ or "")
+
+    @settings(max_examples=8, deadline=None)
+    @given(panel=multi_asset_panel(tickers=("AAA", "BBB"), min_bars=35, max_bars=55))
+    def test_hypothesis_microstructure_multiindex_isolation(self, panel):
+        cs_panel = CORWIN_SCHULTZ(panel["High"], panel["Low"], window=5)
+        roll_panel = ROLL_MEASURE(panel["Close"], window=5)
+        assert len(cs_panel) == len(panel)
+        assert len(roll_panel) == len(panel)
+
+        # Verify BBB slice matches standalone calculation identically
+        bbb = panel.xs("BBB", level="ticker")
+        b_mask = panel.index.get_level_values("ticker") == "BBB"
+        np.testing.assert_allclose(
+            cs_panel[b_mask],
+            CORWIN_SCHULTZ(bbb["High"], bbb["Low"], window=5),
+            equal_nan=True,
+        )
+        np.testing.assert_allclose(
+            roll_panel[b_mask],
+            ROLL_MEASURE(bbb["Close"], window=5),
+            equal_nan=True,
+        )
+
+    @settings(max_examples=10, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=30, max_bars=60))
+    def test_hypothesis_corwin_schultz_unit_interval(self, ohlcv):
+        res = CORWIN_SCHULTZ(ohlcv["High"], ohlcv["Low"], window=5)
+        valid = res[~np.isnan(res)]
+        if len(valid) > 0:
+            assert np.all((valid >= 0.0) & (valid <= 1.0))
 
 
 if __name__ == "__main__":
