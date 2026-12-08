@@ -4,85 +4,123 @@ Asset Organiser Module
 This module provides the AssetOrganiser class for preparing, aligning, and transforming
 multi-asset panel data suitable for quantitative machine learning pipelines. It orchestrates
 continuous labelling, dynamic CUSUM down-sampling, feature generation (such as Ichimoku regimes),
-and sample weight calculation while strictly preventing sequential data hazards.
+purged out-of-fold primary model predictions, and sample weight calculation while strictly
+preventing sequential data hazards.
 """
+
+from __future__ import annotations
+
+import inspect
+import warnings
+from enum import StrEnum
 
 import numpy as np
 import pandas as pd
 from scipy.stats import entropy
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, clone
+from sklearn.exceptions import NotFittedError
+from sklearn.model_selection import BaseCrossValidator
+from sklearn.utils.validation import check_is_fitted
+
+from pyquantflow.core import (
+    RESERVED_METADATA_COLUMNS,
+    LabelSchema,
+    QuantDataset,
+    TrainTestSplit,
+    normalise_utc_index,
+    normalise_utc_timestamp,
+    normalise_utc_timestamps,
+    slice_purged_train,
+)
 
 from .features.indicator import ICHIMOKU
-from .labels import BaseLabelFactory, calibrate_cusum_alpha, get_cusum_events
+from .labels import (
+    BaseLabelFactory,
+    TripleBarrierLabelFactory,
+    calibrate_cusum_alpha,
+    get_cusum_events,
+)
 from .utils import (
     align_and_ffill_multiasset,
     pipe_indicator,
     restructure_map_2_multiasset_df,
 )
 
+_PRICE_COLUMN_NAMES = frozenset({"close", "open", "high", "low", "adj close", "price"})
+
+
+class PipelineStage(StrEnum):
+    """Explicit lifecycle stage of an ``AssetOrganiser`` panel."""
+
+    UNPREPARED = "unprepared"
+    PREPARED = "prepared"
+    LABELLED = "labelled"
+    DOWNSAMPLED = "downsampled"
+    WEIGHTED = "weighted"
+
 
 class PanelBuilder:
-    def __init__(self, cutoff_date: str) -> None:
+    """Constructs, normalises, updates, and splits multi-asset DataFrames."""
+
+    def __init__(self, cutoff_date: str | pd.Timestamp) -> None:
         self.cutoff_date = cutoff_date
 
     def split_train_test(
-        self, multi_asset: pd.DataFrame
+        self, multi_asset: pd.DataFrame | None
     ) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
         """
-        Splits the multi_asset DataFrame into train and test sets
-        based on the cutoff date.
+        Chronologically split ``multi_asset`` at ``cutoff_date`` while purging
+        any training observations whose ``t1`` horizon extends to or past the cutoff.
         """
         if multi_asset is None:
             return None, None
-        if (
-            not isinstance(multi_asset.index, pd.MultiIndex)
-            or "datetime" not in multi_asset.index.names
-        ):
-            return multi_asset, multi_asset
-        datetime_vals = pd.to_datetime(
-            multi_asset.index.get_level_values("datetime"), utc=True
+        t1_col = "t1" if "t1" in multi_asset.columns else None
+        return slice_purged_train(
+            multi_asset,
+            cutoff_date=self.cutoff_date,
+            t1_col=t1_col,
+            na_t1_policy="drop",
         )
-        cutoff = pd.to_datetime(self.cutoff_date, utc=True)
-
-        multi_asset_train = multi_asset[datetime_vals < cutoff]
-        multi_asset_test = multi_asset[datetime_vals >= cutoff]
-        if "t1" in multi_asset.columns:
-            t1_vals = pd.to_datetime(multi_asset_train["t1"], utc=True)
-            multi_asset_train = multi_asset_train[t1_vals.isna() | (t1_vals < cutoff)]
-        return multi_asset_train, multi_asset_test
 
     def prepare(
-        self, data_map: dict | None, multi_asset: pd.DataFrame | None
+        self,
+        data_map: dict[str, pd.DataFrame] | None,
+        multi_asset: pd.DataFrame | None,
     ) -> pd.DataFrame | None:
         """
-        Converts data_map to Date-Ticker multi-index DataFrame or splits multi_asset if already provided.
+        Convert ``data_map`` into a UTC-normalised aligned MultiIndex DataFrame,
+        or normalise an already-provided ``multi_asset`` DataFrame to UTC.
         """
         if data_map is not None:
             return align_and_ffill_multiasset(restructure_map_2_multiasset_df(data_map))
-        return multi_asset
+        if multi_asset is not None:
+            if (
+                isinstance(multi_asset.index, pd.MultiIndex)
+                and "datetime" in multi_asset.index.names
+            ) or isinstance(multi_asset.index, pd.DatetimeIndex):
+                return normalise_utc_index(multi_asset)
+            return multi_asset.copy()
+        return None
 
     def update(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Overwrites the internal multi_asset panel dataset with engineered features
-        and automatically re-synchronises the train and test split boundaries.
+        Overwrite the internal multi_asset panel dataset with engineered features.
         """
         if df.index.names != ["datetime", "ticker"]:
             raise ValueError(
                 "DataFrame index must match MultiIndex format ['datetime', 'ticker']."
             )
-        return df.copy()
+        return normalise_utc_index(df)
 
     def replace_features(
         self,
-        multi_asset: pd.DataFrame,
+        multi_asset: pd.DataFrame | None,
         transformed_df: pd.DataFrame,
         original_features: list[str],
     ) -> pd.DataFrame:
         """
-        Replaces the original features in the multi_asset panel dataset with
-        transformed features, drops features that failed the pruning step,
-        aligns the dataset to the transformed dataset's index (removing rows
-        dropped during transformation), and re-synchronises the train/test split boundaries.
+        Replace original features in ``multi_asset`` with transformed features,
+        drop pruned features, and align to ``transformed_df.index``.
         """
         if transformed_df.index.names != ["datetime", "ticker"]:
             raise ValueError(
@@ -91,22 +129,17 @@ class PanelBuilder:
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
 
-        # Align to transformed_df index (downsampled and dropna'd rows)
-        multi_asset_new = multi_asset.loc[transformed_df.index].copy()
+        multi_utc = normalise_utc_index(multi_asset)
+        trans_utc = normalise_utc_index(transformed_df)
 
-        # Identify features that were kept and those that were dropped
-        surviving_features = [
-            f for f in original_features if f in transformed_df.columns
-        ]
-        failed_features = [
-            f for f in original_features if f not in transformed_df.columns
-        ]
+        multi_asset_new = multi_utc.loc[trans_utc.index].copy()
 
-        # Replace surviving features with transformed versions
+        surviving_features = [f for f in original_features if f in trans_utc.columns]
+        failed_features = [f for f in original_features if f not in trans_utc.columns]
+
         for feat in surviving_features:
-            multi_asset_new[feat] = transformed_df[feat]
+            multi_asset_new[feat] = trans_utc[feat]
 
-        # Drop failed features
         multi_asset_new = multi_asset_new.drop(columns=failed_features, errors="ignore")
         return multi_asset_new
 
@@ -119,7 +152,7 @@ class PanelBuilder:
         subset: str = "all",
     ) -> pd.DataFrame:
         """
-        Transforms the multi-asset DataFrame into the format required by Nixtla's `tsfeatures`.
+        Transform the multi-asset DataFrame into the format required by Nixtla's ``tsfeatures``.
         """
         if subset == "all":
             df = multi_asset
@@ -138,9 +171,7 @@ class PanelBuilder:
         if value_col not in df.columns:
             raise KeyError(f"Column '{value_col}' not found in the DataFrame.")
 
-        # Reset index to extract datetime and ticker levels
         df_reset = df.reset_index()
-
         df_ts = df_reset.rename(
             columns={
                 "ticker": "unique_id",
@@ -148,34 +179,31 @@ class PanelBuilder:
                 value_col: "y",
             }
         )
-
         return df_ts[["unique_id", "ds", "y"]].copy()
 
 
 class EventFilter:
+    """Handles event-based filtering and causal CUSUM calibration."""
+
     def __init__(self) -> None:
         pass
 
     @staticmethod
-    def _ensure_differenced(series: pd.Series, col_name: str) -> pd.Series:
-        clean = series.dropna()
-        if len(clean) == 0:
-            return series
-        # If column is a standard price column or strictly positive with mean > 1.0,
-        # convert to simple returns so CUSUM accumulates shocks rather than price levels.
-        is_price_name = col_name.lower() in (
-            "close",
-            "open",
-            "high",
-            "low",
-            "adj close",
-            "price",
+    def _prepare_signal(
+        series: pd.Series,
+        col_name: str,
+        difference: bool | None = None,
+    ) -> pd.Series:
+        """
+        Deterministically return either simple percentage returns or raw values
+        without data-dependent monotonicity heuristics.
+        """
+        should_diff = (
+            difference
+            if difference is not None
+            else (col_name.lower() in _PRICE_COLUMN_NAMES)
         )
-        if is_price_name or (
-            clean.min() > 0
-            and clean.mean() > 1.0
-            and (clean.is_monotonic_increasing or clean.is_monotonic_decreasing)
-        ):
+        if should_diff:
             return series.pct_change()
         return series
 
@@ -185,25 +213,28 @@ class EventFilter:
         events: pd.DatetimeIndex | list | set | dict[str, pd.DatetimeIndex],
     ) -> pd.DataFrame:
         """
-        Down-samples the multi-asset DataFrame to keep only the dates matching
-        the specified events for each ticker.
+        Down-sample the multi-asset DataFrame to retain only rows matching the
+        specified UTC-normalised event timestamps for each ticker.
         """
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
 
-        datetimes = multi_asset.index.get_level_values("datetime")
+        datetimes_utc = normalise_utc_index(
+            multi_asset.index.get_level_values("datetime")
+        )
 
         if isinstance(events, (pd.DatetimeIndex, list, set)):
-            event_set = {pd.Timestamp(dt) for dt in events}
-            mask = [pd.Timestamp(dt) in event_set for dt in datetimes]
+            event_set = {normalise_utc_timestamp(dt) for dt in events}
+            mask = [dt in event_set for dt in datetimes_utc]
         elif isinstance(events, dict):
             event_sets = {
-                tk: {pd.Timestamp(dt) for dt in idx} for tk, idx in events.items()
+                tk: {normalise_utc_timestamp(dt) for dt in idx}
+                for tk, idx in events.items()
             }
             tickers = multi_asset.index.get_level_values("ticker")
             mask = [
-                pd.Timestamp(dt) in event_sets[tk] if tk in event_sets else False
-                for dt, tk in zip(datetimes, tickers)
+                dt in event_sets[tk] if tk in event_sets else False
+                for dt, tk in zip(datetimes_utc, tickers, strict=True)
             ]
         else:
             raise TypeError(
@@ -216,7 +247,7 @@ class EventFilter:
         self,
         multi_asset: pd.DataFrame,
         multi_asset_train: pd.DataFrame,
-        target_events_train: int | dict[str, int],
+        target_events_train: int | dict[str, int] | None,
         filter_col: str,
         vol_col: str | None = None,
         span: int = 100,
@@ -225,13 +256,34 @@ class EventFilter:
         alpha_step: float = 0.1,
         objective: str = "budget",
         t1_col: str | None = None,
+        difference: bool | None = None,
     ) -> tuple[pd.DataFrame, dict[str, pd.DatetimeIndex], dict[str, float]]:
         """
-        Calibrates optimal alpha scalars on the training set and down-samples the
-        multi-asset DataFrame using causal dynamic thresholds.
+        Calibrate optimal alpha scalars strictly on the purged training set and
+        down-sample the multi-asset DataFrame using causal dynamic thresholds.
         """
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
+
+        if multi_asset_train is None:
+            raise ValueError(
+                "Training data is not prepared. Call prepare_multi_asset_frame() first."
+            )
+
+        if filter_col not in multi_asset.columns:
+            raise KeyError(
+                f"Filter column '{filter_col}' not found in multi_asset DataFrame."
+            )
+
+        if vol_col is not None:
+            if vol_col not in multi_asset_train.columns:
+                raise KeyError(
+                    f"Volatility column '{vol_col}' not found in training DataFrame."
+                )
+            if vol_col not in multi_asset.columns:
+                raise KeyError(
+                    f"Volatility column '{vol_col}' not found in multi_asset DataFrame."
+                )
 
         if objective == "uniqueness" and t1_col is None:
             raise ValueError(
@@ -242,36 +294,35 @@ class EventFilter:
             )
 
         tickers = multi_asset.index.get_level_values("ticker").unique()
-        calibrated_alphas = {}
-
-        if multi_asset_train is None:
-            raise ValueError(
-                "Training data is not prepared. Call prepare_multi_asset_frame() first."
-            )
+        train_tickers = set(multi_asset_train.index.get_level_values("ticker").unique())
+        calibrated_alphas: dict[str, float] = {}
 
         for tk in tickers:
-            if isinstance(target_events_train, dict):
+            if target_events_train is None:
+                target: int | None = None
+            elif isinstance(target_events_train, dict):
                 if tk not in target_events_train:
                     raise KeyError(f"Ticker '{tk}' not found in target_events_train.")
-                target = target_events_train[tk]
+                target = int(target_events_train[tk])
             else:
                 target = int(target_events_train)
 
-            if tk not in multi_asset_train.index.get_level_values("ticker"):
+            if tk not in train_tickers:
                 calibrated_alphas[tk] = alpha_min
                 continue
 
             ticker_train_df = multi_asset_train.xs(tk, level="ticker")
-            ticker_train_series = self._ensure_differenced(
-                ticker_train_df[filter_col], filter_col
+            ticker_train_series = self._prepare_signal(
+                ticker_train_df[filter_col], filter_col, difference=difference
             )
 
             ticker_train_vol = None
-            if vol_col:
-                try:
-                    ticker_train_vol = ticker_train_df[vol_col]
-                except KeyError:
-                    pass
+            if vol_col is not None:
+                if vol_col not in ticker_train_df.columns:
+                    raise KeyError(
+                        f"Volatility column '{vol_col}' not found in training data for ticker '{tk}'."
+                    )
+                ticker_train_vol = ticker_train_df[vol_col]
 
             ticker_train_t1 = None
             if objective == "uniqueness" and t1_col is not None:
@@ -279,9 +330,7 @@ class EventFilter:
                     raise KeyError(
                         f"Column '{t1_col}' (t1_col) not found in the training data "
                         f"for ticker '{tk}'. Available columns: "
-                        f"{list(ticker_train_df.columns)}. "
-                        "Ensure apply_continuous_labels() has been called before "
-                        "downsample_to_cusum_events() when using objective='uniqueness'."
+                        f"{list(ticker_train_df.columns)}."
                     )
                 ticker_train_t1 = ticker_train_df[t1_col]
 
@@ -298,32 +347,33 @@ class EventFilter:
             )
             calibrated_alphas[tk] = alpha
 
-        events_map = {}
+        events_map: dict[str, pd.DatetimeIndex] = {}
         for tk in tickers:
             alpha = calibrated_alphas[tk]
-            series_all = self._ensure_differenced(
-                multi_asset.xs(tk, level="ticker")[filter_col], filter_col
+            ticker_all_df = multi_asset.xs(tk, level="ticker")
+            series_all = self._prepare_signal(
+                ticker_all_df[filter_col], filter_col, difference=difference
             )
 
-            if vol_col:
-                try:
-                    vol_all = multi_asset.xs(tk, level="ticker")[vol_col]
-                except KeyError:
-                    vol_all = series_all.ewm(span=span).std()
+            if vol_col is not None:
+                if vol_col not in ticker_all_df.columns:
+                    raise KeyError(
+                        f"Volatility column '{vol_col}' not found for ticker '{tk}'."
+                    )
+                vol_all = ticker_all_df[vol_col]
             else:
                 vol_all = series_all.ewm(span=span).std()
 
             threshold_all = alpha * vol_all
-
-            events = get_cusum_events(series_all, threshold_all)
-            events_map[tk] = events
+            events_map[tk] = get_cusum_events(series_all, threshold_all)
 
         filtered_multi_asset = self.filter_to_events(multi_asset, events_map)
-
         return filtered_multi_asset, events_map, calibrated_alphas
 
 
 class LabelPipeline:
+    """Orchestrates labelling, weighting, Ichimoku regimes, OOF predictions, and payloads."""
+
     def __init__(
         self,
         label_factory: BaseLabelFactory | None,
@@ -337,144 +387,215 @@ class LabelPipeline:
         self.data_map = data_map
 
     def apply_continuous_labels(
-        self, multi_asset: pd.DataFrame, price_col: str = "Close"
+        self, multi_asset: pd.DataFrame | None, price_col: str = "Close"
     ) -> pd.DataFrame:
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
-
         if self.label_factory is None:
             raise ValueError("No label_factory provided.")
 
-        tickers = multi_asset.index.get_level_values("ticker").unique()
-        all_labels = []
+        multi_utc = normalise_utc_index(multi_asset)
+        tickers = multi_utc.index.get_level_values("ticker").unique()
+        all_labels: list[pd.DataFrame] = []
 
         for tk in tickers:
-            ticker_df = multi_asset.xs(tk, level="ticker")
+            ticker_df = multi_utc.xs(tk, level="ticker")
             labels_df = self.label_factory.generate_labels(
                 ticker_df, price_col=price_col
-            )
-
+            ).copy()
+            labels_df.index = normalise_utc_index(labels_df.index)
             labels_df.index.name = "datetime"
+            if "t1" in labels_df.columns:
+                labels_df["t1"] = normalise_utc_timestamps(labels_df["t1"])
             labels_df["ticker"] = tk
             labels_df = labels_df.reset_index().set_index(["datetime", "ticker"])
             all_labels.append(labels_df)
 
         if not all_labels:
-            return multi_asset
+            return multi_utc
 
-        labels_concat = pd.concat(all_labels)
-
-        drop_cols = [c for c in labels_concat.columns if c in multi_asset.columns]
+        labels_concat = normalise_utc_index(pd.concat(all_labels))
+        drop_cols = [c for c in labels_concat.columns if c in multi_utc.columns]
         if drop_cols:
-            multi_asset = multi_asset.drop(columns=drop_cols)
+            multi_utc = multi_utc.drop(columns=drop_cols)
 
-        multi_asset = multi_asset.join(labels_concat, how="left")
-        multi_asset = multi_asset.dropna(subset=labels_concat.columns)
-        return multi_asset
+        multi_utc = multi_utc.join(labels_concat, how="left")
+        multi_utc = multi_utc.dropna(subset=list(labels_concat.columns))
+        return multi_utc
+
+    def _call_generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None,
+        bar_index: pd.Index | None,
+    ) -> pd.Series:
+        """Invoke ``label_factory.generate_weights`` using explicit signature inspection."""
+        assert self.label_factory is not None
+        params = inspect.signature(self.label_factory.generate_weights).parameters
+        supports_bar_index = "bar_index" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if supports_bar_index:
+            return self.label_factory.generate_weights(t1, returns, bar_index=bar_index)
+
+        warnings.warn(
+            f"{type(self.label_factory).__name__}.generate_weights() does not accept "
+            "'bar_index'; 2-argument generate_weights(t1, returns) is deprecated and "
+            "will be removed in a future release.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return self.label_factory.generate_weights(t1, returns)
+
+    @staticmethod
+    def _compute_forward_returns(
+        ticker_df: pd.DataFrame,
+        tk: str,
+        t1_series: pd.Series,
+        price_col: str,
+        continuous_prices: dict[str, pd.Series] | None,
+        data_map: dict[str, pd.DataFrame] | None,
+    ) -> pd.Series:
+        """
+        Compute causal forward ``[t0, t1]`` returns without full-series median
+        leakage, ``iloc[0]`` overwrites, or silent backward ``pct_change()``.
+        """
+        if "tbl_return" in ticker_df.columns:
+            return ticker_df["tbl_return"].astype(np.float64).fillna(0.0)
+
+        full_prices: pd.Series | None = None
+        if continuous_prices is not None and tk in continuous_prices:
+            full_prices = normalise_utc_index(continuous_prices[tk])
+        elif (
+            data_map is not None
+            and tk in data_map
+            and price_col in data_map[tk].columns
+        ):
+            full_prices = normalise_utc_index(data_map[tk][price_col])
+        elif price_col in ticker_df.columns:
+            full_prices = normalise_utc_index(ticker_df[price_col])
+        else:
+            raise KeyError(
+                f"Price column '{price_col}' not found for ticker '{tk}' to compute forward [t0, t1] returns."
+            )
+
+        p_t0 = full_prices.reindex(t1_series.index)
+        t1_idx = pd.DatetimeIndex(normalise_utc_timestamps(t1_series))
+        p_t1 = full_prices.reindex(t1_idx)
+        fwd = (p_t1.to_numpy(dtype=np.float64) / p_t0.to_numpy(dtype=np.float64)) - 1.0
+        return pd.Series(fwd, index=t1_series.index, dtype=np.float64).fillna(0.0)
 
     def apply_sample_weights(
         self,
-        multi_asset: pd.DataFrame,
+        multi_asset: pd.DataFrame | None,
         price_col: str = "Close",
-        cutoff_date: str | None = None,
+        cutoff_date: str | pd.Timestamp | None = None,
         data_map: dict[str, pd.DataFrame] | None = None,
+        continuous_prices: dict[str, pd.Series] | None = None,
+        bar_indices: dict[str, pd.Index] | None = None,
     ) -> pd.DataFrame:
         if multi_asset is None:
-            raise ValueError("Multi-asset DataFrame not initialized.")
-
+            raise ValueError("Multi-asset DataFrame not initialised.")
         if self.label_factory is None:
             raise ValueError("No label_factory provided.")
-
         if "t1" not in multi_asset.columns:
             raise KeyError(
                 "The column 't1' is missing. Please run apply_continuous_labels() first."
             )
 
+        multi_utc = normalise_utc_index(multi_asset)
+        multi_utc["t1"] = normalise_utc_timestamps(multi_utc["t1"])
         d_map = data_map if data_map is not None else getattr(self, "data_map", None)
 
-        tickers = multi_asset.index.get_level_values("ticker").unique()
-        all_weights = []
+        tickers = multi_utc.index.get_level_values("ticker").unique()
+        cutoff_ts = (
+            normalise_utc_timestamp(cutoff_date) if cutoff_date is not None else None
+        )
+
+        if cutoff_ts is not None:
+            dt_vals = normalise_utc_index(multi_utc.index.get_level_values("datetime"))
+            t1_all = multi_utc["t1"]
+            global_purged_mask = (
+                (dt_vals < cutoff_ts) & t1_all.notna() & (t1_all < cutoff_ts)
+            )
+            if not global_purged_mask.any():
+                raise ValueError(
+                    f"Purged training mask is empty for cutoff_date={cutoff_ts.isoformat()} "
+                    "(no rows satisfy dt < cutoff and t1 < cutoff)."
+                )
+
+        all_weight_frames: list[pd.DataFrame] = []
+        train_weight_series_list: list[pd.Series] = []
 
         for tk in tickers:
-            ticker_df = multi_asset.xs(tk, level="ticker")
+            ticker_df = multi_utc.xs(tk, level="ticker")
             t1 = ticker_df["t1"]
+            returns = self._compute_forward_returns(
+                ticker_df=ticker_df,
+                tk=tk,
+                t1_series=t1,
+                price_col=price_col,
+                continuous_prices=continuous_prices,
+                data_map=d_map,
+            )
 
-            # Prioritise pre-computed forward barrier returns over backward pct_change
-            if "tbl_return" in ticker_df.columns:
-                returns = ticker_df["tbl_return"].copy()
-                valid_rets = returns[returns.abs() > 1e-7]
-                fallback_ret = (
-                    float(valid_rets.abs().median()) if len(valid_rets) > 0 else 0.01
-                )
-                if np.isnan(fallback_ret) or fallback_ret <= 0.0:
-                    fallback_ret = 0.01
-                returns = returns.fillna(fallback_ret)
-                if len(returns) > 0 and (
-                    np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7
-                ):
-                    returns.iloc[0] = fallback_ret
+            bar_index: pd.Index | None = None
+            if bar_indices is not None and tk in bar_indices:
+                bar_index = normalise_utc_index(bar_indices[tk])
+            elif d_map is not None and tk in d_map:
+                bar_index = normalise_utc_index(d_map[tk].index)
             else:
-                is_downsampled = False
-                if d_map is not None and tk in d_map and price_col in d_map[tk].columns:
-                    full_prices = d_map[tk][price_col]
-                    if len(ticker_df) < len(full_prices):
-                        is_downsampled = True
-                        p_t0 = full_prices.reindex(ticker_df.index)
-                        p_t1 = full_prices.reindex(t1)
-                        fwd_rets = (p_t1.values / p_t0.values) - 1.0
-                        returns = pd.Series(fwd_rets, index=ticker_df.index)
-                        valid_rets = returns[returns.abs() > 1e-7]
-                        fallback_ret = (
-                            float(valid_rets.abs().median())
-                            if len(valid_rets) > 0
-                            else 0.01
-                        )
-                        if np.isnan(fallback_ret) or fallback_ret <= 0.0:
-                            fallback_ret = 0.01
-                        returns = returns.fillna(fallback_ret)
-                        if len(returns) > 0 and (
-                            np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7
-                        ):
-                            returns.iloc[0] = fallback_ret
+                bar_index = normalise_utc_index(ticker_df.index)
 
-                if not is_downsampled:
-                    returns = ticker_df[price_col].pct_change().fillna(0.0)
+            if cutoff_ts is not None:
+                tk_dt = normalise_utc_index(ticker_df.index)
+                tk_purged_mask = (tk_dt < cutoff_ts) & t1.notna() & (t1 < cutoff_ts)
 
-            bar_index = None
-            if d_map is not None and tk in d_map:
-                bar_index = d_map[tk].index
+                weights = pd.Series(np.nan, index=ticker_df.index, dtype=np.float64)
+                if tk_purged_mask.any():
+                    train_bars = (
+                        bar_index[bar_index < cutoff_ts]
+                        if bar_index is not None
+                        else None
+                    )
+                    w_train = self._call_generate_weights(
+                        t1.loc[tk_purged_mask],
+                        returns.loc[tk_purged_mask],
+                        train_bars,
+                    )
+                    weights.loc[tk_purged_mask] = w_train.reindex(
+                        ticker_df.index[tk_purged_mask]
+                    ).to_numpy(dtype=np.float64)
+                    train_weight_series_list.append(weights.loc[tk_purged_mask])
 
-            try:
-                weights = self.label_factory.generate_weights(
-                    t1, returns, bar_index=bar_index
-                )
-            except TypeError:
-                weights = self.label_factory.generate_weights(t1, returns)
+                non_purged_mask = ~tk_purged_mask
+                if non_purged_mask.any():
+                    w_full = self._call_generate_weights(t1, returns, bar_index)
+                    weights.loc[non_purged_mask] = w_full.reindex(
+                        ticker_df.index[non_purged_mask]
+                    ).to_numpy(dtype=np.float64)
+            else:
+                weights = self._call_generate_weights(t1, returns, bar_index)
+
             weights.name = self.weight_col
-
             weights_df = weights.to_frame()
+            weights_df.index = normalise_utc_index(weights_df.index)
             weights_df.index.name = "datetime"
             weights_df["ticker"] = tk
             weights_df = weights_df.reset_index().set_index(["datetime", "ticker"])
-            all_weights.append(weights_df)
+            all_weight_frames.append(weights_df)
 
-        if not all_weights:
-            return multi_asset
+        if not all_weight_frames:
+            return multi_utc
 
-        weights_concat = pd.concat(all_weights)
+        weights_concat = normalise_utc_index(pd.concat(all_weight_frames))
 
-        # Fit normalization mean and 99th percentile cap strictly on training data if cutoff_date is given
-        if cutoff_date is not None:
-            dt_vals = pd.to_datetime(
-                weights_concat.index.get_level_values("datetime"), utc=True
-            )
-            cutoff_ts = pd.to_datetime(cutoff_date, utc=True)
-            train_mask = dt_vals < cutoff_ts
-            ref_weights = (
-                weights_concat.loc[train_mask, self.weight_col]
-                if train_mask.any()
-                else weights_concat[self.weight_col]
-            )
+        if cutoff_ts is not None:
+            ref_weights = pd.concat(train_weight_series_list).dropna()
+            if len(ref_weights) == 0:
+                raise ValueError(
+                    f"Purged training weights are empty for cutoff_date={cutoff_ts.isoformat()}."
+                )
         else:
             ref_weights = weights_concat[self.weight_col]
 
@@ -491,21 +612,23 @@ class LabelPipeline:
             lower=0.0, upper=upper_cap
         )
 
-        if self.weight_col in multi_asset.columns:
-            multi_asset = multi_asset.drop(columns=[self.weight_col])
+        if self.weight_col in multi_utc.columns:
+            multi_utc = multi_utc.drop(columns=[self.weight_col])
 
-        multi_asset = multi_asset.join(weights_concat, how="left")
-        multi_asset = multi_asset.dropna(subset=[self.weight_col])
-        return multi_asset
+        multi_utc = multi_utc.join(weights_concat, how="left")
+        multi_utc = multi_utc.dropna(subset=[self.weight_col])
+        return multi_utc
 
     def apply_ichimoku_regime(
-        self, multi_asset: pd.DataFrame, mode: str = "standard", displacement: int = 26
+        self,
+        multi_asset: pd.DataFrame | None,
+        mode: str = "standard",
+        displacement: int = 26,
     ) -> pd.DataFrame:
         if mode not in ("standard", "confirmed", "strict"):
             raise ValueError(
                 f"Unsupported mode '{mode}'. Choose from 'standard', 'confirmed', or 'strict'."
             )
-
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
 
@@ -519,21 +642,28 @@ class LabelPipeline:
         ]
         _ICHIMOKU_OUTPUT_NAMES = _ICHIMOKU_COLS + [None]
 
-        tickers = multi_asset.index.get_level_values("ticker").unique()
-        all_regime = []
+        multi_utc = normalise_utc_index(multi_asset)
+        tickers = multi_utc.index.get_level_values("ticker").unique()
+        all_regime: list[pd.DataFrame] = []
 
         for tk in tickers:
-            ticker_df = multi_asset.xs(tk, level="ticker").copy()
+            ticker_df = multi_utc.xs(tk, level="ticker").copy()
 
             ticker_df = pipe_indicator(
                 ticker_df,
                 ICHIMOKU,
                 input_map={"high": "High", "low": "Low"},
                 output_names=_ICHIMOKU_OUTPUT_NAMES,
+                displacement=displacement,
             )
 
             above_cloud = (ticker_df["Close"] > ticker_df["span_a_shifted"]) & (
                 ticker_df["Close"] > ticker_df["span_b_shifted"]
+            )
+            valid = (
+                ticker_df["Close"].notna()
+                & ticker_df["span_a_shifted"].notna()
+                & ticker_df["span_b_shifted"].notna()
             )
 
             if mode == "standard":
@@ -541,143 +671,357 @@ class LabelPipeline:
             elif mode == "confirmed":
                 cloud_positive = ticker_df["span_a"] > ticker_df["span_b"]
                 tk_momentum = ticker_df["tenkan_sen"] > ticker_df["kijun_sen"]
+                valid = (
+                    valid
+                    & ticker_df["span_a"].notna()
+                    & ticker_df["span_b"].notna()
+                    & ticker_df["tenkan_sen"].notna()
+                    & ticker_df["kijun_sen"].notna()
+                )
                 regime_mask = above_cloud & cloud_positive & tk_momentum
             else:
                 cloud_positive = ticker_df["span_a"] > ticker_df["span_b"]
-                chikou_breakout = (
-                    ticker_df["Close"] > ticker_df["span_a_shifted"].shift(displacement)
-                ) & (
-                    ticker_df["Close"] > ticker_df["span_b_shifted"].shift(displacement)
+                tk_momentum = ticker_df["tenkan_sen"] > ticker_df["kijun_sen"]
+                chikou_a = ticker_df["span_a_shifted"].shift(displacement)
+                chikou_b = ticker_df["span_b_shifted"].shift(displacement)
+                chikou_breakout = (ticker_df["Close"] > chikou_a) & (
+                    ticker_df["Close"] > chikou_b
                 )
-                regime_mask = above_cloud & cloud_positive & chikou_breakout
+                valid = (
+                    valid
+                    & ticker_df["span_a"].notna()
+                    & ticker_df["span_b"].notna()
+                    & ticker_df["tenkan_sen"].notna()
+                    & ticker_df["kijun_sen"].notna()
+                    & chikou_a.notna()
+                    & chikou_b.notna()
+                )
+                regime_mask = (
+                    above_cloud & cloud_positive & tk_momentum & chikou_breakout
+                )
 
-            ticker_df["ichimoku_regime"] = regime_mask.fillna(False).astype(int)
+            ticker_df["ichimoku_regime"] = np.where(
+                valid, regime_mask.astype(np.float64), np.nan
+            )
             ticker_df = ticker_df.drop(columns=_ICHIMOKU_COLS, errors="ignore")
 
             regime_df = ticker_df[["ichimoku_regime"]].copy()
+            regime_df.index = normalise_utc_index(regime_df.index)
             regime_df.index.name = "datetime"
             regime_df["ticker"] = tk
             regime_df = regime_df.reset_index().set_index(["datetime", "ticker"])
             all_regime.append(regime_df)
 
         if not all_regime:
-            return multi_asset
+            return multi_utc
 
-        regime_concat = pd.concat(all_regime)
+        regime_concat = normalise_utc_index(pd.concat(all_regime))
+        if "ichimoku_regime" in multi_utc.columns:
+            multi_utc = multi_utc.drop(columns=["ichimoku_regime"])
 
-        if "ichimoku_regime" in multi_asset.columns:
-            multi_asset = multi_asset.drop(columns=["ichimoku_regime"])
+        return multi_utc.join(regime_concat, how="left")
 
-        multi_asset = multi_asset.join(regime_concat, how="left")
-        multi_asset["ichimoku_regime"] = (
-            multi_asset["ichimoku_regime"].fillna(0).astype(int)
-        )
-        return multi_asset
+    @staticmethod
+    def _build_fit_kwargs(
+        estimator: BaseEstimator, sample_weight: np.ndarray | None
+    ) -> dict[str, np.ndarray]:
+        if sample_weight is None:
+            return {}
+        if hasattr(estimator, "steps"):
+            final_name = estimator.steps[-1][0]
+            return {f"{final_name}__sample_weight": sample_weight}
+        fit_params = inspect.signature(estimator.fit).parameters
+        if "sample_weight" in fit_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in fit_params.values()
+        ):
+            return {"sample_weight": sample_weight}
+        return {}
 
     def add_model_predictions(
         self,
-        multi_asset: pd.DataFrame,
+        multi_asset: pd.DataFrame | None,
+        multi_asset_train: pd.DataFrame | None,
+        multi_asset_test: pd.DataFrame | None,
         model: BaseEstimator,
         features: list[str],
         prefix: str = "primary",
         filter_prediction: int | None = None,
+        cv: BaseCrossValidator | None = None,
+        target_col: str | None = None,
+        t1_col: str | None = "t1",
+        weight_col: str | None = None,
     ) -> pd.DataFrame:
+        """
+        Populate purged out-of-fold (OOF) primary predictions, probability entropy,
+        and class-named probability columns on ``multi_asset_train``, and full-train
+        fitted predictions on ``multi_asset_test``.
+        """
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
+        if multi_asset_train is None or len(multi_asset_train) == 0:
+            raise ValueError("Purged training partition is empty or uninitialised.")
+        if cv is None:
+            raise ValueError(
+                "cv must be provided to generate purged out-of-fold predictions on "
+                "training data without in-sample leakage."
+            )
 
-        X = multi_asset[features]
-        preds = model.predict(X)
-        probas = model.predict_proba(X)
+        try:
+            check_is_fitted(model)
+        except NotFittedError:
+            pass
+        else:
+            raise ValueError(
+                "Primary estimator must be unfitted when generating purged OOF "
+                "predictions; passing an already-fitted estimator leaks training data."
+            )
 
-        prob_entropy = entropy(probas, axis=1)
+        y_col = target_col or (
+            self.target_features[0] if self.target_features else None
+        )
+        if y_col is None or y_col not in multi_asset_train.columns:
+            raise ValueError(
+                f"Target column '{y_col}' not found in training DataFrame."
+            )
 
-        new_columns = pd.DataFrame(
-            {f"{prefix}_pred": preds, f"{prefix}_entropy": prob_entropy},
-            index=multi_asset.index,
+        X_train = multi_asset_train[features]
+        y_train = multi_asset_train[y_col]
+
+        t1_train: pd.Series | None = None
+        if t1_col is not None:
+            if t1_col in multi_asset_train.columns:
+                t1_train = normalise_utc_timestamps(multi_asset_train[t1_col])
+            elif t1_col != "t1":
+                raise KeyError(
+                    f"Horizon column '{t1_col}' not found in training DataFrame."
+                )
+
+        split_params = inspect.signature(cv.split).parameters
+        if t1_train is not None:
+            if "t1" not in split_params and not any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in split_params.values()
+            ):
+                raise ValueError(
+                    "cv.split must accept 't1' for purged OOF predictions when t1 horizons "
+                    "are present (use PurgedKFoldCV or CombinatorialPurgedKFold)."
+                )
+            splits = list(cv.split(X_train, y_train, t1=t1_train))
+        else:
+            splits = list(cv.split(X_train, y_train))
+
+        if not splits:
+            raise ValueError("Cross-validator produced zero splits for OOF bridging.")
+
+        w_col = weight_col if weight_col is not None else self.weight_col
+        train_weights = (
+            multi_asset_train[w_col].to_numpy(dtype=np.float64)
+            if w_col and w_col in multi_asset_train.columns
+            else None
         )
 
-        proba_df = pd.DataFrame(
-            probas,
-            columns=[f"{prefix}_proba{i}" for i in range(probas.shape[1])],
-            index=multi_asset.index,
+        # Fit canonical full-train estimator for test predictions and full classes_
+        full_model = clone(model)
+        full_fit_kwargs = self._build_fit_kwargs(full_model, train_weights)
+        full_model.fit(X_train, y_train, **full_fit_kwargs)
+        classes = np.asarray(full_model.classes_)
+        n_classes = len(classes)
+        class_to_idx = {cls: i for i, cls in enumerate(classes)}
+
+        # Purged OOF loop on training data
+        oof_proba_sum = np.zeros((len(X_train), n_classes), dtype=np.float64)
+        oof_counts = np.zeros(len(X_train), dtype=np.int64)
+
+        for train_idx, val_idx in splits:
+            if len(train_idx) == 0 or len(val_idx) == 0:
+                continue
+            fold_model = clone(model)
+            fold_sw = train_weights[train_idx] if train_weights is not None else None
+            fold_fit_kwargs = self._build_fit_kwargs(fold_model, fold_sw)
+            fold_model.fit(
+                X_train.iloc[train_idx], y_train.iloc[train_idx], **fold_fit_kwargs
+            )
+
+            fold_probas = np.asarray(
+                fold_model.predict_proba(X_train.iloc[val_idx]), dtype=np.float64
+            )
+            fold_classes = np.asarray(fold_model.classes_)
+            aligned_probas = np.zeros((len(val_idx), n_classes), dtype=np.float64)
+            for src_idx, cls in enumerate(fold_classes):
+                if cls in class_to_idx:
+                    aligned_probas[:, class_to_idx[cls]] = fold_probas[:, src_idx]
+
+            oof_proba_sum[val_idx] += aligned_probas
+            oof_counts[val_idx] += 1
+
+        covered = oof_counts > 0
+        if not covered.any():
+            raise ValueError(
+                "Cross-validator test folds covered zero training observations."
+            )
+
+        proba_cols = [f"{prefix}_proba{cls}" for cls in classes]
+        all_new_cols = [f"{prefix}_pred", f"{prefix}_entropy", *proba_cols]
+        pred_frame = pd.DataFrame(
+            np.nan, index=multi_asset.index, columns=all_new_cols, dtype=np.float64
         )
 
-        new_columns = pd.concat([new_columns, proba_df], axis=1)
-        existing_cols = [c for c in new_columns.columns if c in multi_asset.columns]
-        if existing_cols:
-            multi_asset = multi_asset.drop(columns=existing_cols)
+        oof_probas = oof_proba_sum[covered] / oof_counts[covered, None]
+        oof_preds = classes[np.argmax(oof_probas, axis=1)]
+        oof_ent = entropy(oof_probas, axis=1)
 
-        multi_asset = pd.concat([multi_asset, new_columns], axis=1)
+        train_covered_idx = multi_asset_train.index[covered]
+        pred_frame.loc[train_covered_idx, f"{prefix}_pred"] = oof_preds.astype(
+            np.float64
+        )
+        pred_frame.loc[train_covered_idx, f"{prefix}_entropy"] = oof_ent
+        pred_frame.loc[train_covered_idx, proba_cols] = oof_probas
+
+        if multi_asset_test is not None and len(multi_asset_test) > 0:
+            X_test = multi_asset_test[features]
+            test_probas = np.asarray(full_model.predict_proba(X_test), dtype=np.float64)
+            test_preds = np.asarray(full_model.predict(X_test))
+            test_ent = entropy(test_probas, axis=1)
+
+            pred_frame.loc[multi_asset_test.index, f"{prefix}_pred"] = (
+                test_preds.astype(np.float64)
+            )
+            pred_frame.loc[multi_asset_test.index, f"{prefix}_entropy"] = test_ent
+            pred_frame.loc[multi_asset_test.index, proba_cols] = test_probas
+
+        out = multi_asset.drop(columns=all_new_cols, errors="ignore")
+        out = pd.concat([out, pred_frame], axis=1)
         if filter_prediction is not None:
-            multi_asset = multi_asset[
-                multi_asset[f"{prefix}_pred"] == filter_prediction
-            ]
+            out = out[out[f"{prefix}_pred"] == filter_prediction].copy()
+        return out
 
-        return multi_asset
+    def _resolve_label_schema(
+        self,
+        y_train: pd.Series,
+        y_test: pd.Series,
+        label_schema: LabelSchema | str | None,
+    ) -> LabelSchema:
+        if label_schema is not None:
+            return LabelSchema(label_schema)
+        if isinstance(self.label_factory, TripleBarrierLabelFactory):
+            return LabelSchema.ORDINAL_TERNARY
+
+        combined = pd.concat([y_train, y_test]).dropna()
+        observed = set(np.unique(combined.to_numpy(dtype=np.float64)).astype(int))
+        if -1 in observed:
+            return LabelSchema.SIGNED_TERNARY
+        if 2 in observed:
+            return LabelSchema.ORDINAL_TERNARY
+        return LabelSchema.BINARY
 
     def get_classifierengine_payload(
         self,
-        multi_asset_train: pd.DataFrame,
-        multi_asset_test: pd.DataFrame,
+        multi_asset_train: pd.DataFrame | None,
+        multi_asset_test: pd.DataFrame | None,
         features: list[str],
         tickers: list[str] | None = None,
-    ) -> dict[str, pd.DataFrame | list[str] | str | None]:
+        *,
+        label_schema: LabelSchema | str | None = None,
+        target_col: str | None = None,
+        t1_col: str | None = "t1",
+        cutoff_date: str | pd.Timestamp | None = None,
+    ) -> TrainTestSplit:
+        """
+        Return a validated ``TrainTestSplit`` of ``QuantDataset`` instances with
+        1D ``y``, UTC ``t1``, optional ``sample_weight``, and strictly pure ``X``.
+        """
         if multi_asset_train is None or multi_asset_test is None:
             raise ValueError("Training and test sets are not initialised.")
 
-        features_copy = list(features)
-        if self.weight_col and self.weight_col in features_copy:
-            features_copy.remove(self.weight_col)
+        if target_col is not None:
+            y_col = target_col
+        elif len(self.target_features) == 1:
+            y_col = self.target_features[0]
+        elif len(self.target_features) > 1:
+            raise ValueError(
+                "Multiple target_features configured; specify 'target_col' explicitly "
+                "to construct a 1D QuantDataset target."
+            )
+        else:
+            raise ValueError("No target column configured.")
 
-        X_train = multi_asset_train
-        X_test = multi_asset_test
+        excluded: set[str] = (
+            set(RESERVED_METADATA_COLUMNS)
+            | set(self.target_features)
+            | {y_col, "tbl_return", "t1"}
+        )
+        if self.weight_col:
+            excluded.add(self.weight_col)
+        if t1_col:
+            excluded.add(t1_col)
 
+        clean_features = [f for f in features if f not in excluded]
+
+        train_df = multi_asset_train
+        test_df = multi_asset_test
         if tickers is not None:
-            X_train = X_train[X_train.index.get_level_values("ticker").isin(tickers)]
-            X_test = X_test[X_test.index.get_level_values("ticker").isin(tickers)]
+            train_df = train_df[train_df.index.get_level_values("ticker").isin(tickers)]
+            test_df = test_df[test_df.index.get_level_values("ticker").isin(tickers)]
 
-        return {
-            "X_train": X_train,
-            "y_train": X_train[self.target_features],
-            "X_test": X_test,
-            "y_test": X_test[self.target_features],
-            "features": features_copy,
-            "weight_col": self.weight_col,
-        }
+        y_train = train_df[y_col]
+        y_test = test_df[y_col]
+
+        if t1_col is not None and t1_col in train_df.columns:
+            t1_train: pd.Series | None = train_df[t1_col]
+            t1_test: pd.Series | None = (
+                test_df[t1_col] if t1_col in test_df.columns else None
+            )
+        elif t1_col is not None and t1_col != "t1":
+            raise KeyError(
+                f"Horizon column '{t1_col}' not found in training DataFrame."
+            )
+        else:
+            t1_train = None
+            t1_test = None
+
+        w_train = (
+            train_df[self.weight_col]
+            if self.weight_col and self.weight_col in train_df.columns
+            else None
+        )
+        w_test = (
+            test_df[self.weight_col]
+            if self.weight_col and self.weight_col in test_df.columns
+            else None
+        )
+
+        schema = self._resolve_label_schema(y_train, y_test, label_schema)
+
+        train_ds = QuantDataset(
+            X=train_df[clean_features],
+            y=y_train,
+            t1=t1_train,
+            sample_weight=w_train,
+            label_schema=schema,
+        )
+        test_ds = QuantDataset(
+            X=test_df[clean_features],
+            y=y_test,
+            t1=t1_test,
+            sample_weight=w_test,
+            label_schema=schema,
+        )
+        return TrainTestSplit(train=train_ds, test=test_ds, cutoff_date=cutoff_date)
 
 
 class AssetOrganiser:
     """
-    Organises and prepares multi-asset data for a quantitative classifier.
-
-    This class handles the conversion of a dictionary of disparate asset DataFrames
-    into an aligned multi-index DataFrame, splits it based on a cutoff date,
-    and manages the fitting and transformation process using a specified classifier.
+    Organises and prepares multi-asset panel data for quantitative ML pipelines.
     """
 
     def __init__(
         self,
         data_map: dict[str, pd.DataFrame] | None = None,
-        cutoff_date: str | None = None,
+        cutoff_date: str | pd.Timestamp | None = None,
         target_features: list[str] | None = None,
         weight_col: str | None = None,
         multi_asset: pd.DataFrame | None = None,
         label_factory: BaseLabelFactory | None = None,
     ) -> None:
-        """
-        Initialises the AssetOrganiser.
-
-        Args:
-            data_map (Optional[Dict[str, pd.DataFrame]]): Dictionary mapping tickers to
-                their respective DataFrames.
-            cutoff_date (str): The date string (e.g., 'YYYY-MM-DD') separating
-                train and test sets.
-            target_features (List[str]): List of column names to be used as targets (y).
-            weight_col (Optional[str]): Column name in the DataFrame containing
-                target weights. Defaults to ``"weight"`` when not supplied.
-            multi_asset (Optional[pd.DataFrame]): Pre-constructed multi-asset DataFrame.
-            label_factory (Optional[BaseLabelFactory]): Factory for generating labels and weights.
-        """
         if data_map is None and multi_asset is None:
             raise ValueError("Either 'data_map' or 'multi_asset' must be provided.")
         if data_map is not None and multi_asset is not None:
@@ -688,34 +1032,62 @@ class AssetOrganiser:
             raise ValueError("'target_features' is required.")
 
         self.data_map: dict[str, pd.DataFrame] | None = data_map
-        self.cutoff_date: str = cutoff_date
-        self.target_features: list[str] = list(target_features)
+        self._cutoff_date: str | pd.Timestamp = cutoff_date
+        self._target_features: list[str] = list(target_features)
         self._weight_col: str = weight_col or "weight"
         self._label_factory: BaseLabelFactory | None = label_factory
         self.cusum_events_map: dict[str, pd.DatetimeIndex] | None = None
 
-        self._panel = PanelBuilder(cutoff_date=self.cutoff_date)
+        self.stage: PipelineStage = PipelineStage.UNPREPARED
+        self._is_downsampled: bool = False
+        self._bar_indices: dict[str, pd.Index] = {}
+        self._continuous_prices_panel: pd.DataFrame | None = None
+
+        self._panel = PanelBuilder(cutoff_date=self._cutoff_date)
         self._events = EventFilter()
         self._labels = LabelPipeline(
             label_factory=self._label_factory,
             weight_col=self._weight_col,
-            target_features=self.target_features,
+            target_features=self._target_features,
             data_map=self.data_map,
         )
 
-        self.multi_asset: pd.DataFrame | None = multi_asset
+        self.multi_asset: pd.DataFrame | None = None
         self.multi_asset_train: pd.DataFrame | None = None
         self.multi_asset_test: pd.DataFrame | None = None
 
+        if multi_asset is not None:
+            self.multi_asset = self._panel.prepare(None, multi_asset)
+            self._snapshot_continuous_panel(self.multi_asset)
+            self._split_train_test()
+            self.stage = PipelineStage.PREPARED
+
+    @property
+    def cutoff_date(self) -> str | pd.Timestamp:
+        return self._cutoff_date
+
+    @cutoff_date.setter
+    def cutoff_date(self, value: str | pd.Timestamp) -> None:
+        self._cutoff_date = value
+        self._panel.cutoff_date = value
         if self.multi_asset is not None:
             self._split_train_test()
 
     @property
-    def label_factory(self) -> "BaseLabelFactory | None":
+    def target_features(self) -> list[str]:
+        return list(self._target_features)
+
+    @target_features.setter
+    def target_features(self, value: list[str]) -> None:
+        self._target_features = list(value)
+        self._labels.target_features = list(value)
+
+    @property
+    def label_factory(self) -> BaseLabelFactory | None:
         return self._label_factory
 
     @label_factory.setter
-    def label_factory(self, value: "BaseLabelFactory | None") -> None:
+    def label_factory(self, value: BaseLabelFactory | None) -> None:
         self._label_factory = value
         self._labels.label_factory = value
 
@@ -728,6 +1100,34 @@ class AssetOrganiser:
         self._weight_col = value
         self._labels.weight_col = value
 
+    def _snapshot_continuous_panel(self, panel: pd.DataFrame | None) -> None:
+        """Record per-ticker continuous bar indices and prices before downsampling."""
+        if panel is None:
+            return
+        if (
+            isinstance(panel.index, pd.MultiIndex)
+            and "ticker" in panel.index.names
+            and "datetime" in panel.index.names
+        ):
+            self._continuous_prices_panel = panel.copy()
+            self._bar_indices = {
+                tk: normalise_utc_index(panel.xs(tk, level="ticker").index)
+                for tk in panel.index.get_level_values("ticker").unique()
+            }
+
+    def _extract_continuous_prices(self, price_col: str) -> dict[str, pd.Series] | None:
+        if (
+            self._continuous_prices_panel is None
+            or price_col not in self._continuous_prices_panel.columns
+        ):
+            return None
+        return {
+            tk: self._continuous_prices_panel.xs(tk, level="ticker")[price_col]
+            for tk in self._continuous_prices_panel.index.get_level_values(
+                "ticker"
+            ).unique()
+        }
+
     def _split_train_test(self) -> None:
         self.multi_asset_train, self.multi_asset_test = self._panel.split_train_test(
             self.multi_asset
@@ -736,24 +1136,35 @@ class AssetOrganiser:
     def prepare_multi_asset_frame(self) -> None:
         if self.data_map is not None:
             self.multi_asset = self._panel.prepare(self.data_map, self.multi_asset)
+            self._snapshot_continuous_panel(self.multi_asset)
+        elif self.multi_asset is not None:
+            self.multi_asset = self._panel.prepare(None, self.multi_asset)
+            if not self._bar_indices:
+                self._snapshot_continuous_panel(self.multi_asset)
+        self._is_downsampled = False
         self._split_train_test()
+        self.stage = PipelineStage.PREPARED
 
     def downsample_to_events(
         self, events: pd.DatetimeIndex | list | set | dict[str, pd.DatetimeIndex]
     ) -> None:
         """
-        Down-samples the multi-asset DataFrame to keep only the dates matching
+        Down-sample the multi-asset DataFrame to keep only the dates matching
         the specified events for each ticker.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
+        if not self._bar_indices:
+            self._snapshot_continuous_panel(self.multi_asset)
         self.multi_asset = self._events.filter_to_events(self.multi_asset, events)
+        self._is_downsampled = True
         self._split_train_test()
+        self.stage = PipelineStage.DOWNSAMPLED
 
     def downsample_to_cusum_events(
         self,
-        target_events_train: int | dict[str, int],
-        filter_col: str,
+        target_events_train: int | dict[str, int] | None = None,
+        filter_col: str = "Close",
         vol_col: str | None = None,
         span: int = 100,
         alpha_min: float = 0.5,
@@ -761,13 +1172,17 @@ class AssetOrganiser:
         alpha_step: float = 0.1,
         objective: str = "budget",
         t1_col: str | None = None,
+        difference: bool | None = None,
     ) -> dict[str, float]:
         """
-        Calibrates optimal alpha scalars on the training set and down-samples the
-        multi-asset DataFrame using causal dynamic thresholds.
+        Calibrate optimal alpha scalars on the purged training set and down-sample
+        the multi-asset DataFrame using causal dynamic thresholds.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
+        if not self._bar_indices:
+            self._snapshot_continuous_panel(self.multi_asset)
+
         filtered_multi_asset, events_map, calibrated_alphas = self._events.cusum_filter(
             self.multi_asset,
             self.multi_asset_train,
@@ -780,16 +1195,19 @@ class AssetOrganiser:
             alpha_step,
             objective,
             t1_col,
+            difference=difference,
         )
         self.multi_asset = filtered_multi_asset
         self.cusum_events_map = events_map
+        self._is_downsampled = True
         self._split_train_test()
+        self.stage = PipelineStage.DOWNSAMPLED
         return calibrated_alphas
 
     def apply_continuous_labels(self, price_col: str = "Close") -> None:
         """
-        Applies the label_factory strictly on the continuous, un-sampled price series.
-        Injects the resulting 'label' and 't1' columns into the multi_asset DataFrame.
+        Apply ``label_factory`` on the continuous price series and inject
+        ``label`` and ``t1`` columns into ``multi_asset``.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
@@ -797,26 +1215,30 @@ class AssetOrganiser:
             self.multi_asset, price_col
         )
         self._split_train_test()
+        self.stage = PipelineStage.LABELLED
 
     def apply_sample_weights(self, price_col: str = "Close") -> None:
         """
-        Calculates sample weights strictly on the currently filtered multi_asset DataFrame.
-        This must be run AFTER down-sampling (e.g., CUSUM) to correctly calculate concurrency.
+        Calculate concurrency- and forward-return-adjusted sample weights with
+        purged training normalisation.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
         self.multi_asset = self._labels.apply_sample_weights(
             self.multi_asset,
             price_col,
-            cutoff_date=self.cutoff_date,
+            cutoff_date=self._cutoff_date,
             data_map=self.data_map,
+            continuous_prices=self._extract_continuous_prices(price_col),
+            bar_indices=self._bar_indices or None,
         )
         self._split_train_test()
+        self.stage = PipelineStage.WEIGHTED
 
     def build_learning_pipeline(
         self,
-        target_events_train: int | dict[str, int],
-        filter_col: str,
+        target_events_train: int | dict[str, int] | None = None,
+        filter_col: str = "Close",
         price_col: str = "Close",
         vol_col: str | None = None,
         span: int = 100,
@@ -825,11 +1247,16 @@ class AssetOrganiser:
         alpha_step: float = 0.1,
         objective: str = "budget",
         t1_col: str | None = None,
+        difference: bool | None = None,
     ) -> dict[str, float]:
         """
-        Orchestrates the preparation pipeline to strictly prevent sequential data hazards.
+        Orchestrate continuous labelling, purged CUSUM down-sampling, and sample
+        weighting while preventing sequential data hazards.
         """
         self.apply_continuous_labels(price_col=price_col)
+        resolved_t1_col = (
+            "t1" if (objective == "uniqueness" and t1_col is None) else t1_col
+        )
         alphas = self.downsample_to_cusum_events(
             target_events_train=target_events_train,
             filter_col=filter_col,
@@ -839,7 +1266,8 @@ class AssetOrganiser:
             alpha_max=alpha_max,
             alpha_step=alpha_step,
             objective=objective,
-            t1_col=t1_col,
+            t1_col=resolved_t1_col,
+            difference=difference,
         )
         self.apply_sample_weights(price_col=price_col)
         return alphas
@@ -850,15 +1278,31 @@ class AssetOrganiser:
         features: list[str],
         prefix: str = "primary",
         filter_prediction: int | None = None,
+        cv: BaseCrossValidator | None = None,
+        target_col: str | None = None,
+        t1_col: str | None = "t1",
+        weight_col: str | None = None,
     ) -> None:
         """
-        Generates predictions and probability entropy from the provided model,
-        injects them into the multi_asset DataFrame, and optionally filters the dataset.
+        Generate purged out-of-fold primary predictions and entropy on training
+        rows and full-train fitted predictions on test rows.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
+        if self.multi_asset_train is None or self.multi_asset_test is None:
+            self._split_train_test()
         self.multi_asset = self._labels.add_model_predictions(
-            self.multi_asset, model, features, prefix, filter_prediction
+            self.multi_asset,
+            self.multi_asset_train,
+            self.multi_asset_test,
+            model=model,
+            features=features,
+            prefix=prefix,
+            filter_prediction=filter_prediction,
+            cv=cv,
+            target_col=target_col,
+            t1_col=t1_col,
+            weight_col=weight_col,
         )
         self._split_train_test()
 
@@ -866,15 +1310,26 @@ class AssetOrganiser:
         self,
         features: list[str],
         tickers: list[str] | None = None,
-    ) -> dict[str, pd.DataFrame | list[str] | str | None]:
+        *,
+        label_schema: LabelSchema | str | None = None,
+        target_col: str | None = None,
+        t1_col: str | None = "t1",
+    ) -> TrainTestSplit:
         """
-        Extracts the prepared data and metadata into a dictionary suitable for
-        unpacking (**kwargs) directly into `ClassifierEngine.run_pipeline`.
+        Extract a validated ``TrainTestSplit`` payload suitable for
+        ``ClassifierEngine.run_pipeline``.
         """
         if self.multi_asset_train is None or self.multi_asset_test is None:
             self.prepare_multi_asset_frame()
         return self._labels.get_classifierengine_payload(
-            self.multi_asset_train, self.multi_asset_test, features, tickers
+            self.multi_asset_train,
+            self.multi_asset_test,
+            features,
+            tickers=tickers,
+            label_schema=label_schema,
+            target_col=target_col,
+            t1_col=t1_col,
+            cutoff_date=self._cutoff_date,
         )
 
     def to_tsfeatures_format(
@@ -883,7 +1338,7 @@ class AssetOrganiser:
         subset: str = "all",
     ) -> pd.DataFrame:
         """
-        Transforms the multi-asset DataFrame into the format required by Nixtla's `tsfeatures`.
+        Transform the multi-asset DataFrame into the format required by Nixtla's ``tsfeatures``.
         """
         if self.multi_asset is None and self.data_map is not None:
             self.prepare_multi_asset_frame()
@@ -899,8 +1354,8 @@ class AssetOrganiser:
         self, mode: str = "standard", displacement: int = 26
     ) -> None:
         """
-        Computes the Ichimoku Cloud and injects a binary ``ichimoku_regime``
-        column into ``self.multi_asset``, grouped by ticker.
+        Compute the Ichimoku Cloud and inject ``ichimoku_regime`` into
+        ``self.multi_asset`` per ticker while preserving warm-up NaNs.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
@@ -911,20 +1366,19 @@ class AssetOrganiser:
 
     def update_multi_asset(self, df: pd.DataFrame) -> None:
         """
-        Overwrites the internal multi_asset panel dataset with engineered features
-        and automatically re-synchronises the train and test split boundaries.
+        Overwrite the internal ``multi_asset`` panel and re-synchronise splits.
         """
         self.multi_asset = self._panel.update(df)
+        if not self._is_downsampled:
+            self._snapshot_continuous_panel(self.multi_asset)
         self._split_train_test()
 
     def replace_features(
         self, transformed_df: pd.DataFrame, original_features: list[str]
     ) -> None:
         """
-        Replaces the original features in the multi_asset panel dataset with
-        transformed features, drops features that failed the pruning step,
-        aligns the dataset to the transformed dataset's index (removing rows
-        dropped during transformation), and re-synchronises the train/test split boundaries.
+        Replace original features in ``multi_asset`` with transformed features,
+        drop pruned features, and re-synchronise train/test splits.
         """
         self.multi_asset = self._panel.replace_features(
             self.multi_asset, transformed_df, original_features

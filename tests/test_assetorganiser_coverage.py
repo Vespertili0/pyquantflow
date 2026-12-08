@@ -1,892 +1,657 @@
-import os
-import unittest
+"""Offline coverage and property-based invariant tests for ``AssetOrganiser``."""
+
+from __future__ import annotations
+
+import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import given, settings
+from hypothesis import strategies as st
+from sklearn.dummy import DummyClassifier
+from sklearn.model_selection import KFold
 from sklearn.tree import DecisionTreeClassifier
 
-from pyquantflow.data.assetorganiser import AssetOrganiser
-from pyquantflow.data.database import DatabaseManager
+from pyquantflow.core.panel import normalise_utc_index
+from pyquantflow.data.assetorganiser import (
+    AssetOrganiser,
+    LabelPipeline,
+    PanelBuilder,
+)
+from pyquantflow.data.labels import BaseLabelFactory, TripleBarrierLabelFactory
+from pyquantflow.model.cross_validation import PurgedKFoldCV
 from tests.strategies import multi_asset_panel
 
-
-class MockLabelFactory:
-    def generate_labels(self, df, price_col="Close"):
-        res = pd.DataFrame({"label": np.zeros(len(df)), "t1": df.index}, index=df.index)
-        return res
-
-    def generate_weights(self, t1, returns):
-        return pd.Series(np.ones(len(returns)), index=returns.index)
+pytestmark = pytest.mark.offline
 
 
-class TestAssetOrganiserCoverage(unittest.TestCase):
-    def setUp(self):
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-        self.data_map = {}
+class _ModernMockLabelFactory(BaseLabelFactory):
+    """3-arg mock factory supporting ``bar_index``."""
 
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                for ticker in ["FMG.AX", "CBA.AX"]:
-                    df = db_manager.get_data(ticker)
-                    if not df.empty and len(df) >= 100:
-                        df = df.iloc[-100:].copy()
-                        df["feature1"] = np.random.randn(len(df))
-                        df["target"] = np.random.randint(0, 2, len(df))
-                        df["returns"] = df["Close"].pct_change()
-                        self.data_map[ticker] = df
-                db_manager.conn.close()
-            except Exception:
-                pass
+    def __init__(self, horizon_days: int = 0) -> None:
+        self.horizon_days = horizon_days
+        self.received_bar_indices: list[pd.Index | None] = []
+        self.received_returns: list[pd.Series | None] = []
 
-        if len(self.data_map) < 2:
-            dates = pd.date_range("2020-01-01", periods=100)
-            df_a = pd.DataFrame(
-                {
-                    "Close": 100.0 + np.cumsum(np.random.normal(0, 1.0, 100)),
-                    "feature1": np.random.randn(100),
-                    "target": np.random.randint(0, 2, 100),
-                },
-                index=dates,
-            )
-            df_a["returns"] = df_a["Close"].pct_change()
-            df_a.index.name = "datetime"
-
-            df_b = pd.DataFrame(
-                {
-                    "Close": 100.0 + np.cumsum(np.random.normal(0, 1.0, 100)),
-                    "feature1": np.random.randn(100),
-                    "target": np.random.randint(0, 2, 100),
-                },
-                index=dates,
-            )
-            df_b["returns"] = df_b["Close"].pct_change()
-            df_b.index.name = "datetime"
-            self.data_map = {"AAA": df_a, "BBB": df_b}
-
-        self.ticker_1 = list(self.data_map.keys())[0]
-        self.ticker_2 = list(self.data_map.keys())[1]
-        self.cutoff_date = str(self.data_map[self.ticker_1].index[60])
-
-    def test_downsample_to_events_type_error(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        with self.assertRaises(TypeError):
-            organiser.downsample_to_events("invalid format")
-
-    def test_downsample_cusum_training_data_missing(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        # downsample_to_cusum_events calls prepare_multi_asset_frame automatically if multi_asset is None
-        # so to test ValueError, we explicitly set multi_asset_train to None after multi_asset is created
-        organiser.prepare_multi_asset_frame()
-        organiser.multi_asset_train = None
-        with self.assertRaises(ValueError):
-            organiser.downsample_to_cusum_events(
-                target_events_train=5, filter_col="returns"
-            )
-
-    def test_downsample_cusum_ticker_missing_train(self):
-        # Create a ticker that is only present in test data
-        dates = pd.date_range(
-            pd.to_datetime(self.cutoff_date) + pd.Timedelta(days=1), periods=10
-        )
-        # Ensure it has all the columns from the original dataframe so that dropna() does not drop it
-        first_ticker = list(self.data_map.keys())[0]
-        cols = self.data_map[first_ticker].columns
-        df_c = pd.DataFrame(index=dates, columns=cols)
-        df_c = df_c.fillna(0.0)
-        df_c.index.name = "datetime"
-        data_map = self.data_map.copy()
-        data_map["CCC"] = df_c
-
-        organiser = AssetOrganiser(
-            data_map=data_map, cutoff_date=self.cutoff_date, target_features=["target"]
-        )
-        organiser.prepare_multi_asset_frame()
-
-        # Ticker CCC is not in train data, should fallback to alpha_min
-        alphas = organiser.downsample_to_cusum_events(
-            target_events_train=5, filter_col="returns", alpha_min=0.5
-        )
-        self.assertEqual(alphas["CCC"], 0.5)
-
-    def test_downsample_cusum_target_events_dict_key_error(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        organiser.prepare_multi_asset_frame()
-        # Pass a dict for target events but miss a ticker
-        with self.assertRaises(KeyError):
-            organiser.downsample_to_cusum_events(
-                target_events_train={self.ticker_1: 5}, filter_col="returns"
-            )
-
-    def test_downsample_cusum_missing_vol_col(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        organiser.prepare_multi_asset_frame()
-        # Pass vol_col="missing_vol" which does not exist
-        # It should ignore the KeyError and compute dynamic volatility instead
-        alphas = organiser.downsample_to_cusum_events(
-            target_events_train=5, filter_col="returns", vol_col="missing_vol"
-        )
-        self.assertIn(self.ticker_1, alphas)
-
-    def test_downsample_cusum_fallback_vol_col_missing(self):
-        """
-        Tests the fallback behaviour when a specified vol_col is present globally or
-        in the training data, but missing from a specific ticker's MultiAsset sub-frame.
-        """
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        organiser.prepare_multi_asset_frame()
-
-        # Add a mock 'volatility' column to the entire dataset
-        organiser.multi_asset["volatility"] = 0.05
-        organiser._split_train_test()
-
-        # Now explicitly drop 'volatility' from self.multi_asset so that
-        # ticker_train_df[vol_col] SUCCEEDS (because it uses multi_asset_train,
-        # which still has the column), but self.multi_asset.xs(...)[vol_col] FAILS.
-        # This will exercise lines 248 and 273 (the KeyError in the second block).
-        organiser.multi_asset = organiser.multi_asset.drop(columns=["volatility"])
-
-        from unittest.mock import patch
-
-        # Mock the fallback calculation to assert it gets called
-        with patch("pandas.core.window.ewm.ExponentialMovingWindow.std") as mock_std:
-            # We mock the Series ewm std method. Since we dropped 'volatility', it should hit the fallback.
-            # mock_std will return a Series of 0.05 to avoid breaking downstream logic
-            mock_std.return_value = pd.Series(0.05, index=organiser.multi_asset.index)
-
-            alphas = organiser.downsample_to_cusum_events(
-                target_events_train=5, filter_col="returns", vol_col="volatility"
-            )
-            self.assertIn(self.ticker_1, alphas)
-            # The fallback std must have been called
-            mock_std.assert_called()
-
-    def test_apply_continuous_labels_missing_factory(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        with self.assertRaises(ValueError):
-            organiser.apply_continuous_labels()
-
-    def test_apply_sample_weights_errors(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
+    def generate_labels(
+        self, ticker_df: pd.DataFrame, price_col: str = "Close"
+    ) -> pd.DataFrame:
+        t1 = ticker_df.index + pd.Timedelta(days=self.horizon_days)
+        return pd.DataFrame(
+            {"label": np.ones(len(ticker_df), dtype=int), "t1": t1},
+            index=ticker_df.index,
         )
 
-        # 1. Multi-asset None (implicitly covered if not prepared but wait, prepare is needed)
-        # However, let's test missing label factory
-        organiser.prepare_multi_asset_frame()
-        with self.assertRaises(ValueError):
-            organiser.apply_sample_weights()
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
+        self.received_bar_indices.append(bar_index)
+        self.received_returns.append(returns)
+        return pd.Series(np.ones(len(t1), dtype=float), index=t1.index)
 
-        organiser.label_factory = MockLabelFactory()
-        # 2. Missing 't1' column
-        with self.assertRaises(KeyError):
-            organiser.apply_sample_weights()
 
-    def test_add_model_predictions(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        organiser.prepare_multi_asset_frame()
+class _LegacyTwoArgLabelFactory(BaseLabelFactory):
+    """Legacy 2-arg subclass without ``bar_index``."""
 
-        model = DecisionTreeClassifier(random_state=42)
-        X_train = organiser.multi_asset_train[["feature1"]]
-        y_train = organiser.multi_asset_train["target"]
-        model.fit(X_train, y_train)
-
-        organiser.add_model_predictions(model, features=["feature1"], prefix="primary")
-
-        self.assertIn("primary_pred", organiser.multi_asset.columns)
-        self.assertIn("primary_entropy", organiser.multi_asset.columns)
-        self.assertIn("primary_proba0", organiser.multi_asset.columns)
-        self.assertIn("primary_proba1", organiser.multi_asset.columns)
-
-        # Test filtering
-        len_before = len(organiser.multi_asset)
-        organiser.add_model_predictions(
-            model, features=["feature1"], prefix="secondary", filter_prediction=1
-        )
-        # Only instances where prediction == 1 remain
-        self.assertTrue(len(organiser.multi_asset) <= len_before)
-        self.assertTrue((organiser.multi_asset["secondary_pred"] == 1).all())
-
-    def test_update_multi_asset_index_error(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        df = pd.DataFrame({"A": [1, 2]})
-        with self.assertRaises(ValueError):
-            organiser.update_multi_asset(df)
-
-    def test_replace_features(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        organiser.prepare_multi_asset_frame()
-
-        # Invalid index
-        df = pd.DataFrame({"A": [1, 2]})
-        with self.assertRaises(ValueError):
-            organiser.replace_features(df, ["feature1"])
-
-        # Uninitialised multi_asset
-        org_uninit = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        # Not calling prepare_multi_asset_frame()
-        org_uninit.multi_asset = None
-
-        valid_df = organiser.multi_asset.copy()
-        with self.assertRaises(ValueError):
-            org_uninit.replace_features(valid_df, ["feature1"])
-
-        # Normal operation
-        valid_df["feature1"] = valid_df["feature1"] * 2
-        valid_df["new_feat"] = 1
-        organiser.replace_features(valid_df, ["feature1"])
-
-        # It should replace feature1, but not include new_feat since it's not in original features list
-        # Actually it only updates surviving features.
-        self.assertIn("feature1", organiser.multi_asset.columns)
-
-    def test_apply_ichimoku_regime(self):
-        """
-        apply_ichimoku_regime() must:
-        - inject the 'ichimoku_regime' column (values 0 or 1 only),
-        - drop all raw Ichimoku component columns,
-        - preserve the original row count (no rows dropped),
-        - work correctly across multiple tickers.
-        """
-        # Build a dedicated 200-bar OHLC panel with High and Low columns.
-        # 200 bars ensures Ichimoku's warm-up (kijun=26 + displacement=26 + senkou_b=52)
-        # is satisfied without eating all available data.
-        n = 200
-        np.random.seed(99)
-        dates = pd.date_range("2018-01-01", periods=n, freq="D")
-
-        def _make_ohlc(seed_offset=0):
-            np.random.seed(99 + seed_offset)
-            close = 100.0 + np.cumsum(np.random.normal(0, 1.0, n))
-            high = close * (1 + np.abs(np.random.normal(0, 0.005, n)))
-            low = close * (1 - np.abs(np.random.normal(0, 0.005, n)))
-            open_ = (high + low) / 2
-            high = np.maximum(high, np.maximum(open_, close))
-            low = np.minimum(low, np.minimum(open_, close))
-            return pd.DataFrame(
-                {"Open": open_, "High": high, "Low": low, "Close": close},
-                index=dates,
-            )
-
-        ohlc_data_map = {
-            "TICKER_A": _make_ohlc(seed_offset=0),
-            "TICKER_B": _make_ohlc(seed_offset=1),
-        }
-        for df in ohlc_data_map.values():
-            df.index.name = "datetime"
-
-        organiser = AssetOrganiser(
-            data_map=ohlc_data_map,
-            cutoff_date="2019-01-01",
-            target_features=["Close"],
-        )
-        organiser.prepare_multi_asset_frame()
-
-        row_count_before = len(organiser.multi_asset)
-
-        organiser.apply_ichimoku_regime()
-
-        # 1. The regime column must be present
-        self.assertIn("ichimoku_regime", organiser.multi_asset.columns)
-
-        # 2. No raw Ichimoku components should remain
-        _RAW_COLS = [
-            "tenkan_sen",
-            "kijun_sen",
-            "span_a",
-            "span_b",
-            "span_a_shifted",
-            "span_b_shifted",
-        ]
-        for col in _RAW_COLS:
-            self.assertNotIn(
-                col,
-                organiser.multi_asset.columns,
-                msg=f"Raw Ichimoku column '{col}' was not dropped.",
-            )
-
-        # 3. No rows must have been dropped
-        self.assertEqual(
-            len(organiser.multi_asset),
-            row_count_before,
-            msg="apply_ichimoku_regime() must not drop any rows.",
+    def generate_labels(
+        self, ticker_df: pd.DataFrame, price_col: str = "Close"
+    ) -> pd.DataFrame:
+        return pd.DataFrame(
+            {"label": np.ones(len(ticker_df), dtype=int), "t1": ticker_df.index},
+            index=ticker_df.index,
         )
 
-        # 4. Regime values must be strictly 0 or 1
-        unique_vals = set(organiser.multi_asset["ichimoku_regime"].unique())
-        self.assertTrue(
-            unique_vals.issubset({0, 1}),
-            msg=f"Unexpected regime values: {unique_vals}",
+    def generate_weights(
+        self, t1: pd.Series, returns: pd.Series | None = None
+    ) -> pd.Series:  # type: ignore[override]
+        return pd.Series(np.ones(len(t1), dtype=float), index=t1.index)
+
+
+def _make_ohlcv_data_map(
+    n: int = 160, seed: int = 42, tz: str | None = "UTC"
+) -> tuple[dict[str, pd.DataFrame], pd.Timestamp]:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2020-01-01", periods=n, freq="1D", tz=tz)
+    data_map = {}
+    for tk in ("AAA", "BBB"):
+        rets = rng.normal(0.0005, 0.015, n)
+        close = 100.0 * np.exp(np.cumsum(rets))
+        high = close * (1.0 + np.abs(rng.normal(0.0, 0.005, n)))
+        low = close * (1.0 - np.abs(rng.normal(0.0, 0.005, n)))
+        open_ = (high + low) / 2.0
+        high = np.maximum(high, np.maximum(open_, close))
+        low = np.minimum(low, np.minimum(open_, close))
+        df = pd.DataFrame(
+            {
+                "Open": open_,
+                "High": high,
+                "Low": low,
+                "Close": close,
+                "Volume": rng.uniform(1000.0, 100000.0, n),
+                "feature1": rng.normal(0.0, 1.0, n),
+                "feature2": rng.normal(0.0, 1.0, n),
+                "target": rng.integers(0, 2, n),
+                "returns": pd.Series(close, index=dates).pct_change(),
+            },
+            index=dates,
         )
+        df.index.name = "datetime"
+        data_map[tk] = df
+    return data_map, dates[int(n * 0.7)]
 
-        # 5. Train/test splits must be refreshed
-        self.assertIsNotNone(organiser.multi_asset_train)
-        self.assertIsNotNone(organiser.multi_asset_test)
 
-    def _create_mock_organiser(self):
-        n = 200
-        np.random.seed(99)
-        dates = pd.date_range("2018-01-01", periods=n, freq="D")
+class TestPanelBuilderAndStateSync:
+    def test_panel_builder_split_raises_on_missing_datetime_or_empty_train(self):
+        builder = PanelBuilder(cutoff_date="2020-02-01")
+        no_dt = pd.DataFrame({"Close": [100.0, 101.0]})
+        with pytest.raises(ValueError, match="datetime"):
+            builder.split_train_test(no_dt)
 
-        def _make_ohlc(seed_offset=0):
-            np.random.seed(99 + seed_offset)
-            close = 100.0 + np.cumsum(np.random.normal(0, 1.0, n))
-            high = close * (1 + np.abs(np.random.normal(0, 0.005, n)))
-            low = close * (1 - np.abs(np.random.normal(0, 0.005, n)))
-            open_ = (high + low) / 2
-            high = np.maximum(high, np.maximum(open_, close))
-            low = np.minimum(low, np.minimum(open_, close))
-            return pd.DataFrame(
-                {"Open": open_, "High": high, "Low": low, "Close": close},
-                index=dates,
-            )
-
-        ohlc_data_map = {
-            "TICKER_A": _make_ohlc(seed_offset=0),
-            "TICKER_B": _make_ohlc(seed_offset=1),
-        }
-        for df in ohlc_data_map.values():
-            df.index.name = "datetime"
-
-        organiser = AssetOrganiser(
-            data_map=ohlc_data_map,
-            cutoff_date="2019-01-01",
-            target_features=["Close"],
+        dates = pd.date_range("2020-02-01", periods=5, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
         )
-        organiser.prepare_multi_asset_frame()
-        return organiser
+        all_test = pd.DataFrame({"Close": np.arange(5, dtype=float)}, index=midx)
+        with pytest.raises(ValueError, match="empty"):
+            builder.split_train_test(all_test)
 
-    def test_apply_ichimoku_regime_confirmed_mode(self):
-        organiser = self._create_mock_organiser()
-        organiser.apply_ichimoku_regime(mode="standard")
-        standard_regime = organiser.multi_asset["ichimoku_regime"].copy()
-
-        organiser = self._create_mock_organiser()
-        organiser.apply_ichimoku_regime(mode="confirmed")
-        confirmed_regime = organiser.multi_asset["ichimoku_regime"].copy()
-
-        # Confirmed mode has extra filters, so it should be a subset of standard mode
-        # That means wherever confirmed is 1, standard must also be 1.
-        subset_check = (confirmed_regime == 1) & (standard_regime == 0)
-        self.assertFalse(
-            subset_check.any(),
-            "Confirmed mode signal should be a subset of standard mode signal.",
-        )
-
-        unique_vals = set(confirmed_regime.unique())
-        self.assertTrue(unique_vals.issubset({0, 1}))
-
-    def test_apply_ichimoku_regime_strict_mode(self):
-        organiser = self._create_mock_organiser()
-        organiser.apply_ichimoku_regime(mode="standard")
-        standard_regime = organiser.multi_asset["ichimoku_regime"].copy()
-
-        organiser = self._create_mock_organiser()
-        organiser.apply_ichimoku_regime(mode="strict")
-        strict_regime = organiser.multi_asset["ichimoku_regime"].copy()
-
-        subset_check = (strict_regime == 1) & (standard_regime == 0)
-        self.assertFalse(
-            subset_check.any(),
-            "Strict mode signal should be a subset of standard mode signal.",
-        )
-
-        unique_vals = set(strict_regime.unique())
-        self.assertTrue(unique_vals.issubset({0, 1}))
-
-    def test_apply_ichimoku_regime_invalid_mode(self):
-        organiser = self._create_mock_organiser()
-        with self.assertRaises(ValueError):
-            organiser.apply_ichimoku_regime(mode="invalid_mode")
-
-
-class TestAssetOrganiserNewBranches(unittest.TestCase):
-    """
-    Covers branches in AssetOrganiser that were not exercised by the
-    previous test classes.
-    """
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _make_organiser(self, n: int = 200, seed: int = 0) -> AssetOrganiser:
-        """
-        Returns a freshly constructed AssetOrganiser backed by two synthetic
-        tickers.  *prepare_multi_asset_frame* is NOT called so tests can
-        exercise the lazy-init paths themselves where needed.
-        """
-        np.random.seed(seed)
-        dates = pd.date_range("2020-01-01", periods=n, freq="D")
-
-        def _make_df(s: int = 0) -> pd.DataFrame:
-            np.random.seed(seed + s)
-            close = 100.0 + np.cumsum(np.random.normal(0, 1.0, n))
-            high = close * (1 + np.abs(np.random.normal(0, 0.005, n)))
-            low = close * (1 - np.abs(np.random.normal(0, 0.005, n)))
-            df = pd.DataFrame(
-                {
-                    "Open": (high + low) / 2,
-                    "High": high,
-                    "Low": low,
-                    "Close": close,
-                    "Volume": np.random.randint(1000, 100_000, n).astype(float),
-                    "feature1": np.random.randn(n),
-                    "target": np.random.randint(0, 2, n),
-                },
-                index=dates,
-            )
-            df.index.name = "datetime"
-            return df
-
-        data_map = {"AAA": _make_df(0), "BBB": _make_df(1)}
-        cutoff = str(dates[150])
-
-        return AssetOrganiser(
+    def test_cutoff_date_and_target_features_property_sync(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=60)
+        org = AssetOrganiser(
             data_map=data_map,
             cutoff_date=cutoff,
             target_features=["target"],
         )
-
-    def _make_organiser_with_labels(
-        self, n: int = 200, seed: int = 0
-    ) -> AssetOrganiser:
-        """
-        Returns an organiser that has already had continuous labels applied
-        via MockLabelFactory, ready for weight / pipeline tests.
-        """
-        org = self._make_organiser(n=n, seed=seed)
-        org.label_factory = MockLabelFactory()
-        org.prepare_multi_asset_frame()
-        org.apply_continuous_labels()
-        return org
-
-    # ------------------------------------------------------------------
-    # downsample_to_events — list / set / dict inputs
-    # ------------------------------------------------------------------
-
-    def test_downsample_to_events_list_input(self):
-        """A plain Python list of timestamps must filter correctly."""
-        org = self._make_organiser()
         org.prepare_multi_asset_frame()
 
-        # Pick 10 datetime values from the prepared panel
-        all_dts = org.multi_asset.index.get_level_values("datetime").unique()
-        event_list = list(all_dts[:10])
-
-        org.downsample_to_events(event_list)
-
-        # After down-sampling each row's datetime must be in the event set
-        remaining_dts = org.multi_asset.index.get_level_values("datetime")
-        event_set = {pd.Timestamp(t) for t in event_list}
-        for dt in remaining_dts:
-            self.assertIn(pd.Timestamp(dt), event_set)
-
-    def test_downsample_to_events_set_input(self):
-        """A Python set of timestamps must filter correctly."""
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        all_dts = org.multi_asset.index.get_level_values("datetime").unique()
-        event_set_input = {pd.Timestamp(t) for t in all_dts[:15]}
-
-        org.downsample_to_events(event_set_input)
-
-        remaining_dts = org.multi_asset.index.get_level_values("datetime")
-        for dt in remaining_dts:
-            self.assertIn(pd.Timestamp(dt), event_set_input)
-
-    def test_downsample_to_events_dict_input(self):
-        """
-        A per-ticker dict must retain only the matching dates for each ticker
-        and exclude tickers not in the dict.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        aaa_dts = (
-            org.multi_asset.xs("AAA", level="ticker")
-            .index.get_level_values("datetime")
-            .unique()
-        )
-        # Only include AAA events; BBB has no entry → all BBB rows dropped
-        events_dict = {"AAA": pd.DatetimeIndex(aaa_dts[:20])}
-
-        org.downsample_to_events(events_dict)
-
-        tickers_remaining = set(
-            org.multi_asset.index.get_level_values("ticker").unique()
-        )
-        # BBB must have been filtered out entirely
-        self.assertNotIn("BBB", tickers_remaining)
-        self.assertIn("AAA", tickers_remaining)
-
-        # AAA rows must all be in the event set
-        aaa_event_set = {pd.Timestamp(t) for t in aaa_dts[:20]}
-        aaa_dts_remaining = org.multi_asset.xs(
-            "AAA", level="ticker"
-        ).index.get_level_values("datetime")
-        for dt in aaa_dts_remaining:
-            self.assertIn(pd.Timestamp(dt), aaa_event_set)
-
-    # ------------------------------------------------------------------
-    # downsample_to_cusum_events — uniqueness objective error paths
-    # ------------------------------------------------------------------
-
-    def test_cusum_uniqueness_requires_t1_col(self):
-        """
-        objective='uniqueness' without t1_col must raise ValueError before
-        any CUSUM computation starts.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        with self.assertRaises(ValueError):
-            org.downsample_to_cusum_events(
-                target_events_train=10,
-                filter_col="feature1",
-                objective="uniqueness",
-                t1_col=None,
-            )
-
-    def test_cusum_uniqueness_missing_t1_column_in_data(self):
-        """
-        When objective='uniqueness', t1_col is given but the column is absent
-        from the training data, a KeyError must be raised.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        # t1_col is specified but the column doesn't exist in the DataFrame
-        with self.assertRaises(KeyError):
-            org.downsample_to_cusum_events(
-                target_events_train=10,
-                filter_col="feature1",
-                objective="uniqueness",
-                t1_col="nonexistent_t1",
-            )
-
-    def test_downsample_cusum_missing_vol_column_in_data(self):
-        """
-        When vol_col is given but the column is absent from the input DataFrame,
-        the KeyError should be caught internally and it should fall back to None
-        or dynamic EWMA calculation without raising an exception.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        # vol_col is specified but doesn't exist. We want to ensure no KeyError escapes.
-        # This tests both the try/except blocks around ticker_train_vol and vol_all
-        try:
-            alphas = org.downsample_to_cusum_events(
-                target_events_train=10,
-                filter_col="feature1",
-                vol_col="nonexistent_vol",
-            )
-            self.assertIsInstance(alphas, dict)
-            self.assertIn("AAA", alphas)
-        except KeyError:
-            self.fail("KeyError was raised when vol_col was missing in DataFrame.")
-
-    # ------------------------------------------------------------------
-    # apply_continuous_labels — happy path & duplicate-column deduplication
-    # ------------------------------------------------------------------
-
-    def test_apply_continuous_labels_happy_path(self):
-        """
-        After apply_continuous_labels, 'label' and 't1' columns must exist
-        in multi_asset and train/test splits must be refreshed.
-        """
-        org = self._make_organiser()
-        org.label_factory = MockLabelFactory()
-        org.prepare_multi_asset_frame()
-
-        org.apply_continuous_labels()
-
-        self.assertIn("label", org.multi_asset.columns)
-        self.assertIn("t1", org.multi_asset.columns)
-        self.assertIsNotNone(org.multi_asset_train)
-        self.assertIsNotNone(org.multi_asset_test)
-
-    def test_apply_continuous_labels_drops_duplicate_cols(self):
-        """
-        Calling apply_continuous_labels twice must not create duplicate columns.
-        """
-        org = self._make_organiser()
-        org.label_factory = MockLabelFactory()
-        org.prepare_multi_asset_frame()
-
-        org.apply_continuous_labels()
-        col_count_after_first = len(org.multi_asset.columns)
-
-        org.apply_continuous_labels()
-        col_count_after_second = len(org.multi_asset.columns)
-
-        self.assertEqual(
-            col_count_after_first,
-            col_count_after_second,
-            msg="Duplicate label/t1 columns should be dropped on second call.",
-        )
-
-    # ------------------------------------------------------------------
-    # apply_sample_weights — happy path
-    # ------------------------------------------------------------------
-
-    def test_apply_sample_weights_happy_path(self):
-        """
-        Full weight pipeline: continuous labels → sample weights injected.
-        The weight column must be present and all values must be positive.
-        """
-        org = self._make_organiser_with_labels()
-        org.weight_col = "weight"
-
-        org.apply_sample_weights()
-
-        self.assertIn("weight", org.multi_asset.columns)
-        self.assertTrue(
-            (org.multi_asset["weight"] > 0).all(),
-            msg="All sample weights must be positive after clipping.",
-        )
-        # Splits refreshed
-        self.assertIsNotNone(org.multi_asset_train)
-        self.assertIsNotNone(org.multi_asset_test)
-
-    def test_apply_sample_weights_uses_default_weight_col_name(self):
-        """
-        When weight_col was not set at construction time,
-        the column name defaults to 'weight'.
-        """
-        org = self._make_organiser_with_labels()
-        # weight_col defaults to "weight" from _make_organiser
-        self.assertEqual(org.weight_col, "weight")
-
-        org.apply_sample_weights()
-
-        self.assertEqual(org.weight_col, "weight")
-        self.assertIn("weight", org.multi_asset.columns)
-
-    # ------------------------------------------------------------------
-    # build_learning_pipeline — end-to-end orchestration
-    # ------------------------------------------------------------------
-
-    def test_build_learning_pipeline_returns_alphas(self):
-        """
-        build_learning_pipeline must return a dict of calibrated alphas
-        (one per ticker) after running the full label → CUSUM → weight chain.
-        """
-        org = self._make_organiser(n=200, seed=7)
-        org.label_factory = MockLabelFactory()
-        org.weight_col = "weight"
-
-        alphas = org.build_learning_pipeline(
-            target_events_train=20,
-            filter_col="Close",
-            price_col="Close",
-        )
-
-        self.assertIsInstance(alphas, dict)
-        self.assertIn("AAA", alphas)
-        self.assertIn("BBB", alphas)
-        # Alphas must be within the default search range
-        for ticker, alpha in alphas.items():
-            self.assertGreaterEqual(alpha, 0.5)
-            self.assertLessEqual(alpha, 3.0)
-
-    # ------------------------------------------------------------------
-    # update_multi_asset — happy path
-    # ------------------------------------------------------------------
-
-    def test_update_multi_asset_happy_path(self):
-        """
-        update_multi_asset with a correctly indexed DataFrame must update
-        self.multi_asset and refresh the train/test splits.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        original_df = org.multi_asset.copy()
-        original_df["new_col"] = 99.0
-
-        org.update_multi_asset(original_df)
-
-        self.assertIn("new_col", org.multi_asset.columns)
-        self.assertTrue((org.multi_asset["new_col"] == 99.0).all())
-        self.assertIsNotNone(org.multi_asset_train)
-        self.assertIsNotNone(org.multi_asset_test)
-
-    # ------------------------------------------------------------------
-    # replace_features — surviving and dropped features
-    # ------------------------------------------------------------------
-
-    def test_replace_features_surviving_and_dropped(self):
-        """
-        replace_features must:
-        - update surviving features with transformed values,
-        - drop features absent from the transformed DataFrame,
-        - align the multi_asset index to the transformed DataFrame's index.
-        """
-        org = self._make_organiser()
-        org.prepare_multi_asset_frame()
-
-        # Create a transformed DataFrame: keep feature1 (scaled) but NOT target
-        transformed = org.multi_asset[["feature1"]].copy()
-        transformed["feature1"] = transformed["feature1"] * 10.0
-
-        # Drop a few rows to test index alignment
-        transformed = transformed.iloc[5:]
-
-        original_features = ["feature1", "target"]
-        org.replace_features(transformed, original_features)
-
-        # Row count must match the trimmed transformed DataFrame
-        self.assertEqual(len(org.multi_asset), len(transformed))
-
-        # feature1 must be updated to the scaled values
-        np.testing.assert_array_almost_equal(
-            org.multi_asset["feature1"].values,
-            transformed["feature1"].values,
-        )
-
-        # 'target' was in original_features but not in transformed → dropped
-        self.assertNotIn(
-            "target",
-            org.multi_asset.columns,
-            msg="Failed feature 'target' should have been dropped.",
-        )
-
-    # ------------------------------------------------------------------
-    # get_classifierengine_payload — weight_col stripped from features
-    # ------------------------------------------------------------------
-
-    def test_get_classifierengine_payload_strips_weight_col_from_features(self):
-        """
-        When weight_col is present in the features list passed to
-        get_classifierengine_payload it must be silently removed from
-        the returned 'features' key to prevent metadata leakage.
-        """
-        org = self._make_organiser()
-        org.weight_col = "feature1"  # Pretend feature1 is also the weight col
-        org.prepare_multi_asset_frame()
-
-        payload = org.get_classifierengine_payload(
-            features=["feature1", "target"],
-        )
-
-        self.assertNotIn(
-            "feature1",
-            payload["features"],
-            msg="weight_col 'feature1' must be stripped from payload features.",
-        )
-        # The non-weight feature must remain
-        self.assertIn("target", payload["features"])
-
-    # ------------------------------------------------------------------
-    # to_tsfeatures_format — lazy prepare paths for train / test subsets
-    # ------------------------------------------------------------------
-
-    def test_to_tsfeatures_format_lazy_train(self):
-        """
-        Calling to_tsfeatures_format(subset='train') on a cold organiser
-        (prepare_multi_asset_frame not yet called) must trigger preparation
-        and return a valid DataFrame.
-        """
-        org = self._make_organiser()
-        # Do NOT call prepare_multi_asset_frame() — test lazy init path
-        self.assertIsNone(org.multi_asset_train)
-
-        df_train = org.to_tsfeatures_format(value_col="Close", subset="train")
-
-        self.assertIn("unique_id", df_train.columns)
-        self.assertIn("ds", df_train.columns)
-        self.assertIn("y", df_train.columns)
-        self.assertGreater(len(df_train), 0)
-
-    def test_to_tsfeatures_format_lazy_test(self):
-        """
-        Same lazy-init check for subset='test'.
-        """
-        org = self._make_organiser()
-        self.assertIsNone(org.multi_asset_test)
-
-        df_test = org.to_tsfeatures_format(value_col="Close", subset="test")
-
-        self.assertIn("unique_id", df_test.columns)
-        self.assertGreater(len(df_test), 0)
-
-
-class TestAssetOrganiserPropertyBased(unittest.TestCase):
-    """
-    Property-based testing for AssetOrganiser multi-asset framing and sample weighting.
-    """
-
-    @settings(max_examples=15, deadline=None)
-    @given(panel=multi_asset_panel(min_bars=35, max_bars=60))
-    def test_multi_asset_panel_sample_weights_property(self, panel):
-        """
-        Multi-asset panel sample weight property:
-        For arbitrary generated multi-asset panels, sample weighting preserves
-        all valid rows, assigns strictly non-negative weights, and retains the
-        ['datetime', 'ticker'] MultiIndex structure.
-        """
-        panel_copy = panel.copy()
-        dates = panel_copy.index.get_level_values("datetime")
-        panel_copy["label"] = 1.0
-        panel_copy["t1"] = dates
-        cutoff_date = str(dates[len(dates) // 2])
+        new_cutoff = data_map["AAA"].index[20]
+        org.cutoff_date = new_cutoff
+        assert org._panel.cutoff_date == new_cutoff
+        train_dts = org.multi_asset_train.index.get_level_values("datetime")
+        assert (train_dts < new_cutoff).all()
+
+        org.target_features = ["new_target"]
+        assert org._labels.target_features == ["new_target"]
+
+
+class TestEventFilterAndCusum:
+    def test_downsample_to_events_formats_and_tz_normalisation(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=40, tz="UTC")
         org = AssetOrganiser(
-            multi_asset=panel_copy,
-            cutoff_date=cutoff_date,
-            target_features=["label"],
-            label_factory=MockLabelFactory(),
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
         )
-        org.apply_sample_weights(price_col="Close")
-        self.assertIn("weight", org.multi_asset.columns)
-        self.assertTrue((org.multi_asset["weight"] >= 0.0).all())
-        self.assertEqual(org.multi_asset.index.names, ["datetime", "ticker"])
+        org.prepare_multi_asset_frame()
+
+        # Pass tz-naive timestamps to filter UTC panel cleanly
+        naive_events = [
+            pd.Timestamp("2020-01-03"),
+            pd.Timestamp("2020-01-05"),
+        ]
+        org.downsample_to_events(naive_events)
+        assert len(org.multi_asset) == 4  # 2 dates * 2 tickers
+
+        with pytest.raises(TypeError):
+            org.downsample_to_events("invalid")  # type: ignore[arg-type]
+
+    def test_event_filter_explicit_difference_avoids_monotonic_divergence(self):
+        # Monotonic strictly increasing training segment, non-monotonic test segment
+        dates = pd.date_range("2020-01-01", periods=30, freq="1D", tz="UTC")
+        vals = np.concatenate([np.linspace(10.0, 20.0, 20), np.array([19.0, 21.0] * 5)])
+        df = pd.DataFrame(
+            {"Close": vals, "custom_sig": vals, "target": np.zeros(30, dtype=int)},
+            index=dates,
+        )
+        df.index.name = "datetime"
+        org_true = AssetOrganiser(
+            data_map={"AAA": df}, cutoff_date=dates[20], target_features=["target"]
+        )
+        org_true.prepare_multi_asset_frame()
+        alphas_true = org_true.downsample_to_cusum_events(
+            target_events_train=5, filter_col="custom_sig", span=5, difference=True
+        )
+        assert "AAA" in alphas_true
+
+        # With difference=False, raw custom_sig is NOT differenced even though train is monotonic
+        org_false = AssetOrganiser(
+            data_map={"AAA": df}, cutoff_date=dates[20], target_features=["target"]
+        )
+        org_false.prepare_multi_asset_frame()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            alphas_false = org_false.downsample_to_cusum_events(
+                target_events_train=5, filter_col="custom_sig", span=5, difference=False
+            )
+        assert (
+            len(org_false.multi_asset) != len(org_true.multi_asset)
+            or alphas_false != alphas_true
+        )
+
+    def test_cusum_missing_vol_col_fails_loudly(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=40)
+        org = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org.prepare_multi_asset_frame()
+
+        with pytest.raises(KeyError, match="missing_vol"):
+            org.downsample_to_cusum_events(
+                target_events_train=5, filter_col="returns", vol_col="missing_vol"
+            )
+
+    def test_cusum_uniqueness_and_build_learning_pipeline_auto_resolves_t1(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=100)
+        org = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=5, vol_span=10),
+        )
+        # Direct call without t1_col still raises ValueError
+        org.prepare_multi_asset_frame()
+        with pytest.raises(ValueError, match="t1_col"):
+            org.downsample_to_cusum_events(
+                target_events_train=10, filter_col="Close", objective="uniqueness"
+            )
+
+        # build_learning_pipeline auto-resolves t1_col="t1" when objective="uniqueness"
+        alphas = org.build_learning_pipeline(
+            target_events_train=10,
+            filter_col="Close",
+            span=10,
+            objective="uniqueness",
+        )
+        assert set(alphas.keys()) == {"AAA", "BBB"}
+        assert "weight" in org.multi_asset.columns
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestSampleWeightsHardening:
+    def test_explicit_bar_index_tracking_from_multi_asset_without_data_map(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=40)
+        multi_asset = (
+            pd.concat(
+                {tk: df for tk, df in data_map.items()}, names=["ticker", "datetime"]
+            )
+            .swaplevel()
+            .sort_index()
+        )
+        full_len_aaa = len(data_map["AAA"])
+
+        factory = _ModernMockLabelFactory(horizon_days=2)
+        org = AssetOrganiser(
+            multi_asset=multi_asset,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org.apply_continuous_labels()
+        # Downsample to sparse events
+        org.downsample_to_events(list(data_map["AAA"].index[::4]))
+        org.apply_sample_weights()
+
+        # Even without data_map, bar_index from continuous panel must be passed (len >= train bars)
+        assert len(factory.received_bar_indices) > 0
+        assert all(idx is not None for idx in factory.received_bar_indices)
+        # First ticker's continuous training bar_index has far more bars than downsampled events
+        assert len(factory.received_bar_indices[0]) > len(
+            org.multi_asset_train.xs("AAA", level="ticker")
+        )
+        assert full_len_aaa > len(org.multi_asset.xs("AAA", level="ticker"))
+
+    def test_legacy_two_arg_generate_weights_emits_deprecation_warning(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=30)
+        org = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=_LegacyTwoArgLabelFactory(),
+        )
+        org.apply_continuous_labels()
+        with pytest.warns(DeprecationWarning, match="bar_index"):
+            org.apply_sample_weights()
+
+    def test_apply_sample_weights_uses_forward_returns_and_no_median_leakage(self):
+        dates = pd.date_range("2020-01-01", periods=10, freq="1D", tz="UTC")
+        prices = np.array(
+            [100.0, 120.0, 120.0, 120.0, 120.0, 120.0, 120.0, 120.0, 120.0, 500.0]
+        )
+        df = pd.DataFrame({"Close": prices}, index=dates)
+        df.index.name = "datetime"
+
+        class _CaptureFactory(BaseLabelFactory):
+            def __init__(self) -> None:
+                self.captured_returns: list[pd.Series] = []
+
+            def generate_labels(
+                self, ticker_df: pd.DataFrame, price_col: str = "Close"
+            ) -> pd.DataFrame:
+                # Bar 0 has t1 = bar 1 (+20% forward return); bar 1 has t1 = bar 2 (0% return)
+                return pd.DataFrame(
+                    {
+                        "label": np.ones(len(ticker_df), dtype=int),
+                        "t1": ticker_df.index + pd.Timedelta(days=1),
+                    },
+                    index=ticker_df.index,
+                )
+
+            def generate_weights(
+                self,
+                t1: pd.Series,
+                returns: pd.Series | None = None,
+                bar_index: pd.Index | None = None,
+            ) -> pd.Series:
+                if returns is not None:
+                    self.captured_returns.append(returns.copy())
+                    return returns.abs().fillna(0.0) + 1e-6
+                return pd.Series(1.0, index=t1.index)
+
+        factory = _CaptureFactory()
+        org = AssetOrganiser(
+            data_map={"AAA": df},
+            cutoff_date=dates[6],
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org.apply_continuous_labels()
+        org.apply_sample_weights()
+
+        # Bar 0 forward return [t0, t1] = (120 / 100) - 1 = 0.20 (never backward pct_change 0.0!)
+        train_rets = factory.captured_returns[0]
+        assert train_rets.iloc[0] == pytest.approx(0.20)
+        # Bar 1 has 0% forward return -> must NOT be overwritten by iloc[0] or median hack
+        assert train_rets.iloc[1] == pytest.approx(0.0)
+
+    def test_apply_sample_weights_raises_on_empty_purged_train_mask(self):
+        dates = pd.date_range("2020-01-01", periods=10, freq="1D", tz="UTC")
+        df = pd.DataFrame({"Close": 100.0 + np.arange(10, dtype=float)}, index=dates)
+        df.index.name = "datetime"
+        midx = pd.MultiIndex.from_arrays(
+            [dates, ["AAA"] * 10], names=["datetime", "ticker"]
+        )
+        panel = pd.DataFrame(
+            {
+                "Close": df["Close"].values,
+                "label": 1,
+                # All horizons extend past cutoff dates[4]
+                "t1": dates + pd.Timedelta(days=6),
+            },
+            index=midx,
+        )
+        lp = LabelPipeline(
+            label_factory=_ModernMockLabelFactory(),
+            weight_col="weight",
+            target_features=["label"],
+        )
+        with pytest.raises(ValueError, match="empty|purged"):
+            lp.apply_sample_weights(panel, cutoff_date=str(dates[4]))
+
+    def test_apply_continuous_labels_tz_naive_multi_asset_no_join_wipeout(self):
+        dates_naive = pd.date_range("2020-01-01", periods=20, freq="1D")
+        midx = pd.MultiIndex.from_product(
+            [dates_naive, ["AAA"]], names=["datetime", "ticker"]
+        )
+        panel = pd.DataFrame(
+            {
+                "Open": 100.0 + np.arange(20, dtype=float),
+                "High": 101.0 + np.arange(20, dtype=float),
+                "Low": 99.0 + np.arange(20, dtype=float),
+                "Close": 100.0 + np.arange(20, dtype=float),
+            },
+            index=midx,
+        )
+        org = AssetOrganiser(
+            multi_asset=panel,
+            cutoff_date="2020-01-12",
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=3, vol_span=5),
+        )
+        org.apply_continuous_labels()
+        assert len(org.multi_asset) > 0
+        assert str(org.multi_asset.index.get_level_values("datetime").tz) == "UTC"
+
+
+class TestIchimokuRegimeHardening:
+    def test_ichimoku_forwards_displacement_strict_subset_and_preserves_warmup_nans(
+        self,
+    ):
+        data_map, cutoff = _make_ohlcv_data_map(n=200, seed=99)
+
+        org_std = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_std.apply_ichimoku_regime(mode="standard", displacement=26)
+        std = org_std.multi_asset["ichimoku_regime"]
+
+        org_conf = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_conf.apply_ichimoku_regime(mode="confirmed", displacement=26)
+        conf = org_conf.multi_asset["ichimoku_regime"]
+
+        org_strict = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_strict.apply_ichimoku_regime(mode="strict", displacement=26)
+        strict = org_strict.multi_asset["ichimoku_regime"]
+
+        # Warm-up NaNs must be preserved (never coerced to 0)
+        aaa_std = std.xs("AAA", level="ticker")
+        aaa_strict = strict.xs("AAA", level="ticker")
+        assert aaa_std.iloc[:77].isna().all()
+        assert aaa_strict.iloc[:103].isna().all()
+        assert aaa_strict.iloc[103:].notna().all()
+
+        # On all rows where strict is valid, strict <= confirmed <= standard
+        valid_mask = strict.notna() & conf.notna() & std.notna()
+        assert not ((strict[valid_mask] == 1.0) & (conf[valid_mask] == 0.0)).any()
+        assert not ((strict[valid_mask] == 1.0) & (std[valid_mask] == 0.0)).any()
+        assert set(strict.dropna().unique()).issubset({0.0, 1.0})
+
+        # Custom displacement=10 must actually shift warm-up & signal timings
+        org_d10 = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_d10.apply_ichimoku_regime(mode="standard", displacement=10)
+        d10 = org_d10.multi_asset["ichimoku_regime"].xs("AAA", level="ticker")
+        assert d10.iloc[:61].isna().all()
+        assert d10.iloc[61:].notna().all()
+
+        with pytest.raises(ValueError):
+            org_d10.apply_ichimoku_regime(mode="invalid_mode")
+
+
+class TestPurgedOOFBridge:
+    def test_add_model_predictions_requires_unfitted_model_and_purged_cv(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=60)
+        org = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=3, vol_span=5),
+        )
+        org.apply_continuous_labels()
+
+        # 1. Missing cv raises ValueError
+        with pytest.raises(ValueError, match="cv"):
+            org.add_model_predictions(
+                DecisionTreeClassifier(random_state=42),
+                features=["feature1", "feature2"],
+                cv=None,
+            )
+
+        # 2. Already-fitted model raises ValueError
+        fitted_model = DecisionTreeClassifier(random_state=42).fit(
+            org.multi_asset_train[["feature1", "feature2"]],
+            org.multi_asset_train["label"],
+        )
+        with pytest.raises(ValueError, match="unfitted|fitted"):
+            org.add_model_predictions(
+                fitted_model,
+                features=["feature1", "feature2"],
+                cv=PurgedKFoldCV(n_splits=3, embargo_pct=0.01),
+            )
+
+        # 3. Non-purging KFold without t1 support raises when t1 is present
+        with pytest.raises((TypeError, ValueError)):
+            org.add_model_predictions(
+                DecisionTreeClassifier(random_state=42),
+                features=["feature1", "feature2"],
+                cv=KFold(n_splits=3),
+            )
+
+    def test_add_model_predictions_oof_on_train_full_fit_on_test_and_class_names(self):
+        dates = pd.date_range("2020-01-01", periods=60, freq="1D", tz="UTC")
+        rng = np.random.default_rng(123)
+        df = pd.DataFrame(
+            {
+                "Close": 100.0 + np.arange(60, dtype=float),
+                "feature1": rng.normal(0.0, 1.0, 60),
+                "feature2": rng.normal(0.0, 1.0, 60),
+                # Signed ternary labels {-1, 0, 1}
+                "label": np.array([-1, 0, 1] * 20),
+                "t1": dates + pd.Timedelta(days=2),
+            },
+            index=dates,
+        )
+        df.index.name = "datetime"
+
+        org = AssetOrganiser(
+            data_map={"AAA": df},
+            cutoff_date=dates[40],
+            target_features=["label"],
+        )
+        org.prepare_multi_asset_frame()
+
+        cv = PurgedKFoldCV(n_splits=4, embargo_pct=0.0)
+        org.add_model_predictions(
+            DecisionTreeClassifier(max_depth=3, random_state=42),
+            features=["feature1", "feature2"],
+            prefix="primary",
+            cv=cv,
+        )
+
+        # Class-named probability columns matching classes_ = [-1, 0, 1]
+        for cls in (-1, 0, 1):
+            assert f"primary_proba{cls}" in org.multi_asset.columns
+        assert "primary_pred" in org.multi_asset.columns
+        assert "primary_entropy" in org.multi_asset.columns
+
+        # Train rows have finite OOF predictions and probabilities summing to 1.0
+        train_df = org.multi_asset_train
+        test_df = org.multi_asset_test
+        assert train_df["primary_pred"].notna().all()
+        assert test_df["primary_pred"].notna().all()
+
+        train_prob_sum = train_df[
+            ["primary_proba-1", "primary_proba0", "primary_proba1"]
+        ].sum(axis=1)
+        np.testing.assert_allclose(train_prob_sum.values, 1.0, atol=1e-12)
+
+        # Verify OOF vs in-sample: an unregularised tree on random features gets 100% in-sample,
+        # whereas purged OOF cannot memorise train labels!
+        org_oof = AssetOrganiser(
+            data_map={"AAA": df},
+            cutoff_date=dates[40],
+            target_features=["label"],
+        )
+        org_oof.prepare_multi_asset_frame()
+        org_oof.add_model_predictions(
+            DecisionTreeClassifier(random_state=42),
+            features=["feature1", "feature2"],
+            prefix="primary",
+            cv=cv,
+        )
+        oof_acc = (
+            org_oof.multi_asset_train["primary_pred"]
+            == org_oof.multi_asset_train["label"]
+        ).mean()
+        assert oof_acc < 1.0
+
+    def test_add_model_predictions_filter_prediction(self):
+        data_map, cutoff = _make_ohlcv_data_map(n=60)
+        org = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["target"],
+        )
+        org.prepare_multi_asset_frame()
+        # Use DummyClassifier predicting constant 1
+        org.add_model_predictions(
+            DummyClassifier(strategy="constant", constant=1),
+            features=["feature1"],
+            prefix="primary",
+            filter_prediction=1,
+            cv=PurgedKFoldCV(n_splits=3, embargo_pct=0.0),
+            t1_col=None,
+        )
+        assert (org.multi_asset["primary_pred"] == 1).all()
+
+    def test_build_learning_pipeline_uniqueness_default_target_events_none(self):
+        """objective='uniqueness' must work with default target_events_train=None."""
+        dates = pd.date_range("2023-01-01", periods=120, freq="B", tz="UTC")
+        rng = np.random.default_rng(42)
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(dates))))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": 1000.0,
+            },
+            index=dates,
+        )
+        org = AssetOrganiser(
+            data_map={"AAA": df},
+            cutoff_date="2023-05-01",
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=5, vol_span=10),
+        )
+        alphas = org.build_learning_pipeline(objective="uniqueness", span=10)
+        assert "AAA" in alphas
+        assert np.isfinite(alphas["AAA"])
+        assert org.multi_asset is not None
+        assert "weight" in org.multi_asset.columns
+
+
+class TestPostCutoffPerturbationInvariance:
+    @settings(max_examples=15, deadline=None)
+    @given(
+        panel=multi_asset_panel(min_bars=45, max_bars=65),
+        shock=st.floats(min_value=0.1, max_value=5.0),
+    )
+    def test_hypothesis_post_cutoff_perturbation_invariant(self, panel, shock):
+        """
+        Fuzz staggered multi-asset panels: perturbing post-cutoff rows (dt >= cutoff)
+        must NEVER alter training CUSUM alphas, training sample weights, or training
+        purged OOF predictions.
+        """
+        panel_a = normalise_utc_index(panel.copy())
+        dates = panel_a.index.get_level_values("datetime").unique().sort_values()
+        cutoff_ts = dates[len(dates) // 2]
+
+        panel_b = panel_a.copy()
+        test_mask = panel_b.index.get_level_values("datetime") >= cutoff_ts
+        panel_b.loc[test_mask, "Close"] = panel_b.loc[test_mask, "Close"] * (
+            1.0 + shock
+        )
+        panel_b.loc[test_mask, "High"] = panel_b.loc[test_mask, "High"] * (1.0 + shock)
+        panel_b.loc[test_mask, "Low"] = panel_b.loc[test_mask, "Low"] * (1.0 + shock)
+
+        factory = TripleBarrierLabelFactory(horizon=3, vol_span=5)
+
+        org_a = AssetOrganiser(
+            multi_asset=panel_a,
+            cutoff_date=cutoff_ts,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        alphas_a = org_a.build_learning_pipeline(
+            target_events_train=10,
+            filter_col="Close",
+            span=5,
+        )
+
+        org_b = AssetOrganiser(
+            multi_asset=panel_b,
+            cutoff_date=cutoff_ts,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        alphas_b = org_b.build_learning_pipeline(
+            target_events_train=10,
+            filter_col="Close",
+            span=5,
+        )
+
+        # 1. Training CUSUM alphas invariant
+        assert alphas_a == alphas_b
+
+        # 2. Training sample weights invariant
+        pd.testing.assert_series_equal(
+            org_a.multi_asset_train["weight"],
+            org_b.multi_asset_train["weight"],
+            atol=1e-12,
+        )
+
+        # 3. Training purged OOF predictions invariant
+        cv = PurgedKFoldCV(n_splits=3, embargo_pct=0.0)
+        org_a.add_model_predictions(
+            DecisionTreeClassifier(max_depth=3, random_state=42),
+            features=["Close", "Volume"],
+            prefix="prim",
+            cv=cv,
+        )
+        org_b.add_model_predictions(
+            DecisionTreeClassifier(max_depth=3, random_state=42),
+            features=["Close", "Volume"],
+            prefix="prim",
+            cv=cv,
+        )
+        pd.testing.assert_series_equal(
+            org_a.multi_asset_train["prim_pred"],
+            org_b.multi_asset_train["prim_pred"],
+        )

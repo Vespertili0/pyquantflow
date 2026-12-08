@@ -1,6 +1,10 @@
+from __future__ import annotations
+
 import logging
+import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -8,6 +12,7 @@ import optuna
 import pandas as pd
 from sklearn.metrics import f1_score
 from sklearn.model_selection import BaseCrossValidator
+from sklearn.utils.class_weight import compute_sample_weight
 
 try:
     import mlflow
@@ -16,9 +21,26 @@ except ImportError:
     mlflow = None
     logging.getLogger(__name__).warning("mlflow not found")
 
-from pyquantflow.model.training import HyperparameterOptimiser
+from pyquantflow.core import QuantDataset, TrainTestSplit
+from pyquantflow.model.training import (
+    HyperparameterOptimiser,
+    _extract_1d_target,
+    _resolve_metric_name,
+    _score_with_sample_weight,
+)
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PipelineResult:
+    """Immutable result container emitted by :meth:`ClassifierEngine.run_pipeline`."""
+
+    best_estimator: Any
+    best_params: dict[str, Any]
+    best_cv_score: float
+    validation_metrics: dict[str, float]
+    study: optuna.Study
 
 
 class BaseModelEngine(ABC):
@@ -36,10 +58,7 @@ class BaseModelEngine(ABC):
         metric: Callable,
         sample_weight: np.ndarray | None = None,
     ) -> dict[str, float]:
-        """
-        Validate the model on a hold-out set.
-        Should return a dictionary of metrics.
-        """
+        """Validate the model on a hold-out set and return a dictionary of metrics."""
 
     @abstractmethod
     def register_mlflow_evaluation(
@@ -50,67 +69,110 @@ class BaseModelEngine(ABC):
         experiment_name: str | None = None,
         run_name: str | None = None,
     ) -> None:
-        """
-        Register the model, parameters, and metrics to a tracking server (e.g. MLflow).
-        """
+        """Register the model, parameters, and metrics to a tracking server."""
 
 
 class ClassifierEngine(BaseModelEngine):
     """
     Orchestrates the full ML pipeline:
-    1. Hyperparameter Optimization (via HyperparameterOptimiser)
-    2. Re-training best model on full training set
+    1. Hyperparameter Optimisation (via :class:`HyperparameterOptimiser`)
+    2. Retraining best model on the full training set
     3. Evaluation on hold-out test set
     4. Optional MLflow registration
     """
 
-    def __init__(self, optimiser: HyperparameterOptimiser):
+    def __init__(self, optimiser: HyperparameterOptimiser) -> None:
         self.optimiser = optimiser
         self.best_estimator_ = None
 
     def validate(
         self,
         model: Any,
-        X: pd.DataFrame | np.ndarray,
-        y: pd.Series | np.ndarray,
+        X: QuantDataset | pd.DataFrame | np.ndarray,
+        y: pd.Series | pd.DataFrame | np.ndarray | None = None,
         metric: Callable = f1_score,
-        metric_kwargs: dict | None = None,
+        metric_kwargs: dict[str, Any] | None = None,
         needs_proba: bool = False,
-        sample_weight: np.ndarray | None = None,
+        sample_weight: np.ndarray | pd.Series | None = None,
     ) -> dict[str, float]:
-        """
-        Computes the metric score on X, y.
-        """
+        """Compute the metric score on hold-out data."""
         metric_kwargs = metric_kwargs or {}
 
-        # Ensure model is fitted (assumed to be done by caller or prior step)
-        # We try to handle proba if the metric suggests it, similar to training.py
-        if needs_proba and hasattr(model, "predict_proba"):
-            preds = model.predict_proba(X)
-            # Handle binary classification if needed
-            if preds.ndim > 1 and preds.shape[1] == 2:
-                preds = preds[:, 1]
+        if isinstance(X, QuantDataset):
+            X_eval: pd.DataFrame | np.ndarray = X.X
+            y_eval = _extract_1d_target(X.y if y is None else y)
+            sw_raw = X.sample_weight if sample_weight is None else sample_weight
         else:
-            preds = model.predict(X)
+            if y is None:
+                raise ValueError("Target 'y' is required when X is not a QuantDataset.")
+            X_eval = X
+            y_eval = _extract_1d_target(y)
+            sw_raw = sample_weight
 
-        score_kwargs = dict(metric_kwargs)
-        if sample_weight is not None:
-            try:
-                import inspect
+        sw_arr = np.asarray(sw_raw, dtype=np.float64) if sw_raw is not None else None
+        model_classes = getattr(model, "classes_", None)
+        class_parts: list[np.ndarray] = [np.unique(np.asarray(y_eval).ravel())]
+        if model_classes is not None:
+            mc_arr = np.asarray(model_classes).ravel()
+            if len(mc_arr) > 0:
+                class_parts.append(mc_arr)
+        if isinstance(X, QuantDataset) and X.label_schema is not None:
+            schema_arr = np.asarray(sorted(X.label_schema.allowed_values))
+            if len(schema_arr) > 0:
+                class_parts.append(schema_arr)
+        non_empty_parts = [part for part in class_parts if len(part) > 0]
+        global_classes = (
+            np.unique(np.concatenate(non_empty_parts))
+            if non_empty_parts
+            else np.asarray([], dtype=np.asarray(y_eval).dtype)
+        )
 
-                sig = inspect.signature(metric)
-                if "sample_weight" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD
-                    for p in sig.parameters.values()
-                ):
-                    score_kwargs["sample_weight"] = sample_weight
-                score = metric(y, preds, **score_kwargs)
-            except (TypeError, ValueError):
-                score = metric(y, preds, **metric_kwargs)
+        if needs_proba:
+            if not hasattr(model, "predict_proba"):
+                raise TypeError(
+                    f"needs_proba=True requires {type(model).__name__} to implement predict_proba()."
+                )
+            raw_proba = np.asarray(model.predict_proba(X_eval), dtype=float)
+            if model_classes is not None:
+                aligned = np.zeros((len(X_eval), len(global_classes)), dtype=float)
+                cls_to_col = {c: idx for idx, c in enumerate(global_classes)}
+                for src_idx, cls_val in enumerate(model_classes):
+                    if cls_val in cls_to_col:
+                        aligned[:, cls_to_col[cls_val]] = raw_proba[:, src_idx]
+            else:
+                aligned = raw_proba
+
+            if len(global_classes) == 2 and (
+                aligned.ndim == 1 or aligned.shape[1] == 2
+            ):
+                explicit_labels = metric_kwargs.get("labels")
+                if explicit_labels is not None and len(explicit_labels) == 2:
+                    pos_matches = np.where(
+                        global_classes == np.asarray(explicit_labels)[1]
+                    )[0]
+                    pos_idx = int(pos_matches[0]) if len(pos_matches) > 0 else 1
+                else:
+                    pos_idx = 1
+                preds = aligned[:, pos_idx] if aligned.ndim == 2 else aligned
+            elif len(global_classes) == 1 and (
+                aligned.ndim == 1 or aligned.shape[1] == 1
+            ):
+                preds = aligned[:, 0] if aligned.ndim == 2 else aligned
+            else:
+                preds = aligned
         else:
-            score = metric(y, preds, **score_kwargs)
+            preds = np.asarray(model.predict(X_eval))
 
-        return {metric.__name__: score}
+        score = _score_with_sample_weight(
+            metric=metric,
+            y_val=y_eval,
+            preds=preds,
+            val_sw=sw_arr,
+            metric_kwargs=metric_kwargs,
+            global_classes=global_classes,
+            needs_proba=needs_proba,
+        )
+        return {_resolve_metric_name(metric): score}
 
     def register_mlflow_evaluation(
         self,
@@ -119,19 +181,16 @@ class ClassifierEngine(BaseModelEngine):
         metrics: dict[str, float],
         experiment_name: str | None = None,
         run_name: str | None = None,
-        X: pd.DataFrame | np.ndarray | None = None,
-        y: pd.Series | np.ndarray | None = None,
+        X: QuantDataset | pd.DataFrame | np.ndarray | None = None,
+        y: pd.Series | pd.DataFrame | np.ndarray | None = None,
         tags: dict[str, str] | None = None,
-        evaluator_config: dict | None = None,
+        evaluator_config: dict[str, Any] | None = None,
         skops_trusted_types: list[str] | None = None,
     ) -> None:
-        """
-        Registers to MLflow if available.
-        """
+        """Register the model, parameters, and hold-out evaluation to MLflow if available."""
         if evaluator_config is None:
             evaluator_config = {
-                "log_explainer": True,
-                "explainer_type": "exact",
+                "log_explainer": False,
                 "average": "weighted",
             }
 
@@ -139,7 +198,13 @@ class ClassifierEngine(BaseModelEngine):
             logger.warning("MLflow is not installed. Skipping registration.")
             return
 
-        # Set or create experiment
+        if isinstance(X, QuantDataset):
+            X_eval: pd.DataFrame | np.ndarray | None = X.X
+            y_eval = X.y if y is None else y
+        else:
+            X_eval = X
+            y_eval = y
+
         if experiment_name:
             mlflow.set_experiment(experiment_name)
 
@@ -147,6 +212,9 @@ class ClassifierEngine(BaseModelEngine):
             "xgboost.core.Booster",
             "xgboost.sklearn.XGBClassifier",
             "sklearn.tree._tree.Tree",
+            "pyquantflow.model.classifier.BaseQuantClassifier",
+            "pyquantflow.model.classifier.PrimarySecondaryClassifier",
+            "pyquantflow.model.classifier.IchimokuBaselineClassifier",
         ]
         if skops_trusted_types:
             for item in skops_trusted_types:
@@ -154,8 +222,11 @@ class ClassifierEngine(BaseModelEngine):
                     trusted_types.append(item)
 
         with mlflow.start_run(run_name=run_name):
-            # Log model
-            signature = infer_signature(X, model.predict(X)) if X is not None else None
+            signature = (
+                infer_signature(X_eval, model.predict(X_eval))
+                if X_eval is not None
+                else None
+            )
             model_info = mlflow.sklearn.log_model(
                 model,
                 name="model",
@@ -170,14 +241,13 @@ class ClassifierEngine(BaseModelEngine):
             if tags is not None:
                 mlflow.set_tags(tags)
 
-            # Evaluate against hold-out data when available
-            if X is not None and y is not None:
-                if isinstance(X, np.ndarray):
-                    X_df = pd.DataFrame(X)
+            if X_eval is not None and y_eval is not None:
+                if isinstance(X_eval, np.ndarray):
+                    X_df = pd.DataFrame(X_eval)
                 else:
-                    X_df = X.copy()
+                    X_df = X_eval.copy()
                 eval_data = X_df.copy()
-                eval_data["label"] = y
+                eval_data["label"] = np.asarray(y_eval).ravel()
                 _ = mlflow.models.evaluate(
                     model_info.model_uri,
                     eval_data,
@@ -186,88 +256,191 @@ class ClassifierEngine(BaseModelEngine):
                     evaluator_config=evaluator_config,
                 )
 
-            logger.info("Model registered to MLflow successfully.")
             logger.info(
                 f"Model registered to MLflow experiment '{experiment_name}' with run_name '{run_name}'."
             )
 
     def run_pipeline(
         self,
-        X_train: pd.DataFrame,
-        y_train: pd.Series | pd.DataFrame,
-        X_test: pd.DataFrame,
-        y_test: pd.Series | pd.DataFrame,
-        features: list[str],
-        model_factory: Callable[[optuna.Trial], Any],
-        cv: BaseCrossValidator,
+        split_or_X_train: TrainTestSplit | pd.DataFrame | np.ndarray | None = None,
+        y_train: pd.Series | pd.DataFrame | np.ndarray | None = None,
+        X_test: pd.DataFrame | np.ndarray | None = None,
+        y_test: pd.Series | pd.DataFrame | np.ndarray | None = None,
+        features: Sequence[str] | None = None,
+        model_factory: Callable[[optuna.Trial], Any] | None = None,
+        cv: BaseCrossValidator | None = None,
         weight_col: str | None = None,
         t1_col: str | None = None,
+        t1_train: pd.Series | None = None,
+        t1_test: pd.Series | None = None,
         metric: Callable = f1_score,
         n_trials: int = 50,
         timeout: int | None = None,
-        metric_kwargs: dict | None = None,
+        metric_kwargs: dict[str, Any] | None = None,
         experiment_name: str | None = None,
         run_name: str | None = None,
         tags: dict[str, str] | None = None,
-        balance_classes: bool = True,
+        balance_classes: bool = False,
         needs_proba: bool = False,
         skops_trusted_types: list[str] | None = None,
-    ) -> None:
+        *,
+        split: TrainTestSplit | None = None,
+        X_train: pd.DataFrame | np.ndarray | None = None,
+    ) -> PipelineResult:
         """
-        Executes the full pipeline.
+        Execute the full ML pipeline and return a :class:`PipelineResult`.
+
+        Accepts either a :class:`~pyquantflow.core.TrainTestSplit` (as first
+        positional argument or ``split=...``) or legacy ``(X_train, y_train,
+        X_test, y_test, features, ...)`` inputs.
         """
+        supplied = [
+            name
+            for name, val in (
+                ("split_or_X_train", split_or_X_train),
+                ("split", split),
+                ("X_train", X_train),
+            )
+            if val is not None
+        ]
+        if len(supplied) != 1:
+            raise ValueError(
+                "Supply exactly one of 'split_or_X_train', 'split', or 'X_train'."
+            )
+
+        primary = (
+            split
+            if split is not None
+            else (X_train if X_train is not None else split_or_X_train)
+        )
+
+        if model_factory is None:
+            raise ValueError("model_factory must be provided.")
+        if cv is None:
+            raise ValueError("cv splitter must be provided.")
+
+        if isinstance(primary, TrainTestSplit):
+            if primary.train.y is None or primary.test.y is None:
+                raise ValueError(
+                    "TrainTestSplit train and test datasets must include target 'y'."
+                )
+            resolved_features = (
+                list(features)
+                if features is not None
+                else list(primary.train.feature_names)
+            )
+            X_tr_df = primary.train.X
+            y_tr_target = _extract_1d_target(primary.train.y)
+            X_te_df = primary.test.X
+            y_te_target = _extract_1d_target(primary.test.y)
+            train_sw_series = primary.train.sample_weight
+            test_sw_series = primary.test.sample_weight
+            resolved_t1_train = t1_train if t1_train is not None else primary.train.t1
+            _ = t1_test  # reserved for callers passing split-level horizons
+            opt_input: QuantDataset | pd.DataFrame = primary.train
+        else:
+            if y_train is None or X_test is None or y_test is None:
+                raise ValueError(
+                    "y_train, X_test, and y_test are required when not passing a TrainTestSplit."
+                )
+            X_tr_df = (
+                primary if isinstance(primary, pd.DataFrame) else pd.DataFrame(primary)
+            )
+            X_te_df = (
+                X_test if isinstance(X_test, pd.DataFrame) else pd.DataFrame(X_test)
+            )
+            y_tr_target = _extract_1d_target(y_train)
+            y_te_target = _extract_1d_target(y_test)
+            resolved_features = (
+                list(features) if features is not None else list(X_tr_df.columns)
+            )
+            train_sw_series = (
+                X_tr_df[weight_col]
+                if weight_col is not None and weight_col in X_tr_df.columns
+                else None
+            )
+            test_sw_series = (
+                X_te_df[weight_col]
+                if weight_col is not None and weight_col in X_te_df.columns
+                else None
+            )
+            if t1_train is not None:
+                resolved_t1_train = t1_train
+            elif t1_col is not None and t1_col in X_tr_df.columns:
+                resolved_t1_train = X_tr_df[t1_col]
+            else:
+                resolved_t1_train = None
+            opt_input = X_tr_df
+
         # 1. Run Optimisation
         logger.info("Starting Hyperparameter Optimisation...")
         study = self.optimiser.run(
-            X=X_train,
-            y=y_train,
-            features=features,
+            X_or_dataset=opt_input,
+            y=None if isinstance(opt_input, QuantDataset) else y_tr_target,
+            features=resolved_features,
             model_factory=model_factory,
             cv=cv,
-            weight_col=weight_col,
-            t1_col=t1_col,
+            weight_col=None if isinstance(opt_input, QuantDataset) else weight_col,
+            t1_col=None if isinstance(opt_input, QuantDataset) else t1_col,
+            t1=resolved_t1_train,
             metric=metric,
             n_trials=n_trials,
             timeout=timeout,
             metric_kwargs=metric_kwargs,
-            balance_classes=balance_classes,
             needs_proba=needs_proba,
+            balance_classes=balance_classes,
         )
 
-        best_params = study.best_params
-        best_value = study.best_value
+        completed_trials = [
+            t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE
+        ]
+        if not completed_trials:
+            raise RuntimeError(
+                "Optuna study finished with zero completed trials (all trials were pruned or failed); "
+                "cannot select best_params."
+            )
+
+        best_params = dict(study.best_params)
+        best_value = float(study.best_value)
         logger.info(f"Optimisation complete. Best CV Score: {best_value}")
         logger.info(f"Best Params: {best_params}")
 
         # 2. Re-instantiate the best model using FixedTrial
-        # This allows us to use the same logic in model_factory without modification
         logger.info("Re-instantiating best model...")
         fixed_trial = optuna.trial.FixedTrial(best_params)
         self.best_estimator_ = model_factory(fixed_trial)
         if self.best_estimator_ is None:
             raise RuntimeError(
-                "Hyperparameter optimization did not produce a best estimator."
+                "Hyperparameter optimisation did not produce a best estimator."
             )
 
         # 3. Fit on ALL training data
         logger.info("Retraining best model on full training set...")
-        fit_params = {}
-        sample_weight = None
-        if weight_col and weight_col in X_train.columns:
-            sample_weight = X_train[weight_col].values.copy()
+        fit_params: dict[str, Any] = {}
+        sample_weight: np.ndarray | None = (
+            np.asarray(train_sw_series, dtype=np.float64).copy()
+            if train_sw_series is not None
+            else None
+        )
 
         if balance_classes:
-            from sklearn.utils.class_weight import compute_sample_weight
-
-            y_array = np.ravel(y_train)
+            if needs_proba:
+                warnings.warn(
+                    "balance_classes=True combined with needs_proba=True alters class "
+                    "priors and may distort predicted probability calibration.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            y_array = np.asarray(y_tr_target).ravel()
             class_weights = compute_sample_weight("balanced", y_array)
-            if sample_weight is not None:
-                sample_weight = sample_weight * class_weights
-            else:
-                sample_weight = class_weights
+            sample_weight = (
+                sample_weight * class_weights
+                if sample_weight is not None
+                else class_weights
+            )
 
         if sample_weight is not None:
-            if sample_weight.sum() > 0:
+            if float(sample_weight.sum()) > 0.0:
                 sample_weight = sample_weight / sample_weight.mean()
             if hasattr(self.best_estimator_, "steps"):
                 final_step_name = self.best_estimator_.steps[-1][0]
@@ -275,20 +448,25 @@ class ClassifierEngine(BaseModelEngine):
             else:
                 fit_params["sample_weight"] = sample_weight
 
-        self.best_estimator_.fit(X_train[features], y_train, **fit_params)
+        X_tr_features = X_tr_df[resolved_features]
+        X_te_features = X_te_df[resolved_features]
+
+        self.best_estimator_.fit(X_tr_features, y_tr_target, **fit_params)
 
         # 4. Validate on Hold-out Test Set
         logger.info("Validating on hold-out test set...")
-        test_sample_weight = None
-        if weight_col and weight_col in X_test.columns:
-            test_sample_weight = X_test[weight_col].values
+        test_sample_weight = (
+            np.asarray(test_sw_series, dtype=np.float64)
+            if test_sw_series is not None
+            else None
+        )
 
         validation_metrics = self.validate(
             self.best_estimator_,
-            X_test[features],
-            y_test,
-            metric,
-            metric_kwargs,
+            X_te_features,
+            y_te_target,
+            metric=metric,
+            metric_kwargs=metric_kwargs,
             needs_proba=needs_proba,
             sample_weight=test_sample_weight,
         )
@@ -296,15 +474,25 @@ class ClassifierEngine(BaseModelEngine):
 
         # 5. Register
         logger.info("Attempting MLflow registration...")
-        # Combine best params and extra info if needed
         self.register_mlflow_evaluation(
             model=self.best_estimator_,
             params=best_params,
             metrics=validation_metrics,
             experiment_name=experiment_name,
             run_name=run_name,
-            X=X_test[features],
-            y=y_test,
+            X=X_te_features,
+            y=y_te_target,
             tags=tags,
             skops_trusted_types=skops_trusted_types,
         )
+
+        return PipelineResult(
+            best_estimator=self.best_estimator_,
+            best_params=best_params,
+            best_cv_score=best_value,
+            validation_metrics=validation_metrics,
+            study=study,
+        )
+
+
+__all__ = ["BaseModelEngine", "ClassifierEngine", "PipelineResult"]

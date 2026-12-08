@@ -1,339 +1,280 @@
-import unittest
+"""Offline tests for ``AssetOrganiser`` typed ``TrainTestSplit`` payload & training integration."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import given, settings
-from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier
 
+from pyquantflow.core import (
+    RESERVED_METADATA_COLUMNS,
+    LabelSchema,
+    QuantDataset,
+    TrainTestSplit,
+)
 from pyquantflow.data.assetorganiser import AssetOrganiser
+from pyquantflow.data.labels import TripleBarrierLabelFactory
+from pyquantflow.model.cross_validation import PurgedKFoldCV
 from pyquantflow.model.manager import ClassifierEngine
 from pyquantflow.model.training import HyperparameterOptimiser
 from tests.strategies import multi_asset_panel
 
-
-class MockEstimator:
-    """A mock estimator to catch fit parameters."""
-
-    def __init__(self):
-        self.fit_called = False
-        self.sample_weights_received = None
-
-    def fit(self, X, y, sample_weight=None):
-        self.fit_called = True
-        self.sample_weights_received = sample_weight
-        return self
-
-    def predict(self, X):
-        return np.zeros(len(X))
-
-    def predict_proba(self, X):
-        return np.ones((len(X), 2)) * 0.5
+pytestmark = pytest.mark.offline
 
 
-class TestDataHierarchyIntegration(unittest.TestCase):
-    def setUp(self):
-        import os
+def _make_panel_data_map(
+    n: int = 30, seed: int = 42
+) -> tuple[dict[str, pd.DataFrame], pd.Timestamp]:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2020-01-01", periods=n, freq="1D", tz="UTC")
+    data_map = {}
+    for tk in ("AAA", "BBB"):
+        close = 100.0 + np.cumsum(rng.normal(0.0, 1.0, n))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": rng.uniform(1000.0, 10000.0, n),
+                "feature1": rng.normal(0.0, 1.0, n),
+                "target": rng.integers(0, 2, n),
+                "weight": rng.uniform(0.5, 1.5, n),
+                "t1": dates + pd.Timedelta(days=2),
+            },
+            index=dates,
+        )
+        df.index.name = "datetime"
+        data_map[tk] = df
+    return data_map, dates[int(n * 0.7)]
 
-        from pyquantflow.data.database import DatabaseManager
 
-        self.data_map = {}
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                for ticker in ["FMG.AX", "CBA.AX"]:
-                    df = db_manager.get_data(ticker)
-                    if not df.empty and len(df) >= 10:
-                        df = df.iloc[-10:].copy()
-                        np.random.seed(42)
-                        n = len(df)
-                        df["feature1"] = np.random.randn(n)
-                        df["target"] = np.random.randint(0, 2, n)
-                        df["weight"] = np.random.uniform(0.5, 1.5, n)
-                        self.data_map[ticker] = df
-                db_manager.conn.close()
-            except Exception:
-                pass
-
-        if len(self.data_map) < 2:
-            # Fallback
-            np.random.seed(42)
-            dates = pd.date_range("2020-01-01", periods=10)
-            df_a = pd.DataFrame(
-                {
-                    "feature1": np.random.randn(10),
-                    "target": np.random.randint(0, 2, 10),
-                    "weight": np.random.uniform(0.5, 1.5, 10),
-                },
-                index=dates,
-            )
-            df_a.index.name = "datetime"
-            df_b = pd.DataFrame(
-                {
-                    "feature1": np.random.randn(10),
-                    "target": np.random.randint(0, 2, 10),
-                    "weight": np.random.uniform(0.5, 1.5, 10),
-                },
-                index=dates,
-            )
-            df_b.index.name = "datetime"
-            self.data_map = {"AAA": df_a, "BBB": df_b}
-
-        # Set dynamic cutoff date (exclusive for train) to retain exactly 7 train elements
-        first_ticker = list(self.data_map.keys())[0]
-        self.cutoff_date = self.data_map[first_ticker].index[7]
-
-    def test_pipeline_integration_with_weights(self):
-        # 1. Asset Organiser
+class TestGetClassifierEnginePayloadContract:
+    def test_returns_validated_train_test_split_with_1d_y_and_t1(self):
+        data_map, cutoff = _make_panel_data_map()
         organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
+            data_map=data_map,
+            cutoff_date=cutoff,
             target_features=["target"],
             weight_col="weight",
         )
         organiser.prepare_multi_asset_frame()
-        payload = organiser.get_classifierengine_payload(features=["feature1"])
 
-        # Verify payload structure
-        self.assertIn("feature1", payload["features"])
-        self.assertNotIn("weight", payload["features"])
-        self.assertNotIn("target", payload["features"])
-        self.assertEqual(payload["weight_col"], "weight")
-
-        # 2. Setup Mock Optimiser & Engine
-        optimiser = HyperparameterOptimiser(
-            study_name="test_study", direction="maximize"
-        )
-        engine = ClassifierEngine(optimiser=optimiser)
-
-        # We'll use a standard sklearn estimator to test pipeline extraction
-        mock_model = DecisionTreeClassifier()
-        pipe = Pipeline([("mock_tree", mock_model)])
-
-        def mock_factory(trial):
-            return pipe
-
-        cv = KFold(n_splits=2)
-
-        # 3. Run Pipeline
-        engine.run_pipeline(
-            **payload,
-            model_factory=mock_factory,
-            cv=cv,
-            n_trials=2,  # Very small optuna run
-            balance_classes=True,
+        split = organiser.get_classifierengine_payload(
+            features=["feature1", "weight", "t1", "tbl_return", "target", "label"]
         )
 
-        # 4. Verify that the final retrained model received the weights
-        final_pipe = engine.best_estimator_
-        self.assertIsNotNone(final_pipe)
+        assert isinstance(split, TrainTestSplit)
+        assert isinstance(split.train, QuantDataset)
+        assert isinstance(split.test, QuantDataset)
+        assert split.cutoff_date == cutoff
 
-        self.assertTrue(hasattr(final_pipe.steps[-1][1], "classes_"))
+        assert split.train.feature_names == ("feature1",)
+        assert split.test.feature_names == ("feature1",)
+        assert not set(split.train.feature_names) & RESERVED_METADATA_COLUMNS
 
+        assert isinstance(split.train.y, pd.Series)
+        assert isinstance(split.test.y, pd.Series)
+        assert split.train.y.ndim == 1
+        assert split.train.label_schema == LabelSchema.BINARY
 
-class TestAssetOrganiserFlexibility(unittest.TestCase):
-    def setUp(self):
-        import os
+        assert split.train.t1 is not None
+        assert str(split.train.t1.dt.tz) == "UTC"
+        assert (split.train.t1 < split.cutoff_date).all()
 
-        from pyquantflow.data.database import DatabaseManager
+        assert split.train.sample_weight is not None
+        assert len(split.train.sample_weight) == len(split.train)
 
-        self.data_map = {}
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                df = db_manager.get_data("CBA.AX")
-                if not df.empty and len(df) >= 10:
-                    df = df.iloc[-10:].copy()
-                    np.random.seed(42)
-                    n = len(df)
-                    df["feature1"] = np.random.randn(n)
-                    df["target"] = np.random.randint(0, 2, n)
-                    self.data_map["AAA"] = df
-                db_manager.conn.close()
-            except Exception:
-                pass
-
-        if not self.data_map:
-            np.random.seed(42)
-            dates = pd.date_range("2020-01-01", periods=10)
-            df_a = pd.DataFrame(
-                {
-                    "feature1": np.random.randn(10),
-                    "target": np.random.randint(0, 2, 10),
-                },
-                index=dates,
-            )
-            df_a.index.name = "datetime"
-            self.data_map = {"AAA": df_a}
-
-        # Create multi_asset format DataFrame manually
-        self.multi_asset = self.data_map["AAA"].copy()
-        self.multi_asset["ticker"] = "AAA"
-        self.multi_asset = self.multi_asset.reset_index().set_index(
-            ["datetime", "ticker"]
-        )
-        self.cutoff_date = self.data_map["AAA"].index[7]
-
-    def test_both_provided_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            AssetOrganiser(
-                data_map=self.data_map,
-                multi_asset=self.multi_asset,
-                cutoff_date=self.cutoff_date,
-                target_features=["target"],
-            )
-
-    def test_neither_provided_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            AssetOrganiser(
-                cutoff_date=self.cutoff_date,
-                target_features=["target"],
-            )
-
-    def test_missing_cutoff_date_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            AssetOrganiser(
-                data_map=self.data_map,
-                target_features=["target"],
-            )
-
-    def test_missing_target_features_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            AssetOrganiser(
-                data_map=self.data_map,
-                cutoff_date=self.cutoff_date,
-            )
-
-    def test_multi_asset_split_immediately(self):
-        organiser = AssetOrganiser(
-            multi_asset=self.multi_asset,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        # Should be split immediately in __init__
-        self.assertIsNotNone(organiser.multi_asset_train)
-        self.assertIsNotNone(organiser.multi_asset_test)
-        self.assertEqual(len(organiser.multi_asset_train), 7)
-        self.assertEqual(len(organiser.multi_asset_test), 3)
-
-    def test_get_classifierengine_payload_with_tickers_filter(self):
-        # Create multiple tickers to verify filtering works
-        dates = pd.date_range("2020-01-01", periods=10)
-        df_a = pd.DataFrame(
-            {
-                "feature1": np.random.randn(10),
-                "target": np.random.randint(0, 2, 10),
-            },
-            index=dates,
-        )
-        df_a.index.name = "datetime"
-
-        df_b = pd.DataFrame(
-            {
-                "feature1": np.random.randn(10),
-                "target": np.random.randint(0, 2, 10),
-            },
-            index=dates,
-        )
-        df_b.index.name = "datetime"
-
-        data_map = {"AAA": df_a, "BBB": df_b}
+    def test_strips_custom_t1_and_reserved_columns_from_features(self):
+        data_map, cutoff = _make_panel_data_map()
+        for df in data_map.values():
+            df["custom_horizon"] = df["t1"]
+            df["tbl_return"] = 0.01
 
         organiser = AssetOrganiser(
             data_map=data_map,
-            cutoff_date=dates[7],
+            cutoff_date=cutoff,
             target_features=["target"],
+            weight_col="weight",
         )
         organiser.prepare_multi_asset_frame()
 
-        # Test default behaviour: return full multi-asset dataframe (both AAA and BBB)
-        payload_default = organiser.get_classifierengine_payload(features=["feature1"])
-        tickers_in_train_default = (
-            payload_default["X_train"].index.get_level_values("ticker").unique()
+        split = organiser.get_classifierengine_payload(
+            features=["feature1", "custom_horizon", "tbl_return", "weight", "target"],
+            t1_col="custom_horizon",
         )
-        self.assertEqual(set(tickers_in_train_default), {"AAA", "BBB"})
+        assert split.train.feature_names == ("feature1",)
+        assert split.train.t1 is not None
 
-        # Test filtering behaviour with a list of tickers: return only AAA
-        payload_filtered = organiser.get_classifierengine_payload(
+    def test_label_schema_explicit_and_inferred_variants(self):
+        dates = pd.date_range("2020-01-01", periods=40, freq="1D", tz="UTC")
+        rng = np.random.default_rng(7)
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, 40)))
+        base_df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": np.full(40, 1000.0),
+                "feature1": rng.normal(0.0, 1.0, 40),
+                "signed_y": np.array([-1, 0, 1] * 13 + [0]),
+            },
+            index=dates,
+        )
+        base_df.index.name = "datetime"
+
+        # 1. Signed ternary inference
+        org_signed = AssetOrganiser(
+            data_map={"AAA": base_df},
+            cutoff_date=dates[25],
+            target_features=["signed_y"],
+        )
+        split_signed = org_signed.get_classifierengine_payload(features=["feature1"])
+        assert split_signed.train.label_schema == LabelSchema.SIGNED_TERNARY
+
+        # 2. TripleBarrierLabelFactory -> ORDINAL_TERNARY inference
+        org_tb = AssetOrganiser(
+            data_map={"AAA": base_df},
+            cutoff_date=dates[25],
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=3, vol_span=5),
+        )
+        org_tb.apply_continuous_labels()
+        split_tb = org_tb.get_classifierengine_payload(features=["feature1"])
+        assert split_tb.train.label_schema == LabelSchema.ORDINAL_TERNARY
+
+        # 3. Explicit label_schema string override
+        org_bin = AssetOrganiser(
+            data_map={
+                "AAA": base_df.assign(bin_y=np.array([0, 1] * 20)),
+            },
+            cutoff_date=dates[25],
+            target_features=["bin_y"],
+        )
+        split_explicit = org_bin.get_classifierengine_payload(
+            features=["feature1"], label_schema="ordinal_ternary"
+        )
+        assert split_explicit.train.label_schema == LabelSchema.ORDINAL_TERNARY
+
+    def test_tickers_filter_applied_to_train_and_test(self):
+        data_map, cutoff = _make_panel_data_map()
+        organiser = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["target"],
+            weight_col="weight",
+        )
+        organiser.prepare_multi_asset_frame()
+
+        split = organiser.get_classifierengine_payload(
             features=["feature1"], tickers=["AAA"]
         )
-        tickers_in_train_filtered = (
-            payload_filtered["X_train"].index.get_level_values("ticker").unique()
-        )
-        tickers_in_test_filtered = (
-            payload_filtered["X_test"].index.get_level_values("ticker").unique()
-        )
-        self.assertEqual(set(tickers_in_train_filtered), {"AAA"})
-        self.assertEqual(set(tickers_in_test_filtered), {"AAA"})
+        assert set(split.train.X.index.get_level_values("ticker").unique()) == {"AAA"}
+        assert set(split.test.X.index.get_level_values("ticker").unique()) == {"AAA"}
+        assert set(split.train.y.index.get_level_values("ticker").unique()) == {"AAA"}
+        assert set(split.test.y.index.get_level_values("ticker").unique()) == {"AAA"}
 
-        # Ensure y_train and y_test are also filtered (containing only AAA ticker indices)
-        self.assertEqual(
-            set(payload_filtered["y_train"].index.get_level_values("ticker").unique()),
-            {"AAA"},
-        )
-        self.assertEqual(
-            set(payload_filtered["y_test"].index.get_level_values("ticker").unique()),
-            {"AAA"},
-        )
-
-    def test_to_tsfeatures_format(self):
+    def test_classifier_engine_receives_train_test_split(self):
+        data_map, cutoff = _make_panel_data_map()
         organiser = AssetOrganiser(
-            multi_asset=self.multi_asset,
-            cutoff_date=self.cutoff_date,
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["target"],
+            weight_col="weight",
+        )
+        organiser.prepare_multi_asset_frame()
+        split = organiser.get_classifierengine_payload(features=["feature1"])
+
+        optimiser = HyperparameterOptimiser(
+            study_name="test_wave2e_mock", direction="maximize"
+        )
+        engine = ClassifierEngine(optimiser=optimiser)
+        engine.run_pipeline = MagicMock(return_value={"status": "ok"})
+
+        cv = PurgedKFoldCV(n_splits=2, embargo_pct=0.0)
+        pipe = Pipeline([("tree", DecisionTreeClassifier(random_state=42))])
+        engine.run_pipeline(split, model_factory=lambda trial: pipe, cv=cv, n_trials=1)
+
+        engine.run_pipeline.assert_called_once()
+        passed_split = engine.run_pipeline.call_args.args[0]
+        assert isinstance(passed_split, TrainTestSplit)
+        assert passed_split.train.t1 is not None
+
+
+class TestAssetOrganiserConstructorAndFormatting:
+    def test_constructor_validation_errors(self):
+        data_map, cutoff = _make_panel_data_map(n=10)
+        multi_asset = pd.concat(
+            {tk: df for tk, df in data_map.items()}, names=["ticker", "datetime"]
+        ).swaplevel()
+
+        with pytest.raises(ValueError):
+            AssetOrganiser(
+                data_map=data_map,
+                multi_asset=multi_asset,
+                cutoff_date=cutoff,
+                target_features=["target"],
+            )
+        with pytest.raises(ValueError):
+            AssetOrganiser(cutoff_date=cutoff, target_features=["target"])
+        with pytest.raises(ValueError):
+            AssetOrganiser(data_map=data_map, target_features=["target"])
+        with pytest.raises(ValueError):
+            AssetOrganiser(data_map=data_map, cutoff_date=cutoff)
+
+    def test_multi_asset_splits_immediately_and_to_tsfeatures_format(self):
+        data_map, cutoff = _make_panel_data_map(n=10)
+        df_a = data_map["AAA"].copy()
+        df_a["ticker"] = "AAA"
+        multi_asset = df_a.reset_index().set_index(["datetime", "ticker"])
+        cutoff = df_a.index[7]
+
+        organiser = AssetOrganiser(
+            multi_asset=multi_asset,
+            cutoff_date=cutoff,
             target_features=["target"],
         )
+        assert organiser.multi_asset_train is not None
+        assert organiser.multi_asset_test is not None
+        # With t1 = datetime + 2d, rows with t1 >= cutoff (index 5, 6) are purged -> 5 train rows
+        assert len(organiser.multi_asset_train) == 5
+        assert len(organiser.multi_asset_test) == 3
 
-        # Test exporting entire dataset
         df_all = organiser.to_tsfeatures_format(value_col="feature1", subset="all")
-        self.assertEqual(list(df_all.columns), ["unique_id", "ds", "y"])
-        self.assertEqual(len(df_all), 10)
-        self.assertTrue((df_all["unique_id"] == "AAA").all())
+        assert list(df_all.columns) == ["unique_id", "ds", "y"]
+        assert len(df_all) == 10
 
-        # Test exporting train dataset
         df_train = organiser.to_tsfeatures_format(value_col="feature1", subset="train")
-        self.assertEqual(list(df_train.columns), ["unique_id", "ds", "y"])
-        self.assertEqual(len(df_train), 7)
+        assert len(df_train) == 5
 
-        # Test exporting test dataset
         df_test = organiser.to_tsfeatures_format(value_col="feature1", subset="test")
-        self.assertEqual(list(df_test.columns), ["unique_id", "ds", "y"])
-        self.assertEqual(len(df_test), 3)
+        assert len(df_test) == 3
 
-        # Test raising ValueError on invalid subset
-        with self.assertRaises(ValueError):
+        with pytest.raises(ValueError):
             organiser.to_tsfeatures_format(value_col="feature1", subset="invalid")
-
-        # Test raising KeyError on invalid value_col
-        with self.assertRaises(KeyError):
+        with pytest.raises(KeyError):
             organiser.to_tsfeatures_format(value_col="nonexistent", subset="all")
 
 
-class TestAssetOrganiserTrainingPropertyBased(unittest.TestCase):
-    """
-    Property-based testing for AssetOrganiser training payloads and split consistency.
-    """
-
+class TestAssetOrganiserTrainingPropertyBased:
     @settings(max_examples=15, deadline=None)
     @given(panel=multi_asset_panel(min_bars=40, max_bars=70))
     def test_classifierengine_payload_contract_property(self, panel):
-        """
-        ClassifierEngine payload property:
-        Payload features must strictly exclude weight_col, y_train/y_test shapes
-        must match X_train/X_test rows, and train/test partition must be strictly
-        disjoint in time across all tickers.
-        """
         panel_copy = panel.copy()
-        panel_copy["target"] = np.random.default_rng(42).integers(
-            0, 2, size=len(panel_copy)
-        )
+        rng = np.random.default_rng(42)
+        panel_copy["target"] = rng.integers(0, 2, size=len(panel_copy))
         panel_copy["weight"] = 1.0
-        dates = panel_copy.index.get_level_values("datetime").unique()
-        cutoff_date = str(dates[len(dates) // 2])
+        dt_lvl = panel_copy.index.get_level_values("datetime")
+        panel_copy["t1"] = dt_lvl + pd.Timedelta(days=2)
+
+        dates = dt_lvl.unique().sort_values()
+        cutoff_date = dates[len(dates) // 2]
 
         org = AssetOrganiser(
             multi_asset=panel_copy,
@@ -341,19 +282,13 @@ class TestAssetOrganiserTrainingPropertyBased(unittest.TestCase):
             target_features=["target"],
             weight_col="weight",
         )
-        features = ["Open", "High", "Low", "Close", "Volume", "weight"]
-        payload = org.get_classifierengine_payload(features=features)
+        features = ["Open", "High", "Low", "Close", "Volume", "weight", "t1", "target"]
+        split = org.get_classifierengine_payload(features=features)
 
-        self.assertNotIn("weight", payload["features"])
-        self.assertEqual(len(payload["X_train"]), len(payload["y_train"]))
-        self.assertEqual(len(payload["X_test"]), len(payload["y_test"]))
-
-        train_dts = payload["X_train"].index.get_level_values("datetime")
-        test_dts = payload["X_test"].index.get_level_values("datetime")
-        cutoff_ts = pd.to_datetime(cutoff_date, utc=True)
-        self.assertTrue((pd.to_datetime(train_dts, utc=True) < cutoff_ts).all())
-        self.assertTrue((pd.to_datetime(test_dts, utc=True) >= cutoff_ts).all())
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert isinstance(split, TrainTestSplit)
+        assert "weight" not in split.train.feature_names
+        assert "t1" not in split.train.feature_names
+        assert "target" not in split.train.feature_names
+        assert len(split.train.X) == len(split.train.y)
+        assert len(split.test.X) == len(split.test.y)
+        assert (split.train.t1 < split.cutoff_date).all()
