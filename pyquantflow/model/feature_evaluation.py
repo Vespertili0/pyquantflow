@@ -11,7 +11,6 @@ import scipy.stats
 from joblib import Parallel, delayed
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.metrics import silhouette_score
-from tsfeatures import tsfeatures
 
 # Shared FFD + ADF utilities (canonical source: data.features.fractional_differentiation)
 from pyquantflow.data.features.fractional_differentiation import (
@@ -21,6 +20,16 @@ from pyquantflow.data.features.fractional_differentiation import (
     frac_diff_ffd,
 )
 from pyquantflow.data.utils import safe_stack
+
+
+def _import_tsfeatures():
+    """Import ``tsfeatures`` lazily while preserving ``warnings.warn``."""
+    orig_warn = warnings.warn
+    try:
+        from tsfeatures import tsfeatures
+    finally:
+        warnings.warn = orig_warn
+    return tsfeatures
 
 
 class StationaryTransformer(BaseEstimator, TransformerMixin):
@@ -323,6 +332,7 @@ class FeatureClusterer:
             ].dropna(subset=["y"])
 
         # Run tsfeatures
+        tsfeatures = _import_tsfeatures()
         profiles = tsfeatures(df_ts, freq=self.freq, threads=1)
         return profiles.set_index("unique_id")
 
