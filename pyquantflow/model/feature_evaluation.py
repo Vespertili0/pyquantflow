@@ -691,30 +691,27 @@ class ImportanceEvaluator:
                 rng = np.random.default_rng(42)
                 for c_id, cols in feature_clusters.items():
                     X_val_pert = X_val.copy()
-                    if (
-                        isinstance(X_val_pert.index, pd.MultiIndex)
-                        and (
-                            "ticker" in X_val_pert.index.names
-                            or (groupby_level and groupby_level in X_val_pert.index.names)
-                        )
+                    if isinstance(X_val_pert.index, pd.MultiIndex) and (
+                        "ticker" in X_val_pert.index.names
+                        or (groupby_level and groupby_level in X_val_pert.index.names)
                     ):
                         entity_level = (
                             "ticker"
                             if "ticker" in X_val_pert.index.names
                             else groupby_level
                         )
-                        tickers = X_val_pert.index.get_level_values(entity_level).unique()
+                        tickers = X_val_pert.index.get_level_values(
+                            entity_level
+                        ).unique()
                         col_locs = X_val_pert.columns.get_indexer(cols)
                         for tk in tickers:
-                            mask = (
-                                X_val_pert.index.get_level_values(entity_level) == tk
-                            )
+                            mask = X_val_pert.index.get_level_values(entity_level) == tk
                             locs = np.where(mask)[0]
                             if len(locs) > 1:
                                 perm = rng.permutation(len(locs))
-                                X_val_pert.iloc[locs, col_locs] = (
-                                    X_val.iloc[locs[perm]][cols].to_numpy()
-                                )
+                                X_val_pert.iloc[locs, col_locs] = X_val.iloc[
+                                    locs[perm]
+                                ][cols].to_numpy()
                     else:
                         perm_idx = rng.permutation(len(X_val_pert))
                         X_val_pert[cols] = X_val_pert[cols].iloc[perm_idx].to_numpy()
@@ -901,9 +898,7 @@ class FeatureEvaluator:
 
         if cutoff_date is not None:
             if isinstance(X.index, pd.MultiIndex) and "datetime" in X.index.names:
-                dt_vals = pd.to_datetime(
-                    X.index.get_level_values("datetime"), utc=True
-                )
+                dt_vals = pd.to_datetime(X.index.get_level_values("datetime"), utc=True)
             else:
                 dt_vals = pd.to_datetime(X.index, utc=True)
             cutoff_ts = pd.to_datetime(cutoff_date, utc=True)
@@ -960,9 +955,7 @@ class FeatureEvaluator:
                 if pd.isna(acf1_val) or not np.isfinite(acf1_val):
                     reason = "undefined or NaN autocorrelation (zero-information/constant feature)"
                 else:
-                    reason = (
-                        f"|ACF1| = {abs(acf1_val):.4f} <= threshold {self.memory_threshold:.4f}"
-                    )
+                    reason = f"|ACF1| = {abs(acf1_val):.4f} <= threshold {self.memory_threshold:.4f}"
                 warnings.warn(
                     f"Feature '{feat}' failed Gate 1 memory check ({reason}) and was dropped."
                 )

@@ -409,15 +409,13 @@ class LabelPipeline:
                 if np.isnan(fallback_ret) or fallback_ret <= 0.0:
                     fallback_ret = 0.01
                 returns = returns.fillna(fallback_ret)
-                if len(returns) > 0 and (np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7):
+                if len(returns) > 0 and (
+                    np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7
+                ):
                     returns.iloc[0] = fallback_ret
             else:
                 is_downsampled = False
-                if (
-                    d_map is not None
-                    and tk in d_map
-                    and price_col in d_map[tk].columns
-                ):
+                if d_map is not None and tk in d_map and price_col in d_map[tk].columns:
                     full_prices = d_map[tk][price_col]
                     if len(ticker_df) < len(full_prices):
                         is_downsampled = True
@@ -427,12 +425,16 @@ class LabelPipeline:
                         returns = pd.Series(fwd_rets, index=ticker_df.index)
                         valid_rets = returns[returns.abs() > 1e-7]
                         fallback_ret = (
-                            float(valid_rets.abs().median()) if len(valid_rets) > 0 else 0.01
+                            float(valid_rets.abs().median())
+                            if len(valid_rets) > 0
+                            else 0.01
                         )
                         if np.isnan(fallback_ret) or fallback_ret <= 0.0:
                             fallback_ret = 0.01
                         returns = returns.fillna(fallback_ret)
-                        if len(returns) > 0 and (np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7):
+                        if len(returns) > 0 and (
+                            np.isnan(returns.iloc[0]) or abs(returns.iloc[0]) <= 1e-7
+                        ):
                             returns.iloc[0] = fallback_ret
 
                 if not is_downsampled:
@@ -443,7 +445,9 @@ class LabelPipeline:
                 bar_index = d_map[tk].index
 
             try:
-                weights = self.label_factory.generate_weights(t1, returns, bar_index=bar_index)
+                weights = self.label_factory.generate_weights(
+                    t1, returns, bar_index=bar_index
+                )
             except TypeError:
                 weights = self.label_factory.generate_weights(t1, returns)
             weights.name = self.weight_col

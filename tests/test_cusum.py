@@ -1,6 +1,6 @@
 import unittest
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
 import numpy as np
 import pandas as pd
 
@@ -395,7 +395,10 @@ class TestCUSUMPropertyBased(unittest.TestCase):
         returns = df["Close"].pct_change().dropna()
         dates = returns.index
         # Event resolutions shifted forward by 3 bars
-        t1 = pd.Series(dates[np.minimum(np.arange(len(dates)) + 3, len(dates) - 1)].values, index=dates)
+        t1 = pd.Series(
+            dates[np.minimum(np.arange(len(dates)) + 3, len(dates) - 1)].values,
+            index=dates,
+        )
         alpha = calibrate_cusum_alpha(
             returns,
             t1=t1,

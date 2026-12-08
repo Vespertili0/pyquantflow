@@ -1,6 +1,6 @@
 import unittest
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, settings
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import KFold
@@ -328,7 +328,9 @@ class TestAssetOrganiserTrainingPropertyBased(unittest.TestCase):
         disjoint in time across all tickers.
         """
         panel_copy = panel.copy()
-        panel_copy["target"] = np.random.default_rng(42).integers(0, 2, size=len(panel_copy))
+        panel_copy["target"] = np.random.default_rng(42).integers(
+            0, 2, size=len(panel_copy)
+        )
         panel_copy["weight"] = 1.0
         dates = panel_copy.index.get_level_values("datetime").unique()
         cutoff_date = str(dates[len(dates) // 2])

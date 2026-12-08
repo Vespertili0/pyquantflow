@@ -188,4 +188,3 @@ class DualGatePipelineFactory:
 
         # Return the updated organiser and the curated list of survivor features
         return organiser, evaluator.importance_df
-

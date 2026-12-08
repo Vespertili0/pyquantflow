@@ -101,7 +101,9 @@ def apply_triple_barrier(
     t1_offsets[tp_wins] = tp_first_touch[tp_wins]
 
     # Condition C: Timeout (Vertical Barrier)
-    full_window = (np.arange(n) + horizon < n) & (~np.isnan(sl_arr)) & (~np.isnan(tp_arr))
+    full_window = (
+        (np.arange(n) + horizon < n) & (~np.isnan(sl_arr)) & (~np.isnan(tp_arr))
+    )
     timeout_mask = (~sl_hit_occurred) & (~tp_hit_occurred) & full_window
     labels[timeout_mask] = 1
     t1_offsets[timeout_mask] = horizon

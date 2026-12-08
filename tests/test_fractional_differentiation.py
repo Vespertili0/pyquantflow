@@ -250,9 +250,7 @@ class TestFractionalDifferentiation(unittest.TestCase):
             X_analytic = np.column_stack([y[:-1], np.ones(len(Y_analytic))])
         else:
             Y_analytic = dy[lags:]
-            lagged_diffs = [
-                dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)
-            ]
+            lagged_diffs = [dy[lags - 1 - i : len(dy) - 1 - i] for i in range(lags)]
             X_analytic = np.column_stack(
                 [y[lags:-1], np.ones(len(Y_analytic))] + lagged_diffs
             )

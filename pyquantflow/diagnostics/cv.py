@@ -79,12 +79,10 @@ def plot_cv_splits(
         test_end_ts = times[test_idx[-1]]
 
         if is_datetime:
-            train_duration = (
-                train_end_ts - train_start_ts
-            ).total_seconds() * 1000  # ms
+            (train_end_ts - train_start_ts).total_seconds() * 1000  # ms
             test_duration = (test_end_ts - test_start_ts).total_seconds() * 1000
         else:
-            train_duration = train_end_ts - train_start_ts
+            train_end_ts - train_start_ts
             test_duration = test_end_ts - test_start_ts
 
         # Check leakage

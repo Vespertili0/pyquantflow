@@ -127,9 +127,9 @@ def _corwin_schultz_single(
     # Compute daily alpha and daily spread BEFORE rolling window expectation averaging
     # to satisfy Jensen's inequality and prevent spread collapse to zero after volatile periods.
     k = 3.0 - 2.0 * np.sqrt(2.0)
-    alpha = (
-        np.sqrt(2.0 * two_day_sum) - np.sqrt(two_day_sum)
-    ) / k - np.sqrt(gamma_raw / k)
+    alpha = (np.sqrt(2.0 * two_day_sum) - np.sqrt(two_day_sum)) / k - np.sqrt(
+        gamma_raw / k
+    )
     alpha_clamped = alpha.clip(lower=0.0)
 
     exp_alpha = np.exp(alpha_clamped)
@@ -225,6 +225,10 @@ def CORWIN_SCHULTZ(
             stacked = stacked.reorder_levels(high.index.names)
         return stacked.reindex(high.index).to_numpy(dtype=np.float64, copy=True)
 
-    high_s = pd.Series(high) if isinstance(high, np.ndarray) else high.reset_index(drop=True)
-    low_s = pd.Series(low) if isinstance(low, np.ndarray) else low.reset_index(drop=True)
+    high_s = (
+        pd.Series(high) if isinstance(high, np.ndarray) else high.reset_index(drop=True)
+    )
+    low_s = (
+        pd.Series(low) if isinstance(low, np.ndarray) else low.reset_index(drop=True)
+    )
     return _corwin_schultz_single(high_s, low_s, window=window)

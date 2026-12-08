@@ -114,20 +114,14 @@ def plot_downsampling_shift(
         if divergence_metric in ["kl", "js"]:
             # Evaluate continuous probability density functions over extended domain
             # to prevent truncation of tail probability mass
-            sigma = max(
-                float(raw_vals.std()), float(event_vals.std()), 1e-6
-            )
+            sigma = max(float(raw_vals.std()), float(event_vals.std()), 1e-6)
             support_min = (
-                min(float(raw_vals.min()), float(event_vals.min()))
-                - 3.5 * sigma
+                min(float(raw_vals.min()), float(event_vals.min())) - 3.5 * sigma
             )
             support_max = (
-                max(float(raw_vals.max()), float(event_vals.max()))
-                + 3.5 * sigma
+                max(float(raw_vals.max()), float(event_vals.max())) + 3.5 * sigma
             )
-            eval_grid = np.linspace(
-                support_min, support_max, max(500, n_bins * 5)
-            )
+            eval_grid = np.linspace(support_min, support_max, max(500, n_bins * 5))
 
             dens_raw = raw_kde(eval_grid)
             dens_event = event_kde(eval_grid)
@@ -149,10 +143,9 @@ def plot_downsampling_shift(
             else:
                 # Jensen-Shannon divergence: 0.5 * KL(P || M) + 0.5 * KL(Q || M) where M = 0.5 * (P + Q)
                 m_safe = 0.5 * (p_safe + q_safe)
-                integrand = (
-                    0.5 * p_safe * np.log(p_safe / m_safe)
-                    + 0.5 * q_safe * np.log(q_safe / m_safe)
-                )
+                integrand = 0.5 * p_safe * np.log(
+                    p_safe / m_safe
+                ) + 0.5 * q_safe * np.log(q_safe / m_safe)
                 score = max(0.0, float(trapezoid(integrand, eval_grid)))
         else:
             score = float(wasserstein_distance(event_vals, raw_vals))

@@ -363,9 +363,7 @@ class TestEMA_RIBBON(unittest.TestCase):
         price=st.floats(min_value=10.0, max_value=200.0),
         length=st.integers(min_value=350, max_value=450),
     )
-    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(
-        self, price, length
-    ):
+    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(self, price, length):
         """
         Property Test: Strict verification that flatline pricing produces exactly rho_t = 0.0
         and non-negative Rogers-Satchell volatility across default ribbon scales.

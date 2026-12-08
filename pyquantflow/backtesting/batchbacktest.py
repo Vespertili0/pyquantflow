@@ -289,9 +289,7 @@ class BatchBacktester:
             n_trades = stats.get("# Trades")
             if n_trades is None:
                 n_trades = stats.get("Trades")
-            has_trades = (
-                n_trades is not None and not pd.isna(n_trades) and n_trades > 0
-            )
+            has_trades = n_trades is not None and not pd.isna(n_trades) and n_trades > 0
 
             # Win Rate pooling: sum(Wins) / sum(Trades) to prevent Simpson's paradox
             if (
@@ -321,9 +319,7 @@ class BatchBacktester:
                 and len(stats["_trades"]) > 0
             ):
                 ret_col = (
-                    "ReturnPct"
-                    if "ReturnPct" in stats["_trades"].columns
-                    else "PnL"
+                    "ReturnPct" if "ReturnPct" in stats["_trades"].columns else "PnL"
                 )
                 if ret_col in stats["_trades"].columns:
                     rets = stats["_trades"][ret_col]

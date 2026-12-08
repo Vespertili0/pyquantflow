@@ -71,7 +71,9 @@ def plot_sample_concurrency(
         start=t0_idx_naive.min(), end=t1_vals_naive.max(), freq=inferred_freq
     )
     if len(date_range) == 0:
-        date_range = pd.DatetimeIndex(np.unique(np.concatenate([t0_idx_naive.values, t1_vals_naive.values])))
+        date_range = pd.DatetimeIndex(
+            np.unique(np.concatenate([t0_idx_naive.values, t1_vals_naive.values]))
+        )
     bars = date_range.values  # numpy datetime64 array
 
     # 2. Difference-array concurrency

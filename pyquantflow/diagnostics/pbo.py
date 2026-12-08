@@ -75,9 +75,7 @@ def compute_pbo(
         def _calc_perf(ret: np.ndarray) -> np.ndarray:
             mu = np.mean(ret, axis=0)
             std = (
-                np.std(ret, axis=0, ddof=1)
-                if len(ret) > 1
-                else np.zeros(ret.shape[1])
+                np.std(ret, axis=0, ddof=1) if len(ret) > 1 else np.zeros(ret.shape[1])
             )
             std = np.where(std == 0, 1e-8, std)
             return mu / std
@@ -138,45 +136,50 @@ def plot_cpcv_paths(
     # Extract data from population / DataFrame / ndarray
     if isinstance(population, pd.DataFrame):
         paths = [population[col] for col in population.columns]
-        sharpes = np.array([
-            float(
-                np.mean(population[col])
-                / (np.std(population[col], ddof=1) or 1e-8)
-                * np.sqrt(annualisation_factor)
-            )
-            for col in population.columns
-        ])
+        sharpes = np.array(
+            [
+                float(
+                    np.mean(population[col])
+                    / (np.std(population[col], ddof=1) or 1e-8)
+                    * np.sqrt(annualisation_factor)
+                )
+                for col in population.columns
+            ]
+        )
         cum_paths = [(1 + s).cumprod() for s in paths]
         aligned_df = pd.concat(cum_paths, axis=1).ffill()
         returns_matrix = population.values
     elif isinstance(population, np.ndarray):
         returns_matrix = population
         paths = [pd.Series(population[:, i]) for i in range(population.shape[1])]
-        sharpes = np.array([
-            float(
-                np.mean(population[:, i])
-                / (np.std(population[:, i], ddof=1) or 1e-8)
-                * np.sqrt(annualisation_factor)
-            )
-            for i in range(population.shape[1])
-        ])
+        sharpes = np.array(
+            [
+                float(
+                    np.mean(population[:, i])
+                    / (np.std(population[:, i], ddof=1) or 1e-8)
+                    * np.sqrt(annualisation_factor)
+                )
+                for i in range(population.shape[1])
+            ]
+        )
         cum_paths = [(1 + s).cumprod() for s in paths]
         aligned_df = pd.concat(cum_paths, axis=1).ffill()
     else:
         paths = [
-            p.returns if hasattr(p, "returns") else pd.Series(p)
-            for p in population
+            p.returns if hasattr(p, "returns") else pd.Series(p) for p in population
         ]
-        sharpes = np.array([
-            float(p.annualized_sharpe_ratio)
-            if hasattr(p, "annualized_sharpe_ratio")
-            else float(
-                np.mean(s)
-                / (np.std(s, ddof=1) or 1e-8)
-                * np.sqrt(annualisation_factor)
-            )
-            for p, s in zip(population, paths)
-        ])
+        sharpes = np.array(
+            [
+                float(p.annualized_sharpe_ratio)
+                if hasattr(p, "annualized_sharpe_ratio")
+                else float(
+                    np.mean(s)
+                    / (np.std(s, ddof=1) or 1e-8)
+                    * np.sqrt(annualisation_factor)
+                )
+                for p, s in zip(population, paths)
+            ]
+        )
         cum_paths = [(1 + s).cumprod() for s in paths]
         aligned_df = pd.concat(cum_paths, axis=1).ffill()
         returns_df = pd.concat(paths, axis=1).fillna(0.0)

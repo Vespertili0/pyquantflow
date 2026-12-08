@@ -110,7 +110,9 @@ def get_sample_weights(
         if np.isnan(fallback_ret) or fallback_ret <= 0.0:
             fallback_ret = 1.0
         abs_rets = abs_rets.fillna(fallback_ret)
-        if len(abs_rets) > 0 and (np.isnan(abs_rets.iloc[0]) or abs_rets.iloc[0] <= 1e-7):
+        if len(abs_rets) > 0 and (
+            np.isnan(abs_rets.iloc[0]) or abs_rets.iloc[0] <= 1e-7
+        ):
             abs_rets.iloc[0] = fallback_ret
         weights = weights * np.maximum(abs_rets, 1e-8)
 

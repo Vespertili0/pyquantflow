@@ -395,9 +395,7 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
                         target_max_dt64 = np.datetime64(target_max, "ns")
 
                         embargo_start = int(
-                            np.searchsorted(
-                                unique_times, target_max_dt64, side="right"
-                            )
+                            np.searchsorted(unique_times, target_max_dt64, side="right")
                         )
                         embargo_end = min(n_unique, embargo_start + self.embargo_limit)
                         for dt_idx in range(embargo_start, embargo_end):
