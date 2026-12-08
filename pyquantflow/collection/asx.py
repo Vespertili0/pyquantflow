@@ -1,5 +1,24 @@
-# last updated: 19 January 2026
-# https://www.marketindex.com.au/
+"""
+Static ASX index constituent collections with point-in-time vintage metadata.
+
+Note on survivorship bias: these ticker lists represent a point-in-time
+snapshot captured on ``VINTAGE_DATE`` and should not be treated as
+survivorship-bias-free historical constituent histories.
+"""
+
+from __future__ import annotations
+
+VINTAGE_DATE: str = "2026-01-19"
+SOURCE_URL: str = "https://www.marketindex.com.au/"
+
+__all__ = [
+    "SOURCE_URL",
+    "VINTAGE_DATE",
+    "asx20",
+    "asx50",
+    "asx100",
+    "asx200",
+]
 
 asx20 = [
     "ALL.AX",
@@ -86,7 +105,7 @@ asx100 = [
     "ALQ.AX",
     "ALX.AX",
     "ALL.AX",
-    "AMCDD.AX",
+    "AMC.AX",
     "ANZ.AX",
     "APA.AX",
     "APE.AX",
@@ -193,9 +212,10 @@ asx200 = [
     "AIA.AX",
     "ALK.AX",
     "ALD.AX",
+    "ALL.AX",
     "ALQ.AX",
     "ALX.AX",
-    "AMCDD.AX",
+    "AMC.AX",
     "AMP.AX",
     "ANN.AX",
     "ANZ.AX",
@@ -229,6 +249,7 @@ asx200 = [
     "CLW.AX",
     "CMM.AX",
     "CNU.AX",
+    "COH.AX",
     "COL.AX",
     "CPU.AX",
     "CQR.AX",

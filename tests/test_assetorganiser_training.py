@@ -1,8 +1,8 @@
 import unittest
 
-from hypothesis import given, settings
 import numpy as np
 import pandas as pd
+from hypothesis import given, settings
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
 from sklearn.tree import DecisionTreeClassifier

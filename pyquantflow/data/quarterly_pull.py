@@ -1,23 +1,83 @@
+"""
+Quarterly market-data retrieval with UTC normalisation and chunk failure surfacing.
+"""
+
+from __future__ import annotations
+
 import logging
+import warnings
 
 import pandas as pd
 import yfinance as yf
 
+from pyquantflow.core.panel import normalise_utc_index
+
 logger = logging.getLogger(__name__)
 
+_DOWNLOAD_ERRORS = (OSError, RuntimeError, ValueError, KeyError)
 
-def fetch_quarterly_data(ticker, time_dict, period="quarterly") -> pd.DataFrame:
+
+def _download_chunk(
+    ticker: str,
+    start: str,
+    end: str,
+    interval: str,
+) -> pd.DataFrame:
+    """Download a single date chunk from yfinance with multi_level_index fallback."""
+    try:
+        return yf.download(
+            tickers=ticker,
+            start=start,
+            end=end,
+            interval=interval,
+            multi_level_index=False,
+            auto_adjust=True,
+            progress=False,
+        )
+    except TypeError:
+        return yf.download(
+            tickers=ticker,
+            start=start,
+            end=end,
+            interval=interval,
+            auto_adjust=True,
+            progress=False,
+        )
+
+
+def fetch_quarterly_data(
+    ticker,
+    time_dict,
+    period="quarterly",
+    interval="1h",
+) -> pd.DataFrame:
     """
-    Fetches stock data from Yahoo Finance for specified quarters and years, bypassing
-    API limitations by breaking down requests into smaller time frames.
+    Fetch stock data from Yahoo Finance for specified quarters and years,
+    bypassing API limitations by breaking requests into quarterly windows.
 
-    Parameters:
-    ticker (str): The stock ticker symbol.
-    year_quarters (dict): A dictionary where keys are years (in 'yyyy' format)
-                          and values are lists of quarter numbers (1, 2, 3, 4).
+    Each non-empty chunk is normalised to UTC before concatenation so mixed
+    DST offsets across quarters never degrade the index to ``object`` dtype.
+    Transient download failures on individual chunks are logged, surfaced via
+    a ``RuntimeWarning``, and recorded in ``result.attrs["failed_chunks"]``.
 
-    Returns:
-    pd.DataFrame: A concatenated DataFrame containing the data for all selected quarters.
+    Parameters
+    ----------
+    ticker : str
+        The stock ticker symbol.
+    time_dict : dict
+        Mapping of year (int or ``'yyyy'`` string) to an iterable of quarter
+        numbers in ``{1, 2, 3, 4}``.
+    period : str, default="quarterly"
+        Chunking period (currently only ``"quarterly"`` is supported).
+    interval : str, default="1h"
+        Bar interval forwarded to ``yfinance.download``.
+
+    Returns
+    -------
+    pd.DataFrame
+        A chronologically sorted, UTC-indexed DataFrame combining all
+        retrieved quarters, with ``attrs["failed_chunks"]`` listing any
+        ``(year, quarter, error_type)`` tuples that failed.
     """
     if period not in ["quarterly"]:
         raise ValueError("period must be 'quarterly'")
@@ -28,41 +88,57 @@ def fetch_quarterly_data(ticker, time_dict, period="quarterly") -> pd.DataFrame:
         3: ("07-01", "10-01"),  # Q3
         4: ("10-01", "01-01"),  # Q4 (rolls into year + 1)
     }
-    interval = "1h"
-    data_frames = []
+
+    data_frames: list[pd.DataFrame] = []
+    failed_chunks: list[tuple[int, int, str]] = []
 
     for year, timeframes in time_dict.items():
+        year_int = int(year)
         for t in timeframes:
+            if isinstance(t, bool) or t not in all_period:
+                raise ValueError(
+                    f"Invalid quarter {t!r} for year {year_int}; expected one of 1, 2, 3, 4."
+                )
             start, end = all_period[t]
-            end_year = int(year) + 1 if t == 4 else int(year)
+            end_year = year_int + 1 if t == 4 else year_int
             try:
-                new = yf.download(
-                    tickers=ticker,
-                    start=f"{year}-{start}",
+                new = _download_chunk(
+                    ticker=ticker,
+                    start=f"{year_int}-{start}",
                     end=f"{end_year}-{end}",
                     interval=interval,
-                    multi_level_index=False,
-                    auto_adjust=True,
-                    progress=False,
                 )
-                if not new.empty:
-                    data_frames.append(new)
-            except Exception as e:
-                logger.error(
-                    f"Failed to fetch data for {year} Q{t}: {type(e).__name__}"
-                )
+            except _DOWNLOAD_ERRORS as exc:
+                err_name = type(exc).__name__
+                logger.error(f"Failed to fetch data for {year_int} Q{t}: {err_name}")
+                failed_chunks.append((year_int, t, err_name))
                 continue
 
+            if new is not None and not new.empty:
+                chunk = new.copy()
+                if isinstance(chunk.columns, pd.MultiIndex):
+                    chunk.columns = chunk.columns.get_level_values(0)
+                chunk = normalise_utc_index(chunk)
+                data_frames.append(chunk)
+
+    if failed_chunks:
+        warnings.warn(
+            f"Partial chunk failure while fetching {ticker}: {len(failed_chunks)} "
+            f"quarter(s) failed ({failed_chunks}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     if not data_frames:
-        return pd.DataFrame()
+        empty = pd.DataFrame()
+        empty.attrs["failed_chunks"] = failed_chunks
+        return empty
 
     data = pd.concat(data_frames)
     if data.empty:
+        data.attrs["failed_chunks"] = failed_chunks
         return data
 
     data = data[~data.index.duplicated(keep="first")].sort_index()
-    if data.index.tz is None:
-        data.index = data.index.tz_localize("UTC")
-    else:
-        data.index = data.index.tz_convert("UTC")
+    data.attrs["failed_chunks"] = failed_chunks
     return data

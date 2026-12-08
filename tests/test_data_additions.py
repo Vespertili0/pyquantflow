@@ -206,13 +206,13 @@ class TestDataAdditions(unittest.TestCase):
 
         # Trend Scanning: preserves sample count len(out) == len(X)
         ts_trans = TrendScanningTransformer(windows=[10])
-        res_ts = ts_trans.fit_transform(series)
+        res_ts = ts_trans.fit(series).transform(series)
         self.assertIsInstance(res_ts, pd.DataFrame)
         self.assertIn("t_value", res_ts.columns)
         self.assertEqual(len(res_ts), len(series))
 
         # Multi-column 2D contract
-        res_ts_df = ts_trans.fit_transform(df[["Open", "Close"]])
+        res_ts_df = ts_trans.fit(df[["Open", "Close"]]).transform(df[["Open", "Close"]])
         self.assertIsInstance(res_ts_df, pd.DataFrame)
         self.assertEqual(len(res_ts_df), len(df))
 
@@ -224,7 +224,7 @@ class TestDataAdditions(unittest.TestCase):
 
         # Triple Barrier
         tb_trans = TripleBarrierLabeler(price_col="Close", vertical_barrier_steps=5)
-        res_tb = tb_trans.fit_transform(df)
+        res_tb = tb_trans.fit(df).transform(df)
         self.assertIsInstance(res_tb, pd.DataFrame)
         self.assertEqual(len(res_tb), len(df))
 
@@ -263,13 +263,15 @@ class TestDataAdditions(unittest.TestCase):
     @patch("pyquantflow.data.quarterly_pull.yf.download")
     def test_fetch_quarterly_data_exception(self, mock_download):
         """Test fetch_quarterly_data handles yfinance exceptions correctly."""
-        mock_download.side_effect = Exception("Mocked download error")
+        mock_download.side_effect = RuntimeError("Mocked download error")
         ticker = "AAPL"
         time_dict = {2023: [1]}
-        # Should catch the exception, log it, and return an empty DataFrame (since loop breaks)
-        result = fetch_quarterly_data(ticker, time_dict, period="quarterly")
+        # Should catch the exception, emit a RuntimeWarning, record failed_chunks, and return empty DataFrame
+        with self.assertWarns(RuntimeWarning):
+            result = fetch_quarterly_data(ticker, time_dict, period="quarterly")
         self.assertIsInstance(result, pd.DataFrame)
         self.assertTrue(result.empty)
+        self.assertEqual(result.attrs["failed_chunks"], [(2023, 1, "RuntimeError")])
 
 
 if __name__ == "__main__":

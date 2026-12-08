@@ -10,23 +10,35 @@ def _get_y_x(
     series: pd.Series, model: str, lags: int | list, add_const: bool
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Prepares the X and y datasets for SADF generation.
-    (Kept largely in Pandas as this is a one-time setup step).
+    Prepare the ``X`` and ``y`` design matrices for SADF estimation.
+
+    Preserves interior ``NaN`` gap semantics (never stitching across missing bars
+    before computing differences or lags), honours ``add_const`` across all models,
+    and validates strict positivity before logarithmic transformations.
     """
-    series = pd.DataFrame(series)
-    series_diff = series.diff().dropna()
-    x = _lag_df(series_diff, lags).dropna()
-    x["y_lagged"] = series.shift(1).loc[x.index]  # add y_(t-1) column
-    y = series_diff.loc[x.index]
+    series_df = pd.DataFrame(series)
+    series_diff = series_df.diff()
+    x = _lag_df(series_diff, lags)
+    x["y_lagged"] = series_df.shift(1)
+    y = series_diff.copy()
+
+    # Drop any row with missing or non-finite response, lagged level, or lagged
+    # differences without stitching across interior gaps.
+    valid_mask = np.isfinite(y.to_numpy(dtype=np.float64)).all(axis=1) & np.isfinite(
+        x.to_numpy(dtype=np.float64)
+    ).all(axis=1)
+    x = x.loc[valid_mask].copy()
+    y = y.loc[valid_mask].copy()
 
     if add_const:
-        x["const"] = 1
+        x["const"] = 1.0
 
-    # Add trend columns based on model type
     n_samples = x.shape[0]
     trend = np.arange(1, n_samples + 1, dtype=np.float64) / max(n_samples, 1)
 
-    if model == "linear":
+    if model == "no_trend":
+        beta_column = "y_lagged"
+    elif model == "linear":
         x["trend"] = trend
         beta_column = "y_lagged"
     elif model == "quadratic":
@@ -34,36 +46,39 @@ def _get_y_x(
         x["quad_trend"] = trend**2
         beta_column = "y_lagged"
     elif model == "sm_poly_1":
-        y = series.loc[y.index]
+        y = series_df.loc[y.index].copy()
         x = pd.DataFrame(index=y.index)
-        x["const"] = 1
+        if add_const:
+            x["const"] = 1.0
         x["trend"] = trend
         x["quad_trend"] = trend**2
         beta_column = "quad_trend"
-    elif model == "sm_poly_2":
-        y = np.log(series.loc[y.index])
+    elif model in ("sm_poly_2", "sm_exp", "sm_power"):
+        raw_y = series_df.loc[y.index]
+        if (raw_y.to_numpy(dtype=np.float64) <= 0.0).any():
+            raise ValueError(
+                f"Model '{model}' requires strictly positive series values for logarithmic transformation."
+            )
+        y = np.log(raw_y)
         x = pd.DataFrame(index=y.index)
-        x["const"] = 1
-        x["trend"] = trend
-        x["quad_trend"] = trend**2
-        beta_column = "quad_trend"
-    elif model == "sm_exp":
-        y = np.log(series.loc[y.index])
-        x = pd.DataFrame(index=y.index)
-        x["const"] = 1
-        x["trend"] = trend
-        beta_column = "trend"
-    elif model == "sm_power":
-        y = np.log(series.loc[y.index])
-        x = pd.DataFrame(index=y.index)
-        x["const"] = 1
-        t_vec = np.arange(1, n_samples + 1, dtype=np.float64)
-        x["log_trend"] = np.log(t_vec)
-        beta_column = "log_trend"
+        if add_const:
+            x["const"] = 1.0
+        if model == "sm_poly_2":
+            x["trend"] = trend
+            x["quad_trend"] = trend**2
+            beta_column = "quad_trend"
+        elif model == "sm_exp":
+            x["trend"] = trend
+            beta_column = "trend"
+        else:  # sm_power
+            # Preserve verified sound t_vec starting at 1 (non-zero log_trend)
+            t_vec = np.arange(1, n_samples + 1, dtype=np.float64)
+            x["log_trend"] = np.log(t_vec)
+            beta_column = "log_trend"
     else:
         raise ValueError(f"Unknown model: {model}")
 
-    # Move beta_column to the front (index 0) so JAX knows which coeff to pick
+    # Move beta_column to index 0 so the JAX kernel selects the target coefficient
     columns = list(x.columns)
     if beta_column in columns:
         columns.insert(0, columns.pop(columns.index(beta_column)))
@@ -73,11 +88,17 @@ def _get_y_x(
 
 
 def _lag_df(df: pd.DataFrame, lags: int | list[int]) -> pd.DataFrame:
-    """Apply Lags to DataFrame"""
+    """Apply lags to a DataFrame without dropping intermediate NaNs."""
     if isinstance(lags, int):
+        if lags < 0:
+            raise ValueError(f"'lags' must be non-negative, got {lags}.")
         lags = list(range(1, lags + 1))
     else:
         lags = [int(lag) for lag in lags]
+        if any(lag < 1 for lag in lags):
+            raise ValueError(
+                f"Explicit lag orders must be strictly positive (>= 1), got {lags}."
+            )
 
     lagged_dfs = []
     for lag in lags:
@@ -96,81 +117,48 @@ def _solve_ols_moment_stats(
     xx_window: jnp.ndarray, xy_window: jnp.ndarray, yy_window: jnp.ndarray, n_obs: int
 ) -> float:
     """
-    Solves OLS using precomputed moments matrices (X'X, X'y, y'y).
-    Returns the t-statistic for the first coefficient (index 0).
+    Solve OLS from precomputed moment matrices ``(X'X, X'y, y'y)`` and return
+    the t-statistic for the first coefficient (index 0).
 
-    Math:
-        beta = (X'X)^-1 X'y
-        error = y - X*beta
-        SSE = e'e = y'y - 2*beta'X'y + beta'(X'X)beta
-        var(beta) = (SSE / (n - k)) * (X'X)^-1
+    Returns ``NaN`` whenever degrees of freedom ``n_obs - k <= 0`` or the
+    estimated standard error is degenerate.
     """
     k = xx_window.shape[0]
 
-    # Solve for Beta: (X'X) * Beta = X'y
-    # Using solve is numerically more stable than inv(xx) @ xy
-    # JAX linalg functions will naturally propagate NaNs if the matrix is singular,
-    # so no try/except block is needed (or effective) inside JIT.
     beta = jnp.linalg.solve(xx_window, xy_window)
-
-    # We need the inverse of XX for the variance calculation
     xx_inv = jnp.linalg.inv(xx_window)
 
-    # Calculate Sum of Squared Errors (SSE)
-    # SSE = y'y - 2*beta'X'y + beta'X'X*beta
-    # Note: xy_window is (k, 1), beta is (k, 1)
     term_1 = yy_window
-    term_2 = 2 * (beta.T @ xy_window)
+    term_2 = 2.0 * (beta.T @ xy_window)
     term_3 = beta.T @ (xx_window @ beta)
-
     sse = jnp.maximum(term_1 - term_2 + term_3, 0.0)
 
-    # Degrees of freedom: n - k
-    # We use jnp.maximum to avoid division by zero or negative dof
-    dof = jnp.maximum(n_obs - k, 1.0)
+    dof = n_obs - k
+    valid_dof = dof > 0
+    safe_dof = jnp.where(valid_dof, dof, 1.0)
+    mse = sse / safe_dof
 
-    mse = sse / dof
-
-    # Variance of Beta
-    # var(beta) = MSE * diag((X'X)^-1)
     beta_var = mse * jnp.diag(xx_inv).reshape(-1, 1)
-
-    # t-stat = beta / sqrt(var(beta))
-    # We are interested in index 0 (the moved beta_column)
     b_mean = beta[0, 0]
-    b_std = jnp.sqrt(beta_var[0, 0])
+    b_std = jnp.sqrt(jnp.maximum(beta_var[0, 0], 0.0))
 
-    # Avoid division by zero
-    t_stat = jnp.where(b_std > 1e-8, b_mean / b_std, jnp.nan)
-
+    t_stat = jnp.where(valid_dof & (b_std > 1e-8), b_mean / b_std, jnp.nan)
     return t_stat
 
 
-# Added 'phi' to static_argnames so it is treated as a float, not a Tracer
 @functools.partial(jax.jit, static_argnames=["min_length", "phi", "use_abs_penalty"])
 def _run_sadf_kernel(
     X: jnp.ndarray, y: jnp.ndarray, min_length: int, phi: float, use_abs_penalty: bool
 ) -> jnp.ndarray:
     """
-    Core JAX kernel for SADF.
-    Uses Prefix Sums (CumSum) to perform OLS in constant time per window.
+    Core JAX kernel for SADF using prefix-sum cumulative moments.
     """
     n_samples, n_features = X.shape
 
-    # 1. Precompute Moments via Cumulative Sums
-    # Pad with 0 at the beginning to handle subtraction easily
-    # XX_t = sum(x_i * x_i^T) from 0 to t
-
-    # Outer product for every row: (N, K, K)
     xx_moments = jax.vmap(lambda x_row: jnp.outer(x_row, x_row))(X)
-    # Cross product for every row: (N, K, 1)
     xy_moments = jax.vmap(lambda x_row, y_row: jnp.outer(x_row, y_row))(X, y)
-    # Squared y for every row: (N, 1, 1)
     yy_moments = y.reshape(-1, 1, 1) ** 2
 
-    # Prefix sums (Cumulative Moments)
-    # Shape becomes (N+1, ...), index i represents sum up to i (exclusive of i in standard python slice, but here represents inclusive of i-1)
-    # We simply pad with zero at index 0.
     xx_cum = jnp.concatenate(
         [jnp.zeros((1, n_features, n_features)), jnp.cumsum(xx_moments, axis=0)], axis=0
     )
@@ -181,26 +169,9 @@ def _run_sadf_kernel(
         [jnp.zeros((1, 1, 1)), jnp.cumsum(yy_moments, axis=0)], axis=0
     )
 
-    # 2. Define the Scanning Function (Iterates over Time t)
     def scan_body(carry, t):
-        # We are at time index `t`. (Note: t is 0-indexed relative to original data)
-        # However, because of CumSum padding, `cum` array index `t+1` corresponds to data up to `t`.
-        # The window ends at `t` (inclusive).
-
         end_idx_cum = t + 1
-
-        # Identify valid start points.
-        # Window length must be >= min_length.
-        # Length = (t - start + 1) >= min_length  => start <= t + 1 - min_length
-        # So valid starts are 0, 1, ..., t + 1 - min_length - 1
-
-        # We need to map over ALL possible starts up to N to keep shapes static for JIT.
-        # We will mask out invalid results later.
         all_starts = jnp.arange(n_samples)
-
-        # Calculate Moments for window [start : end]
-        # Moment[start:end] = CumSum[end] - CumSum[start]
-        # In cum arrays: index `end_idx_cum` is sum(0..t). Index `start` is sum(0..start-1).
 
         xx_windows = xx_cum[end_idx_cum] - xx_cum[all_starts]
         xy_windows = xy_cum[end_idx_cum] - xy_cum[all_starts]
@@ -208,42 +179,26 @@ def _run_sadf_kernel(
 
         lengths = (t + 1) - all_starts
 
-        # Vectorized OLS solver over all start points
-        # vmap over xx, xy, yy, lengths
         t_stats = jax.vmap(_solve_ols_moment_stats)(
             xx_windows, xy_windows, yy_windows, lengths
         )
 
-        # Apply penalties and masking
-        # 1. Mask invalid starts (where length < min_length or start > t)
         valid_mask = (lengths >= min_length) & (lengths > 0)
-
-        # 2. Apply Phi penalty if needed
-        # penalty = length ^ phi
-        # If use_abs_penalty (SMT logic), take abs of t_stat
-
         stats_processed = jnp.where(use_abs_penalty, jnp.abs(t_stats), t_stats)
 
-        # Since phi is now a static arg, this python conditional works during trace
         if phi > 0.0:
-            penalty = lengths**phi
+            penalty = jnp.maximum(lengths, 1) ** phi
             stats_processed = stats_processed / penalty
 
-        # Filter invalid windows or NaNs
-        # Set invalid or NaN stats to -inf so they don't poison the max
         stats_masked = jnp.where(
             valid_mask & ~jnp.isnan(stats_processed), stats_processed, -jnp.inf
         )
 
-        # Take the Supremum (Max) over all valid start points for this t
         bsadf_t = jnp.max(stats_masked)
-
-        # If all masked (e.g. t < min_length), return NaN
         bsadf_t = jnp.where(jnp.isneginf(bsadf_t), jnp.nan, bsadf_t)
 
         return carry, bsadf_t
 
-    # 3. Run Scan over t
     time_indices = jnp.arange(n_samples)
     _, sadf_series_values = jax.lax.scan(scan_body, None, time_indices)
 
@@ -257,52 +212,86 @@ def get_sadf_jax(
     min_length: int,
     add_const: bool = True,
     phi: float = 0,
-    verbose: bool = True,  # verbose argument kept for compatibility, unused in JAX
+    verbose: bool = True,  # Kept for API compatibility; unused in JAX
 ) -> pd.Series:
     """
-    JAX-Accelerated implementation of Supremum Augmented Dickey-Fuller (SADF).
-
-    This function utilizes JAX for GPU/TPU acceleration and vectorized
-    linear algebra operations. It transforms the nested loop OLS structure
-    into a prefix-sum (cumulative moment) calculation, reducing algorithmic
-    complexity and enabling massive parallelism.
+    JAX-accelerated Supremum Augmented Dickey-Fuller (SADF) estimator.
 
     Parameters
     ----------
     series : pd.Series
-        Series for which SADF statistics are generated.
+        Input series for which SADF statistics are generated.
     model : str
-        Either 'linear', 'quadratic', 'sm_poly_1', 'sm_poly_2', 'sm_exp', 'sm_power'.
+        One of ``'no_trend'``, ``'linear'``, ``'quadratic'``, ``'sm_poly_1'``,
+        ``'sm_poly_2'``, ``'sm_exp'``, ``'sm_power'``.
     lags : int or list
-        Either number of lags to use or array of specified lags.
+        Number of lags or explicit list of lag orders.
     min_length : int
-        Minimum number of observations needed for estimation.
-    add_const : bool
-        Flag to add constant.
-    phi : float
-        Coefficient to penalize large sample lengths when computing SMT, in [0, 1].
-    verbose : bool
-        Kept for API compatibility; JAX compilation logs may appear.
+        Minimum number of observations required for estimation (must exceed
+        the number of regressors ``k``).
+    add_const : bool, default True
+        Whether to include an intercept term.
+    phi : float, default 0
+        Penalty exponent for sub-martingale test sample lengths, in ``[0, 1]``.
+    verbose : bool, default True
+        Kept for API compatibility.
 
     Returns
     -------
     pd.Series
-        SADF statistics indexed by the original series index (aligned to end points).
+        SADF statistics aligned to the valid end timestamps, or an all-``NaN``
+        Series aligned to ``series.index`` when insufficient observations exist.
     """
     _ = verbose
 
-    # 1. Prepare Data (Pandas/Numpy)
-    X_df, y_df = _get_y_x(series, model, lags, add_const)
+    if min_length <= 0:
+        raise ValueError(f"'min_length' must be positive, got {min_length}.")
+    if not np.isfinite(phi) or phi < 0.0:
+        raise ValueError(f"'phi' must be finite and non-negative, got {phi}.")
 
-    # 2. Determine specific logic flags
-    # Original logic: if model[:2] == "sm", we use abs(adf) / length^phi
+    X_df, y_df = _get_y_x(series, model, lags, add_const)
+    n_regressors = X_df.shape[1]
+
+    if min_length <= n_regressors:
+        raise ValueError(
+            f"'min_length' ({min_length}) must be strictly greater than the number of "
+            f"regressors ({n_regressors}) to preserve positive degrees of freedom."
+        )
+
+    if len(X_df) < min_length:
+        return pd.Series(np.nan, index=series.index, dtype=np.float64)
+
+    # Centre and scale non-constant regressors and response to eliminate
+    # catastrophic cancellation in prefix-sum moments while preserving exact t-stats.
+    X_np = X_df.to_numpy(dtype=np.float64, copy=True)
+    y_np = y_df.to_numpy(dtype=np.float64, copy=True).reshape(-1, 1)
+    has_const = "const" in X_df.columns
+
+    for j, col_name in enumerate(X_df.columns):
+        if col_name == "const":
+            continue
+        if has_const:
+            X_np[:, j] -= np.mean(X_np[:, j])
+            scale = float(np.std(X_np[:, j]))
+        else:
+            scale = float(np.sqrt(np.mean(X_np[:, j] ** 2)))
+        if scale > 1e-12:
+            X_np[:, j] /= scale
+
+    if has_const:
+        y_np -= np.mean(y_np)
+        y_scale = float(np.std(y_np))
+    else:
+        y_scale = float(np.sqrt(np.mean(y_np**2)))
+    if y_scale > 1e-12:
+        y_np /= y_scale
+
     use_abs_penalty = model.startswith("sm")
 
-    # 3. Convert to JAX Arrays & Run Kernel inside a local float64 context
-    # (avoids mutating global jax_enable_x64 state for unrelated callers)
+    # Run JAX kernel inside a local float64 context (no global x64 mutation)
     with jax.enable_x64():
-        X_jax = jnp.array(X_df.values, dtype=jnp.float64)
-        y_jax = jnp.array(y_df.values.reshape(-1, 1), dtype=jnp.float64)
+        X_jax = jnp.array(X_np, dtype=jnp.float64)
+        y_jax = jnp.array(y_np, dtype=jnp.float64)
         sadf_values = _run_sadf_kernel(
             X_jax,
             y_jax,
@@ -312,15 +301,6 @@ def get_sadf_jax(
         )
         sadf_np = np.array(sadf_values, dtype=np.float64)
 
-    # 4. Convert back to Pandas
-    # The JAX output aligns with the X rows.
-    # We should slice the output to match the valid range if necessary,
-    # but the original code returns a series indexed by molecule.
-    # The JAX kernel computes for all t. Indices < min_length will be NaN.
-
     sadf_series = pd.Series(sadf_np, index=y_df.index)
-
-    # Filter to valid min_length start (compatible with original behavior)
-    sadf_series = sadf_series.iloc[min_length:]
-
-    return sadf_series
+    # First valid window of length == min_length terminates at index min_length - 1
+    return sadf_series.iloc[min_length - 1 :]
