@@ -63,12 +63,25 @@ def _prepare_temporal_arrays(
     Normalise observation timestamps ``t0`` and optional horizon timestamps ``t1``
     to UTC-aligned numpy ``datetime64`` arrays with a common unit.
 
+    When ``t1 is None`` and ``X`` uses a non-boolean integer ordinal index
+    (e.g., ``RangeIndex``), returns ordinal coordinates directly without
+    epoch-nanosecond coercion. Supplying ``t1`` with an integer index continues
+    to raise ``TypeError``.
+
     Returns ``(times_arr, unique_times, t1_arr, effective_t1_arr)``.
     For observations where ``t1`` is ``NaT``, ``effective_t1_arr`` falls back to
     ``t0`` so that any ``NaT``-horizon training sample whose ``t0`` lies within
     ``[test_min, effective_test_max]`` is strictly purged.
     """
     raw_times = _extract_times_index(X, datetime_level)
+    is_integer_ordinal = pd.api.types.is_integer_dtype(
+        raw_times.dtype
+    ) and not pd.api.types.is_bool_dtype(raw_times.dtype)
+    if is_integer_ordinal and t1 is None:
+        times_arr = raw_times.to_numpy()
+        unique_times = np.sort(np.unique(times_arr))
+        return times_arr, unique_times, None, None
+
     times_arr = normalise_utc_timestamps(raw_times).dt.tz_convert(None).to_numpy()
 
     if t1 is not None:
@@ -174,7 +187,8 @@ class PurgedKFoldCV(BaseCrossValidator):
         ----------
         X : pd.DataFrame
             Training data containing the features. The index must either be
-            a datetime-like index or a MultiIndex with a datetime level.
+            a datetime-like index, a MultiIndex with a datetime level, or an
+            integer ordinal index (e.g., ``RangeIndex``) when ``t1`` is None.
         y : pd.Series or np.ndarray, optional
             The target variable for supervised learning problems.
         groups : np.ndarray, optional
@@ -320,8 +334,9 @@ class CombinatorialPurgedKFold(BaseCrossValidator):
         Parameters
         ----------
         X : pd.DataFrame
-            Feature matrix with a datetime index or MultiIndex containing
-            ``datetime_level``.
+            Feature matrix with a datetime index, a MultiIndex containing
+            ``datetime_level``, or an integer ordinal index (e.g.,
+            ``RangeIndex``) when ``t1`` is None.
         y : pd.Series or np.ndarray, optional
             Target variable (unused; maintained for scikit-learn compatibility).
         groups : np.ndarray, optional

@@ -145,7 +145,7 @@ class TrendScanningTransformer(BaseEstimator):
         """
         windows = self._resolve_windows()
         if isinstance(X, (pd.DataFrame, pd.Series)):
-            if isinstance(X.index, pd.MultiIndex) and X.index.is_unique:
+            if isinstance(X.index, pd.MultiIndex):
                 return apply_by_ticker(
                     X, lambda sub: self._transform_frame_or_series(sub, windows)
                 ).reindex(X.index)
@@ -275,8 +275,10 @@ class TripleBarrierLabeler(BaseEstimator):
         else:
             vol_series = volatility
 
-        sl_col = np.maximum(prices - prices * vol_series * self.sl, 1e-8)
-        tp_col = prices + prices * vol_series * self.pt
+        # Geometric (log-normal) barriers ensure SL remains strictly positive
+        # even under extreme volatility where sl * vol_series >= 1.0.
+        sl_col = prices * np.exp(-vol_series * self.sl)
+        tp_col = prices * np.exp(vol_series * self.pt)
 
         return triple_barrier_labels(
             prices=prices,

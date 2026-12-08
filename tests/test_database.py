@@ -802,5 +802,219 @@ def test_tmp_path_sqlite_persistence_oracle_f(tmp_path, oracle_f_split_seam):
         )
 
 
+@pytest.mark.offline
+def test_split_refresh_aborts_on_partial_quarterly_failed_chunks(oracle_f_split_seam):
+    """
+    For interval='1h', if fetch_quarterly_data returns partial surviving quarters
+    with non-empty attrs['failed_chunks'], _refresh_full_history_atomic must abort
+    and preserve all existing stored history rather than overwriting with a subset.
+    """
+    partial_df = oracle_f_split_seam.expected_adjusted.iloc[:1].copy()
+    partial_df.attrs["failed_chunks"] = [(2023, 2, "RuntimeError")]
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.fetch_quarterly_data") as mock_q,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_q.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("PARTIAL1H.AX", start_date="2023-01-02", interval="1h")
+
+        mock_yf.return_value = oracle_f_split_seam.post_split_overlap.copy()
+        mock_q.return_value = partial_df
+        db.update_ticker("PARTIAL1H.AX")
+
+        stored = db.get_data("PARTIAL1H.AX")
+        assert len(stored) == 3
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.pre_split["Close"].to_numpy(),
+        )
+
+
+@pytest.mark.offline
+def test_split_refresh_1h_clips_bars_prior_to_first_ts():
+    """
+    For 1h tickers initially ingested with a mid-quarter start_date, a split-triggered
+    full-history refresh must pass clip_to_start=True so earlier quarter bars prior to
+    first_ts are not silently backfilled.
+    """
+    dates_init = pd.DatetimeIndex(
+        [
+            "2023-08-14 23:00:00+00:00",
+            "2023-08-15 00:00:00+00:00",
+            "2023-08-16 00:00:00+00:00",
+        ]
+    )
+    df_init = pd.DataFrame(
+        {
+            "Open": [200.0, 202.0, 204.0],
+            "High": [201.0, 203.0, 205.0],
+            "Low": [199.0, 201.0, 203.0],
+            "Close": [200.0, 202.0, 204.0],
+            "Volume": [1000.0, 1000.0, 1000.0],
+        },
+        index=dates_init,
+    )
+    dates_overlap = pd.DatetimeIndex(
+        ["2023-08-16 00:00:00+00:00", "2023-08-17 00:00:00+00:00"]
+    )
+    df_overlap = pd.DataFrame(
+        {
+            "Open": [102.0, 103.0],
+            "High": [103.0, 104.0],
+            "Low": [101.0, 102.0],
+            "Close": [102.0, 103.0],
+            "Volume": [2000.0, 2000.0],
+        },
+        index=dates_overlap,
+    )
+    dates_full = pd.DatetimeIndex(
+        [
+            "2023-07-10 00:00:00+00:00",  # earlier Q3 bar prior to 2023-08-15
+            "2023-08-15 00:00:00+00:00",
+            "2023-08-16 00:00:00+00:00",
+            "2023-08-17 00:00:00+00:00",
+        ]
+    )
+    df_full = pd.DataFrame(
+        {
+            "Open": [99.0, 101.0, 102.0, 103.0],
+            "High": [100.0, 102.0, 103.0, 104.0],
+            "Low": [98.0, 100.0, 101.0, 102.0],
+            "Close": [99.0, 101.0, 102.0, 103.0],
+            "Volume": [2000.0, 2000.0, 2000.0, 2000.0],
+        },
+        index=dates_full,
+    )
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.fetch_quarterly_data") as mock_q,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_q.return_value = df_init
+        db.add_ticker("CLIP1H.AX", start_date="2023-08-15", interval="1h")
+
+        mock_yf.return_value = df_overlap
+        mock_q.return_value = df_full
+        db.update_ticker("CLIP1H.AX")
+
+        stored = db.get_data("CLIP1H.AX")
+        assert len(stored) == 3
+        assert stored.index.min() >= pd.Timestamp("2023-08-15 00:00:00+00:00")
+
+
+@pytest.mark.offline
+def test_malformed_upstream_ohlcv_handled_safely_without_uncaught_error():
+    """
+    Malformed upstream responses missing OHLCV columns (KeyError) or with
+    unparseable timestamps (ValueError) must be caught and logged safely in
+    both add_ticker and update_ticker.
+    """
+    dates = pd.date_range("2023-01-01", periods=2, freq="1D", tz="UTC")
+    df_valid = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0],
+            "High": [11.0, 12.0],
+            "Low": [9.0, 10.0],
+            "Close": [10.5, 11.5],
+            "Volume": [100.0, 200.0],
+        },
+        index=dates,
+    )
+    df_missing_col = pd.DataFrame({"Open": [10.0], "Close": [10.5]}, index=dates[:1])
+    df_bad_ts = pd.DataFrame(
+        {
+            "Open": [10.0],
+            "High": [11.0],
+            "Low": [9.0],
+            "Close": [10.5],
+            "Volume": [100.0],
+        },
+        index=pd.Index(["not-a-timestamp"]),
+    )
+
+    with DatabaseManager(":memory:") as db:
+        with patch("pyquantflow.data.database.yf.download", return_value=df_missing_col):
+            db.add_ticker("BADCOL.AX", start_date="2023-01-01", interval="1d")
+        assert db.get_data("BADCOL.AX").empty
+
+        with patch("pyquantflow.data.database.yf.download", return_value=df_bad_ts):
+            db.add_ticker("BADTS.AX", start_date="2023-01-01", interval="1d")
+        assert db.get_data("BADTS.AX").empty
+
+        with patch("pyquantflow.data.database.yf.download", return_value=df_valid):
+            db.add_ticker("GOOD.AX", start_date="2023-01-01", interval="1d")
+
+        with patch("pyquantflow.data.database.yf.download", return_value=df_missing_col):
+            db.update_ticker("GOOD.AX")
+        with patch("pyquantflow.data.database.yf.download", return_value=df_bad_ts):
+            db.update_ticker("GOOD.AX")
+        assert len(db.get_data("GOOD.AX")) == 2
+
+
+@pytest.mark.offline
+def test_has_corporate_action_drift_chunks_large_overlap_over_1000_bars():
+    """
+    _has_corporate_action_drift must chunk IN (...) lookups in batches of 900
+    so overlapping spans > 999 bars do not raise sqlite3.OperationalError.
+    """
+    n_bars = 1050
+    dates = pd.date_range("2023-01-01", periods=n_bars, freq="1h", tz="UTC")
+    df_seed = pd.DataFrame(
+        {
+            "Open": np.full(n_bars, 100.0),
+            "High": np.full(n_bars, 101.0),
+            "Low": np.full(n_bars, 99.0),
+            "Close": np.full(n_bars, 100.0),
+            "Volume": np.full(n_bars, 1000.0),
+        },
+        index=dates,
+    )
+    df_overlap = df_seed.copy()
+    df_overlap.iloc[-1, df_overlap.columns.get_loc("Close")] = 50.0  # 2:1 split drift
+
+    with DatabaseManager(":memory:") as db:
+        cursor = db.conn.cursor()
+        cursor.execute(db._SQL_INSERT_TICKER, ("CHUNK.AX", "1h", "2023-01-01"))
+        ticker_id = cursor.lastrowid
+        db._insert_price_data(ticker_id, df_seed)
+        db.conn.commit()
+
+        assert db._has_corporate_action_drift("CHUNK.AX", ticker_id, df_overlap) is True
+
+
+@pytest.mark.offline
+def test_split_refresh_commit_false_stays_uncommitted_for_rollback(oracle_f_split_seam):
+    """
+    Calling update_ticker(..., commit=False) on a split seam must open an outer
+    transaction before SAVEPOINT split_refresh so RELEASE SAVEPOINT does not
+    commit prematurely and self.conn.rollback() restores pre-split history.
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("ROLLBACK.AX", start_date="2023-01-02", interval="1d", commit=True)
+        assert not db.conn.in_transaction
+
+        mock_yf.side_effect = [
+            oracle_f_split_seam.post_split_overlap.copy(),
+            oracle_f_split_seam.expected_adjusted.copy(),
+        ]
+        db.update_ticker("ROLLBACK.AX", commit=False)
+        assert db.conn.in_transaction
+
+        db.conn.rollback()
+        stored = db.get_data("ROLLBACK.AX")
+        assert len(stored) == 3
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.pre_split["Close"].to_numpy(),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

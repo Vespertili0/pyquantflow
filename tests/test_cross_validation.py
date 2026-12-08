@@ -908,5 +908,55 @@ class TestCrossValidationHypothesisInvariants:
             list(PurgedKFoldCV(n_splits=2, t1=t1).split(df))
 
 
+class TestIntegerOrdinalIndexSupport:
+    """Verify RangeIndex/integer ordinal support when t1 is None and TypeError otherwise."""
+
+    def test_purged_kfold_and_cpcv_support_range_index_when_t1_is_none(self):
+        X = pd.DataFrame({"f1": np.arange(20, dtype=float)})  # RangeIndex(0..19)
+
+        pkf = PurgedKFoldCV(n_splits=4, t1=None, embargo_pct=0.05)
+        pkf_splits = list(pkf.split(X))
+        assert len(pkf_splits) == 4
+        all_test: list[int] = []
+        for tr, te in pkf_splits:
+            assert set(tr).isdisjoint(set(te))
+            all_test.extend(te.tolist())
+            # embargo = math.ceil(20 * 0.05) = 1 bar immediately after te
+            if te[-1] + 1 < len(X):
+                assert (te[-1] + 1) not in set(tr)
+        assert sorted(all_test) == list(range(20))
+
+        cpcv = CombinatorialPurgedKFold(
+            n_splits=4, n_test_splits=2, t1=None, purge_limit=1, embargo_limit=1
+        )
+        cp_splits = list(cpcv.split(X))
+        assert len(cp_splits) == comb(4, 2)
+        for tr, te in cp_splits:
+            assert set(tr).isdisjoint(set(te))
+            assert len(te) > 0
+
+    def test_integer_index_with_t1_still_raises_type_error(self):
+        X = pd.DataFrame({"f1": np.arange(12, dtype=float)})
+        t1 = pd.Series(pd.date_range("2023-01-01", periods=12, freq="D", tz="UTC"))
+        with pytest.raises(TypeError, match="datetime-like"):
+            list(PurgedKFoldCV(n_splits=3, t1=t1).split(X))
+        with pytest.raises(TypeError, match="datetime-like"):
+            list(CombinatorialPurgedKFold(n_splits=3, n_test_splits=1, t1=t1).split(X))
+
+    @pytest.mark.parametrize(
+        "bad_index",
+        [
+            pd.Index([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
+            pd.Index([True, False, True, False, True, False]),
+        ],
+    )
+    def test_float_and_bool_indices_still_rejected(self, bad_index):
+        X = pd.DataFrame({"f1": np.arange(len(bad_index), dtype=float)}, index=bad_index)
+        with pytest.raises(TypeError, match="datetime-like"):
+            list(PurgedKFoldCV(n_splits=2, t1=None).split(X))
+        with pytest.raises(TypeError, match="datetime-like"):
+            list(CombinatorialPurgedKFold(n_splits=2, n_test_splits=1, t1=None).split(X))
+
+
 if __name__ == "__main__":
     unittest.main()

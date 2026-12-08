@@ -201,3 +201,76 @@ class TestForwardLookingLabellersAntiLeakage:
         out = ts.transform(df[["f1", "Close"]])
         assert len(out) == len(df)
         assert out.index.equals(df.index)
+
+    def test_trend_scanning_transformer_rejects_duplicate_multiindex(self):
+        """Duplicate MultiIndex keys must fail fast via apply_by_ticker instead of bleeding across tickers."""
+        dates = pd.date_range("2023-01-01", periods=10, freq="1D", tz="UTC")
+        dup_dates = dates.insert(2, dates[2])
+        midx = pd.MultiIndex.from_arrays(
+            [
+                np.concatenate([dup_dates, dates]),
+                ["AAA"] * len(dup_dates) + ["BBB"] * len(dates),
+            ],
+            names=["datetime", "ticker"],
+        )
+        panel = pd.DataFrame(
+            {"Close": np.linspace(100.0, 120.0, len(midx))}, index=midx
+        )
+        ts = TrendScanningTransformer(windows=[3, 5])
+        with pytest.raises(ValueError, match="Duplicate"):
+            ts.transform(panel)
+
+    def test_trend_scanning_transformer_multiindex_isolation(self):
+        """Unique MultiIndex panels must be scanned per ticker with zero cross-ticker t1/t_value bleed."""
+        dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        s_a = pd.Series(np.linspace(100.0, 130.0, 30), index=dates, name="Close")
+        s_b = pd.Series(np.linspace(500.0, 470.0, 30), index=dates, name="Close")
+        midx = pd.MultiIndex.from_arrays(
+            [np.concatenate([dates, dates]), ["AAA"] * 30 + ["BBB"] * 30],
+            names=["datetime", "ticker"],
+        )
+        panel = pd.DataFrame(
+            {"Close": np.concatenate([s_a.to_numpy(), s_b.to_numpy()])}, index=midx
+        )
+
+        ts = TrendScanningTransformer(windows=[3, 5])
+        out_panel = ts.transform(panel)
+        out_a = ts.transform(s_a)
+
+        np.testing.assert_allclose(
+            out_panel.xs("AAA", level="ticker")["t_value"].to_numpy(),
+            out_a["t_value"].to_numpy(),
+            equal_nan=True,
+        )
+        aaa_t1 = out_panel.xs("AAA", level="ticker")["t1"].dropna()
+        assert all(
+            not isinstance(val, tuple) for val in aaa_t1
+        ), "AAA t1 values must not contain cross-ticker MultiIndex tuples."
+
+    def test_triple_barrier_labeler_uses_geometric_barriers_matching_factory(
+        self, oracle_a_extreme_vol
+    ):
+        """TripleBarrierLabeler must use geometric barriers matching TripleBarrierLabelFactory."""
+        from pyquantflow.data.labels.factory import TripleBarrierLabelFactory
+
+        df = oracle_a_extreme_vol.ohlcv[["Close"]].copy()
+        tb = TripleBarrierLabeler(
+            price_col="Close",
+            vertical_barrier_steps=oracle_a_extreme_vol.horizon,
+            pt=oracle_a_extreme_vol.pt_mult,
+            sl=oracle_a_extreme_vol.sl_mult,
+            vol_span=oracle_a_extreme_vol.vol_span,
+        )
+        factory = TripleBarrierLabelFactory(
+            pt_mult=oracle_a_extreme_vol.pt_mult,
+            sl_mult=oracle_a_extreme_vol.sl_mult,
+            horizon=oracle_a_extreme_vol.horizon,
+            vol_span=oracle_a_extreme_vol.vol_span,
+        )
+
+        res_labeler = tb.transform(df)
+        res_factory = factory.generate_labels(df)
+
+        pd.testing.assert_frame_equal(res_labeler, res_factory)
+        valid_rets = res_labeler["tbl_return"].dropna()
+        assert (valid_rets > -1.0).all()

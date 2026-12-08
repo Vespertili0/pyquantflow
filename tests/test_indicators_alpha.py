@@ -560,6 +560,26 @@ class TestWave1BIndicatorContracts:
         if len(valid) > 0:
             assert np.all(valid >= 0.0)
 
+    def test_sadf_jax_no_trend_applies_log_and_validates_positive(self):
+        """
+        SADF_JAX with model='no_trend' must apply np.log() like 'linear'/'quadratic'
+        and reject non-positive price values.
+        """
+        df = oracle_c_short_t200_series(seed=5).iloc[:60]
+        close = df["Close"]
+
+        res_indicator = SADF_JAX(close, model="no_trend", lags=1, min_length=15)
+        res_direct = get_sadf_jax(
+            np.log(close), model="no_trend", lags=1, min_length=15
+        ).reindex(close.index)
+        np.testing.assert_allclose(
+            res_indicator.to_numpy(), res_direct.to_numpy(), equal_nan=True
+        )
+
+        bad_prices = pd.Series(np.linspace(-10.0, 50.0, 60), index=close.index)
+        with pytest.raises(ValueError, match="positive"):
+            SADF_JAX(bad_prices, model="no_trend", lags=1, min_length=15)
+
 
 if __name__ == "__main__":
     unittest.main()

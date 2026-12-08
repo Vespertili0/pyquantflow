@@ -184,8 +184,11 @@ class DatabaseManager:
             time_dict = self._build_quarterly_time_dict(start_ts)
             df = fetch_quarterly_data(ticker, time_dict)
             if clip_to_start and df is not None and not df.empty:
+                failed_chunks = df.attrs.get("failed_chunks")
                 df = normalise_utc_index(df)
                 df = df[df.index >= start_ts]
+                if failed_chunks is not None:
+                    df.attrs["failed_chunks"] = failed_chunks
             return df
 
         return self._download_with_fallback(ticker, interval=interval, start=start_arg)
@@ -282,11 +285,11 @@ class DatabaseManager:
                 start_arg,
                 clip_to_start=(start_date is not None),
             )
+            df = self._sanitise_ohlcv(df)
         except _FETCH_ERRORS as exc:
             logger.error(f"Error fetching data for {ticker}: {type(exc).__name__}")
             return
 
-        df = self._sanitise_ohlcv(df)
         if df.empty:
             logger.warning(f"No valid data found for {ticker}")
             return
@@ -332,16 +335,22 @@ class DatabaseManager:
             return False
 
         overlap_keys = [self._format_utc_iso(ts) for ts in overlap_df.index]
-        placeholders = ",".join(["?"] * len(overlap_keys))
         cursor = self.conn.cursor()
-        cursor.execute(
-            f"SELECT datetime, close FROM price_data "
-            f"WHERE ticker_id = ? AND datetime IN ({placeholders})",
-            [ticker_id, *overlap_keys],
-        )
-        stored_closes = {row[0]: row[1] for row in cursor.fetchall()}
+        stored_closes: dict[str, float] = {}
+        for i in range(0, len(overlap_keys), 900):
+            chunk = overlap_keys[i : i + 900]
+            placeholders = ",".join(["?"] * len(chunk))
+            cursor.execute(
+                f"SELECT datetime, close FROM price_data "
+                f"WHERE ticker_id = ? AND datetime IN ({placeholders})",
+                [ticker_id, *chunk],
+            )
+            for row in cursor.fetchall():
+                stored_closes[row[0]] = row[1]
 
-        for ts, fetched_close in zip(overlap_df.index, overlap_df["Close"]):
+        for ts, fetched_close in zip(
+            overlap_df.index, overlap_df["Close"], strict=True
+        ):
             key = self._format_utc_iso(ts)
             stored_close = stored_closes.get(key)
             if (
@@ -383,7 +392,19 @@ class DatabaseManager:
 
         first_ts = normalise_utc_timestamp(first_date_str)
         try:
-            full_df = self._fetch_history(ticker, interval, first_ts, first_ts)
+            full_df = self._fetch_history(
+                ticker, interval, first_ts, first_ts, clip_to_start=True
+            )
+            failed_chunks = (
+                full_df.attrs.get("failed_chunks") if full_df is not None else None
+            )
+            if failed_chunks:
+                logger.warning(
+                    f"Full-history refresh for {ticker} had {len(failed_chunks)} failed "
+                    f"chunk(s) ({failed_chunks}). Preserving existing history."
+                )
+                return
+            full_df = self._sanitise_ohlcv(full_df)
         except _FETCH_ERRORS as exc:
             logger.error(
                 f"Full-history refresh failed for {ticker}: {type(exc).__name__}. "
@@ -391,7 +412,6 @@ class DatabaseManager:
             )
             return
 
-        full_df = self._sanitise_ohlcv(full_df)
         if full_df.empty:
             logger.warning(
                 f"Full-history refresh returned no valid data for {ticker}. "
@@ -399,6 +419,8 @@ class DatabaseManager:
             )
             return
 
+        if not commit and not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
         cursor.execute("SAVEPOINT split_refresh")
         try:
             cursor.execute("DELETE FROM price_data WHERE ticker_id = ?", (ticker_id,))
@@ -443,13 +465,13 @@ class DatabaseManager:
             )
             try:
                 df = self._download_with_fallback(ticker, interval=interval)
+                df = self._sanitise_ohlcv(df)
             except _FETCH_ERRORS as exc:
                 logger.error(
                     f"Error establishing baseline for {ticker}: {type(exc).__name__}"
                 )
                 return
 
-            df = self._sanitise_ohlcv(df)
             if not df.empty:
                 self._insert_price_data(ticker_id, df)
                 cursor.execute(
@@ -468,11 +490,11 @@ class DatabaseManager:
             new_data = self._download_with_fallback(
                 ticker, interval=interval, start=last_date
             )
+            new_data = self._sanitise_ohlcv(new_data)
         except _FETCH_ERRORS as exc:
             logger.error(f"Error updating data for {ticker}: {type(exc).__name__}")
             return
 
-        new_data = self._sanitise_ohlcv(new_data)
         if new_data.empty:
             logger.info(f"No new data for {ticker}.")
             return

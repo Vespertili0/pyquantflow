@@ -461,9 +461,9 @@ def SADF_JAX(
     """
     JAX-accelerated Supremum Augmented Dickey-Fuller (SADF) indicator.
 
-    Applies ``np.log`` internally ONLY for log-price ADF models (``'linear'``,
-    ``'quadratic'``). Linear-level ``'sm_poly_1'`` is passed directly without
-    logarithmic transformation, while ``'sm_poly_2'``, ``'sm_exp'``, and
+    Applies ``np.log`` internally ONLY for log-price ADF models (``'no_trend'``,
+    ``'linear'``, ``'quadratic'``). Linear-level ``'sm_poly_1'`` is passed directly
+    without logarithmic transformation, while ``'sm_poly_2'``, ``'sm_exp'``, and
     ``'sm_power'`` perform validated log transforms inside ``get_sadf_jax``.
     """
     from pyquantflow.data.features.sadf import get_sadf_jax
@@ -471,8 +471,15 @@ def SADF_JAX(
     return_array = isinstance(close, np.ndarray)
     series = pd.Series(close) if return_array else close
 
-    log_transformed_models = ("linear", "quadratic")
-    requires_positive_models = ("linear", "quadratic", "sm_poly_2", "sm_exp", "sm_power")
+    log_transformed_models = ("no_trend", "linear", "quadratic")
+    requires_positive_models = (
+        "no_trend",
+        "linear",
+        "quadratic",
+        "sm_poly_2",
+        "sm_exp",
+        "sm_power",
+    )
 
     def _run_single(sub: pd.Series) -> pd.Series:
         if model in requires_positive_models:

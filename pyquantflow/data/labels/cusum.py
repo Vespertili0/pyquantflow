@@ -309,7 +309,8 @@ def calibrate_cusum_alpha(
         return float(alphas[best_idx])
 
     # objective == "uniqueness" (effective sample size: sum(u_i) = N * u_bar)
-    assert t1 is not None
+    if t1 is None:
+        raise ValueError("t1 is required when objective='uniqueness'.")
     from .sample_weights import get_sample_weights
 
     best_alpha = alpha_min
