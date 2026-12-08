@@ -78,6 +78,8 @@ def _prepare_temporal_arrays(
         raw_times.dtype
     ) and not pd.api.types.is_bool_dtype(raw_times.dtype)
     if is_integer_ordinal and t1 is None:
+        if raw_times.isna().any():
+            raise ValueError("X integer index contains missing (NA) values.")
         times_arr = raw_times.to_numpy()
         unique_times = np.sort(np.unique(times_arr))
         return times_arr, unique_times, None, None

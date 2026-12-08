@@ -1016,5 +1016,32 @@ def test_split_refresh_commit_false_stays_uncommitted_for_rollback(oracle_f_spli
         )
 
 
+@pytest.mark.offline
+def test_build_quarterly_time_dict_caps_current_year_at_current_quarter():
+    """
+    _build_quarterly_time_dict must cap current_year at the current quarter so
+    unelapsed future quarters are not requested during Q1-Q3.
+    """
+    fake_dt = MagicMock()
+    fake_dt.now.return_value = real_datetime(2026, 5, 15, 12, 0, 0, tzinfo=UTC)
+
+    with patch("pyquantflow.data.database.datetime", fake_dt):
+        assert DatabaseManager._build_quarterly_time_dict(
+            pd.Timestamp("2025-08-15", tz="UTC")
+        ) == {2025: [3, 4], 2026: [1, 2]}
+        assert (
+            DatabaseManager._build_quarterly_time_dict(
+                pd.Timestamp("2026-08-15", tz="UTC")
+            )
+            == {}
+        )
+        assert (
+            DatabaseManager._build_quarterly_time_dict(
+                pd.Timestamp("2027-01-01", tz="UTC")
+            )
+            == {}
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

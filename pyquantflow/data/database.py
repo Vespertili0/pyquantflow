@@ -159,15 +159,18 @@ class DatabaseManager:
 
     @staticmethod
     def _build_quarterly_time_dict(start_ts: pd.Timestamp) -> dict[int, list[int]]:
-        """Build a year -> quarters mapping honouring start_ts's year and quarter."""
-        current_year = datetime.now(UTC).year
+        """Build a year -> quarters mapping honouring start_ts and capping at the current quarter."""
+        now = datetime.now(UTC)
+        current_year = now.year
+        current_quarter = (now.month - 1) // 3 + 1
         start_year = start_ts.year
         start_quarter = (start_ts.month - 1) // 3 + 1
-        end_year = max(start_year, current_year)
         time_dict: dict[int, list[int]] = {}
-        for year in range(start_year, end_year + 1):
+        for year in range(start_year, current_year + 1):
             first_q = start_quarter if year == start_year else 1
-            time_dict[year] = list(range(first_q, 5))
+            last_q = current_quarter if year == current_year else 4
+            if first_q <= last_q:
+                time_dict[year] = list(range(first_q, last_q + 1))
         return time_dict
 
     def _fetch_history(
