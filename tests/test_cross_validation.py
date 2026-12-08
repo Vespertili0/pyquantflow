@@ -961,7 +961,6 @@ class TestIntegerOrdinalIndexSupport:
                 CombinatorialPurgedKFold(n_splits=2, n_test_splits=1, t1=None).split(X)
             )
 
-
     def test_nullable_integer_index_with_na_raises_value_error(self):
         idx = pd.Index([0, 1, pd.NA, 3, 4, 5], dtype="Int64")
         X = pd.DataFrame({"f1": np.arange(len(idx), dtype=float)}, index=idx)
