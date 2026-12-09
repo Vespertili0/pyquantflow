@@ -1,9 +1,14 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import log_loss
 
+from pyquantflow.core.panel import slice_purged_train
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.model.feature_evaluation import FeatureEvaluator
 
@@ -52,67 +57,52 @@ class DualGatePipelineFactory:
         alpha_min: float = 0.5,
         alpha_max: float = 3.0,
         alpha_step: float = 0.1,
+        metric: Callable | None = None,
+        metric_kwargs: dict | None = None,
+        random_state: int = 42,
     ) -> tuple[AssetOrganiser, pd.DataFrame | None]:
         """
         Executes the Two-Track pipeline: continuous transformations, discrete event
-        downsampling, alignment merge, and Gate 1 memory validation.
-
-        Parameters
-        ----------
-        organiser : AssetOrganiser
-            The organiser holding the multi-asset DataFrame to be processed.
-        evaluator : FeatureEvaluator
-            The feature evaluator that handles stationarity checks and pruning.
-        target_labels : Optional[List[str]], default None
-            The column names for target metadata labels to isolate and synchronise.
-            Defaults to ["label", "t1", "weight"] if None.
-        target_events_train : Optional[Union[int, Dict[str, int]]], default None
-            Target event budget for CUSUM downsampling on the training set.
-            Required when ``objective="budget"``; ignored when ``objective="uniqueness"``.
-        span : int, default 50
-            EWMA span for calculating dynamic volatility.
-        estimator : Optional[BaseEstimator], default None
-            A custom machine learning estimator to evaluate feature importance.
-            If None, defaults to HistGradientBoostingClassifier().
-        objective : str, default ``"budget"``
-            CUSUM calibration objective forwarded to
-            ``AssetOrganiser.build_learning_pipeline``.
-            ``"budget"`` minimises distance to ``target_events_train``;
-            ``"uniqueness"`` maximises average sample uniqueness of the
-            generated events (requires ``t1_col``).
-        t1_col : Optional[str], default None
-            Column name containing ``t1`` barrier timestamps. Required when
-            ``objective="uniqueness"``.
-        alpha_min : float, default 0.5
-            Minimum alpha multiplier for the CUSUM calibration grid search.
-        alpha_max : float, default 3.0
-            Maximum alpha multiplier for the CUSUM calibration grid search.
-        alpha_step : float, default 0.1
-            Step size for the CUSUM calibration grid search.
-
-        Returns
-        -------
-        Tuple[AssetOrganiser, Optional[pd.DataFrame]]
-            A tuple containing:
-            - The updated AssetOrganiser containing the downsampled and stationarised dataset.
-            - Importance DataFrame or None.
+        downsampling, alignment merge, Gate 1 memory validation, and purged Gate 2
+        importance evaluation.
         """
+        resolved_metric = log_loss if metric is None else metric
+        if resolved_metric is log_loss:
+            if not needs_proba:
+                raise ValueError(
+                    "Contradictory Gate 2 configuration: log_loss requires needs_proba=True."
+                )
+            if greater_is_better:
+                raise ValueError(
+                    "Contradictory Gate 2 configuration: log_loss is a loss metric and requires greater_is_better=False."
+                )
+
+        resolved_target = evaluator.target_col or (
+            organiser.target_features[0] if organiser.target_features else None
+        )
+        resolved_t1 = evaluator.t1_col or t1_col or "t1"
+        resolved_weight = evaluator.weight_col or organiser.weight_col
+
         if target_labels is None:
-            target_labels = ["label", "t1", "weight"]
+            target_labels = list(
+                dict.fromkeys(
+                    c
+                    for c in (resolved_target, resolved_t1, resolved_weight)
+                    if c is not None
+                )
+            )
+
         if organiser.multi_asset is None:
             organiser.prepare_multi_asset_frame()
 
-        # Track original *transformed* features (these will be replaced in the organiser)
+        # Track original transform-path features (evaluator.features stays unmutated)
         original_features = list(evaluator.features)
 
-        # TRACK B (Part 1): Snapshot the Unbroken Continuous Timeline
-        # Include raw_features alongside transform-path features so they travel through
-        # the synchronisation bridge. Raw features are never passed to replace_features,
-        # so their original values in multi_asset are preserved by AssetOrganiser.
-        all_eval_cols = evaluator.features + (evaluator.raw_features or [])
+        # TRACK B (Part 1): Snapshot the unbroken continuous timeline
+        all_eval_cols = original_features + (evaluator.raw_features or [])
         continuous_df = organiser.multi_asset[all_eval_cols].copy()
 
-        # TRACK A: Structural Label & Event Generation (Pure Price Action)
+        # TRACK A: Structural label & event generation (pure price action)
         organiser.build_learning_pipeline(
             target_events_train=target_events_train,
             filter_col=self.filter_col,
@@ -130,61 +120,81 @@ class DualGatePipelineFactory:
         labeled_events_df = organiser.multi_asset[target_labels]
         cusum_index = labeled_events_df.index
 
-        # THE SYNCHRONISATION BRIDGE: Map Sparse Metadata back to Unbroken Tracks
+        # Synchronisation bridge: map sparse metadata back to unbroken timeline
         continuous_df = continuous_df.join(labeled_events_df)
 
-        # TRACK B (Part 2): Leak-Free Stationarity Transformations & Gate 1 Pruning
-        # Fit strictly on training partition (< cutoff_date), transform across full panel
+        # TRACK B (Part 2): Leak-free stationarity transformations & Gate 1 pruning
         continuous_transformed_df = evaluator.fit_transform_features(
             continuous_df, cutoff_date=organiser.cutoff_date
         )
-
-        # Release continuous_df as it is no longer required
         del continuous_df
 
-        # STATE RE-INJECTION: Downsample and Update the AssetOrganiser
-        # Slice only the valid CUSUM event milestones out of the transformed matrix
+        # State re-injection: slice CUSUM event milestones out of transformed matrix
         merged_df = continuous_transformed_df.loc[cusum_index]
         del continuous_transformed_df
 
-        # Drop any remaining NaN rows generated by rolling operations or padding
+        # Drop any remaining NaN rows generated by rolling operations or cold-start padding
         merged_df = merged_df.dropna()
 
-        if estimator is None:
-            estimator = HistGradientBoostingClassifier()
-
-        # Isolate strictly the training partition for Gate 2 Importance Evaluation
+        # Re-attach resolved_target if stripped by fit_transform_features (e.g. target_col=None)
         if (
-            isinstance(merged_df.index, pd.MultiIndex)
-            and "datetime" in merged_df.index.names
+            resolved_target is not None
+            and resolved_target not in merged_df.columns
+            and resolved_target in labeled_events_df.columns
         ):
-            dt_vals = pd.to_datetime(
-                merged_df.index.get_level_values("datetime"), utc=True
+            merged_df[resolved_target] = labeled_events_df[resolved_target].reindex(
+                merged_df.index
             )
-            cutoff = pd.to_datetime(organiser.cutoff_date, utc=True)
-            train_merged_df = merged_df[dt_vals < cutoff]
-        else:
-            dt_vals = pd.to_datetime(merged_df.index, utc=True)
-            cutoff = pd.to_datetime(organiser.cutoff_date, utc=True)
-            train_merged_df = merged_df[dt_vals < cutoff]
+            merged_df = merged_df.dropna(subset=[resolved_target])
 
-        eval_df = train_merged_df if len(train_merged_df) > 0 else merged_df
+        # Isolate strictly the horizon-purged training partition for Gate 2 evaluation
+        purged_t1_col = resolved_t1 if resolved_t1 in merged_df.columns else None
+        purged_t1_series = (
+            labeled_events_df[resolved_t1].reindex(merged_df.index)
+            if purged_t1_col is None and resolved_t1 in labeled_events_df.columns
+            else None
+        )
+        train_merged_df, _ = slice_purged_train(
+            merged_df,
+            organiser.cutoff_date,
+            t1_col=purged_t1_col,
+            t1=purged_t1_series,
+        )
+
+        selected_features = list(
+            getattr(evaluator, "selected_features_", evaluator.features)
+        )
+        if not selected_features and not evaluator.raw_features:
+            raise ValueError(
+                "No features survived Gate 1 screening and raw_features is empty."
+            )
+
+        if estimator is None:
+            estimator = HistGradientBoostingClassifier(random_state=random_state)
+
+        if metric_kwargs is not None:
+            resolved_metric_kwargs = dict(metric_kwargs)
+        elif resolved_metric is log_loss and resolved_target is not None:
+            resolved_metric_kwargs = {
+                "labels": np.sort(train_merged_df[resolved_target].dropna().unique())
+            }
+        else:
+            resolved_metric_kwargs = {}
 
         evaluator.evaluate_importance(
-            df=eval_df,
+            df=train_merged_df,
             estimator=estimator,
-            metric=log_loss,
-            metric_kwargs={
-                "labels": np.unique(eval_df[evaluator.target_col].astype(int).values)
-            },
+            metric=resolved_metric,
+            metric_kwargs=resolved_metric_kwargs,
             needs_proba=needs_proba,
             greater_is_better=greater_is_better,
             balance_classes=balance_classes,
+            features=selected_features,
+            random_state=random_state,
+            target_col=resolved_target,
         )
 
-        # Commit the clean, stationary panel back into the organiser's state machine,
-        # replacing only the features and preserving other original columns/rows.
+        # Commit the clean, stationary panel back into the organiser's state machine
         organiser.replace_features(merged_df, original_features)
 
-        # Return the updated organiser and the curated list of survivor features
         return organiser, evaluator.importance_df

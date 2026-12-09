@@ -148,7 +148,10 @@ class TestPillar2EconometricsLinearAlgebraAndKernels:
         )
         evaluator.fit_transform_features(df)
 
-        assert "constant_zero_info" not in evaluator.features, (
+        assert evaluator.features == ["informative", "constant_zero_info"], (
+            "FeatureEvaluator mutated input features list in-place"
+        )
+        assert "constant_zero_info" not in evaluator.selected_features_, (
             "Gate 1 failed to prune zero-information constant feature with undefined autocorrelation"
         )
 
@@ -335,11 +338,16 @@ class TestPhase2Pillar3TwoSidedMemoryScreeningAndWeightedEvaluation:
         )
         evaluator.fit_transform_features(df)
 
-        assert "mean_reverting" in evaluator.features, (
+        assert evaluator.features == [
+            "mean_reverting",
+            "momentum",
+            "constant_zero_info",
+        ], "FeatureEvaluator mutated input features list in-place"
+        assert "mean_reverting" in evaluator.selected_features_, (
             f"One-sided memory screening violation: strongly mean-reverting feature with ACF1 < 0 was "
             f"pruned by Gate 1 because the filter only evaluated ACF1 > {memory_threshold:.2f} rather than |ACF1| > tau."
         )
-        assert "constant_zero_info" not in evaluator.features, (
+        assert "constant_zero_info" not in evaluator.selected_features_, (
             "Gate 1 failed to prune constant feature with undefined autocorrelation."
         )
 

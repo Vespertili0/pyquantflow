@@ -172,7 +172,9 @@ class FEDiagnostics:
     def plot_feature_clusters(self, df, regime_id=None):
         from .clustering import plot_feature_clusters
 
-        all_features = self._obj.features + self._obj.raw_features
+        all_features = list(
+            getattr(self._obj, "selected_features_", self._obj.features)
+        ) + list(self._obj.raw_features or [])
         corr_matrix = self._obj._coerce_numeric(df[all_features]).corr()
 
         if self._obj.importance_df is not None:
