@@ -227,14 +227,36 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
     @staticmethod
     def _extract_valid_classes(est) -> np.ndarray | None:
         raw_classes = getattr(est, "classes_", None)
-        if raw_classes is None or isinstance(raw_classes, (str, bytes)):
-            return None
-        if not isinstance(raw_classes, (np.ndarray, list, tuple, pd.Index, pd.Series)):
+        if raw_classes is None or not isinstance(
+            raw_classes, (np.ndarray, list, tuple, pd.Index, pd.Series)
+        ):
             return None
         arr = np.asarray(raw_classes)
-        if arr.ndim != 1 or arr.size == 0 or not np.issubdtype(arr.dtype, np.number):
-            return None
-        return arr
+        if arr.ndim != 1 or arr.size == 0:
+            raise ValueError(
+                f"Estimator {type(est).__name__}.classes_ must be a non-empty 1D sequence, "
+                f"got shape {arr.shape}."
+            )
+        if np.issubdtype(arr.dtype, np.bool_) or any(
+            isinstance(c, (bool, np.bool_)) for c in arr
+        ):
+            raise ValueError(
+                f"Estimator {type(est).__name__}.classes_ must use integer labels, "
+                f"got boolean values."
+            )
+        try:
+            numeric = arr.astype(np.float64, copy=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Estimator {type(est).__name__}.classes_ contains non-numeric class labels: "
+                f"{arr.tolist()}."
+            ) from exc
+        if not np.isfinite(numeric).all() or not np.all(np.floor(numeric) == numeric):
+            raise ValueError(
+                f"Estimator {type(est).__name__}.classes_ must contain finite integral values, "
+                f"got {arr.tolist()}."
+            )
+        return numeric.astype(int)
 
     def _align_primary_probas(
         self, raw_probas: np.ndarray, schema: LabelSchema
@@ -537,8 +559,6 @@ class IchimokuBaselineClassifier(BaseEstimator, ClassifierMixin):
                 f"IchimokuBaselineClassifier expects a pd.DataFrame or "
                 f"np.ndarray. Received {type(X).__name__}."
             )
-        if self.regime_col in X.columns:
-            return self._coerce_regime_to_int(X[self.regime_col])
         if isinstance(self.regime_col, int) and not isinstance(self.regime_col, bool):
             if self.regime_col < 0 or self.regime_col >= X.shape[1]:
                 raise ValueError(
@@ -546,6 +566,8 @@ class IchimokuBaselineClassifier(BaseEstimator, ClassifierMixin):
                     f"DataFrame with {X.shape[1]} columns."
                 )
             return self._coerce_regime_to_int(X.iloc[:, self.regime_col])
+        if self.regime_col in X.columns:
+            return self._coerce_regime_to_int(X[self.regime_col])
         raise KeyError(
             f"Column '{self.regime_col}' not found in X. "
             "Ensure AssetOrganiser.apply_ichimoku_regime() has been called."

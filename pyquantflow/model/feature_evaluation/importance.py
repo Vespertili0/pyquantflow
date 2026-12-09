@@ -214,6 +214,7 @@ class ImportanceEvaluator:
         raw_features: list[str] | None = None,
         cutoff_date: str | None = None,
         random_state: int | None = None,
+        target_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         """
         Runs the Macro-Regime Loop with purged CV and per-fold causal clustering.
@@ -227,8 +228,11 @@ class ImportanceEvaluator:
         if cutoff_date is not None:
             df, _ = slice_purged_train(df, cutoff_date, t1_col=self.t1_col)
 
-        if self.target_col is None or self.target_col not in df.columns:
-            raise KeyError(f"Target column {self.target_col!r} not found in DataFrame.")
+        active_target_col = self.target_col if target_col is None else target_col
+        if active_target_col is None or active_target_col not in df.columns:
+            raise KeyError(
+                f"Target column {active_target_col!r} not found in DataFrame."
+            )
         if self.weight_col is not None and self.weight_col not in df.columns:
             raise KeyError(f"Weight column {self.weight_col!r} not found in DataFrame.")
         if self.t1_col is not None and self.t1_col not in df.columns:
@@ -273,7 +277,7 @@ class ImportanceEvaluator:
                 continue
 
             X = df_regime[all_features]
-            y = df_regime[self.target_col]
+            y = df_regime[active_target_col]
 
             cv_eval = clone(self.cv) if isinstance(self.cv, BaseEstimator) else self.cv
             split_params = inspect.signature(cv_eval.split).parameters

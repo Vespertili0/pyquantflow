@@ -286,6 +286,7 @@ class FeatureEvaluator:
         features: list[str] | None = None,
         cutoff_date: str | None = None,
         random_state: int | None = None,
+        target_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         active_features = (
             list(features)
@@ -304,6 +305,7 @@ class FeatureEvaluator:
             raw_features=self.raw_features,
             cutoff_date=cutoff_date,
             random_state=random_state,
+            target_col=target_col,
         )
 
 

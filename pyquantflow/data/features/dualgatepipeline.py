@@ -191,6 +191,7 @@ class DualGatePipelineFactory:
             balance_classes=balance_classes,
             features=selected_features,
             random_state=random_state,
+            target_col=resolved_target,
         )
 
         # Commit the clean, stationary panel back into the organiser's state machine
