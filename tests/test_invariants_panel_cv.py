@@ -180,9 +180,10 @@ class TestPillar1TemporalCausalityAndCrossValidation:
     )
     def test_invariant_sample_weight_returns_zero_backward_filling(self, future_return):
         """
-        Filtration Invariant in Return Attribution: The initial unobserved return at t_0
-        must NEVER be backward-filled with future return from (t_0 -> t_1).
-        Backward filling propagates future returns into sample weights at t_0.
+        Filtration Invariant in Return Attribution: Forward [t0, t1] return
+        attribution must strictly observe prices within [t0, t1]—never leaking
+        future returns beyond t1 into earlier bars—and must evaluate out-of-bounds
+        or terminal horizons to 0.0 without backward-filling.
         """
         dates = pd.date_range("2020-01-01", periods=3, freq="D")
 
@@ -196,7 +197,7 @@ class TestPillar1TemporalCausalityAndCrossValidation:
             def generate_weights(self, t1, returns):
                 return returns
 
-        prices = [100.0, 100.0 * (1.0 + future_return), 100.0 * (1.0 + future_return)]
+        prices = [100.0, 100.0, 100.0 * (1.0 + future_return)]
         organiser = AssetOrganiser(
             data_map={"AAA": pd.DataFrame({"Close": prices}, index=dates)},
             cutoff_date=str(dates[2]),
@@ -213,5 +214,11 @@ class TestPillar1TemporalCausalityAndCrossValidation:
         weights = res["weight"].values
 
         assert weights[0] == 0.0, (
-            f"Backward fill return leakage: Day 0 return was backward-filled with future return {weights[0]}"
+            f"Beyond-horizon return leakage: Day 0 [t0, t1] return was {weights[0]} instead of 0.0"
+        )
+        assert weights[1] > 0.0, (
+            f"Forward [t0, t1] return attribution missing on Day 1: got {weights[1]}"
+        )
+        assert weights[2] == 0.0, (
+            f"Terminal out-of-bounds horizon on Day 2 should be 0.0, got {weights[2]}"
         )

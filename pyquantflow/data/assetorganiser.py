@@ -482,8 +482,15 @@ class LabelPipeline:
         p_t0 = full_prices.reindex(t1_series.index)
         t1_idx = pd.DatetimeIndex(normalise_utc_timestamps(t1_series))
         p_t1 = full_prices.reindex(t1_idx)
-        fwd = (p_t1.to_numpy(dtype=np.float64) / p_t0.to_numpy(dtype=np.float64)) - 1.0
-        return pd.Series(fwd, index=t1_series.index, dtype=np.float64).fillna(0.0)
+        p0 = p_t0.to_numpy(dtype=np.float64)
+        p1 = p_t1.to_numpy(dtype=np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            fwd = np.where(
+                (p0 != 0.0) & np.isfinite(p0) & np.isfinite(p1),
+                (p1 / p0) - 1.0,
+                0.0,
+            )
+        return pd.Series(fwd, index=t1_series.index, dtype=np.float64)
 
     def apply_sample_weights(
         self,

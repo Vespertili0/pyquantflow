@@ -100,7 +100,10 @@ class ClassifierEngine(BaseModelEngine):
 
         if isinstance(X, QuantDataset):
             X_eval: pd.DataFrame | np.ndarray = X.X
-            y_eval = _extract_1d_target(X.y if y is None else y)
+            raw_y = X.y if y is None else y
+            if raw_y is None:
+                raise ValueError("Target 'y' is required when QuantDataset.y is None.")
+            y_eval = _extract_1d_target(raw_y)
             sw_raw = X.sample_weight if sample_weight is None else sample_weight
         else:
             if y is None:
@@ -461,14 +464,30 @@ class ClassifierEngine(BaseModelEngine):
             else None
         )
 
+        if isinstance(primary, TrainTestSplit):
+            val_input: QuantDataset | pd.DataFrame = QuantDataset(
+                X=X_te_features,
+                y=primary.test.y,
+                t1=primary.test.t1,
+                sample_weight=primary.test.sample_weight,
+                label_schema=primary.test.label_schema,
+                reserved_columns=primary.test.reserved_columns,
+            )
+            val_y = None
+            val_sw = None
+        else:
+            val_input = X_te_features
+            val_y = y_te_target
+            val_sw = test_sample_weight
+
         validation_metrics = self.validate(
             self.best_estimator_,
-            X_te_features,
-            y_te_target,
+            val_input,
+            val_y,
             metric=metric,
             metric_kwargs=metric_kwargs,
             needs_proba=needs_proba,
-            sample_weight=test_sample_weight,
+            sample_weight=val_sw,
         )
         logger.info(f"Validation Metrics: {validation_metrics}")
 

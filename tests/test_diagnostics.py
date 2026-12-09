@@ -899,7 +899,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
         multi_asset.index.names = ["datetime", "ticker"]
         ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
         )
         ao.cusum_events_map = {"ABC": events}
         res = ao.plot_cusum_events()
@@ -912,7 +912,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
         multi_asset.index.names = ["datetime", "ticker"]
         ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
         )
         with self.assertRaisesRegex(AttributeError, "cusum_events_map is None"):
             ao.plot_cusum_events()
@@ -923,7 +923,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         barrier_df["ticker"] = "ABC"
         barrier_df = barrier_df.set_index(["datetime", "ticker"])
         ao = AssetOrganiser(
-            multi_asset=barrier_df, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=barrier_df, cutoff_date="2020-04-01", target_features=["Close"]
         )
         ao.weight_col = "sample_weight"
         res = ao.plot_sample_concurrency()
@@ -937,7 +937,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         df["ticker"] = "ABC"
         df = df.set_index(["datetime", "ticker"])
         ao = AssetOrganiser(
-            multi_asset=df, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=df, cutoff_date="2020-01-02", target_features=["Close"]
         )
         with self.assertRaises(KeyError):
             ao.plot_sample_concurrency()

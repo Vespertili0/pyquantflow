@@ -261,6 +261,8 @@ class HyperparameterOptimiser:
             )
 
             for step, (train_idx, val_idx) in enumerate(splits):
+                if len(train_idx) == 0 or len(val_idx) == 0:
+                    continue
                 model = (
                     clone(base_model)
                     if (

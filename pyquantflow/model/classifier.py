@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from unittest.mock import NonCallableMock
 
 import numpy as np
 import pandas as pd
@@ -173,7 +172,7 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
                         f"{name} must implement predict and predict_proba."
                     )
                 if (
-                    not isinstance(est, NonCallableMock)
+                    any("fit" in cls.__dict__ for cls in type(est).__mro__)
                     and hasattr(est, "fit")
                     and hasattr(est, "__dict__")
                 ):
@@ -225,13 +224,25 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
             )
         return np.hstack([sec_features, proba_entropy])
 
+    @staticmethod
+    def _extract_valid_classes(est) -> np.ndarray | None:
+        raw_classes = getattr(est, "classes_", None)
+        if raw_classes is None or isinstance(raw_classes, (str, bytes)):
+            return None
+        if not isinstance(raw_classes, (np.ndarray, list, tuple, pd.Index, pd.Series)):
+            return None
+        arr = np.asarray(raw_classes)
+        if arr.ndim != 1 or arr.size == 0 or not np.issubdtype(arr.dtype, np.number):
+            return None
+        return arr
+
     def _align_primary_probas(
         self, raw_probas: np.ndarray, schema: LabelSchema
     ) -> tuple[np.ndarray, np.ndarray]:
         canonical_classes = np.array(sorted(schema.allowed_values), dtype=int)
-        raw_classes = getattr(self.primary_model, "classes_", None)
+        raw_classes_arr = self._extract_valid_classes(self.primary_model)
 
-        if raw_classes is None or isinstance(raw_classes, NonCallableMock):
+        if raw_classes_arr is None:
             if raw_probas.shape[1] != len(canonical_classes):
                 raise ValueError(
                     f"Primary probability width {raw_probas.shape[1]} does not match "
@@ -239,7 +250,6 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
                 )
             return raw_probas.astype(float, copy=True), canonical_classes
 
-        raw_classes_arr = np.asarray(raw_classes)
         invalid = {int(c) for c in raw_classes_arr} - schema.allowed_values
         if invalid:
             raise ValueError(
@@ -256,15 +266,14 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
     def _extract_secondary_confidence(
         self, sec_probas: np.ndarray, n_samples: int
     ) -> np.ndarray:
-        sec_classes = getattr(self.secondary_model, "classes_", None)
-        if sec_classes is None or isinstance(sec_classes, NonCallableMock):
+        sec_classes_arr = self._extract_valid_classes(self.secondary_model)
+        if sec_classes_arr is None:
             if sec_probas.ndim == 1:
                 return sec_probas.astype(float, copy=True)
             if sec_probas.shape[1] > 1:
                 return sec_probas[:, 1].astype(float, copy=True)
             return sec_probas[:, 0].astype(float, copy=True)
 
-        sec_classes_arr = np.asarray(sec_classes)
         matches = np.where(sec_classes_arr == 1)[0]
         if len(matches) == 0:
             # Degenerate single-class [0] secondary model must emit 0.0 acceptance probability
@@ -528,12 +537,19 @@ class IchimokuBaselineClassifier(BaseEstimator, ClassifierMixin):
                 f"IchimokuBaselineClassifier expects a pd.DataFrame or "
                 f"np.ndarray. Received {type(X).__name__}."
             )
-        if self.regime_col not in X.columns:
-            raise KeyError(
-                f"Column '{self.regime_col}' not found in X. "
-                "Ensure AssetOrganiser.apply_ichimoku_regime() has been called."
-            )
-        return self._coerce_regime_to_int(X[self.regime_col])
+        if self.regime_col in X.columns:
+            return self._coerce_regime_to_int(X[self.regime_col])
+        if isinstance(self.regime_col, int) and not isinstance(self.regime_col, bool):
+            if self.regime_col < 0 or self.regime_col >= X.shape[1]:
+                raise ValueError(
+                    f"regime_col index {self.regime_col} out of bounds for "
+                    f"DataFrame with {X.shape[1]} columns."
+                )
+            return self._coerce_regime_to_int(X.iloc[:, self.regime_col])
+        raise KeyError(
+            f"Column '{self.regime_col}' not found in X. "
+            "Ensure AssetOrganiser.apply_ichimoku_regime() has been called."
+        )
 
     def predict_proba(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
         """
