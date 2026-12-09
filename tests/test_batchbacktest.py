@@ -192,7 +192,15 @@ def test_calculate_averages_empty(backtester):
 
 
 def test_calculate_averages_with_errors_and_nans(backtester):
-    """Test averaging logic with errors, NaNs, and Timedelta values."""
+    """
+    Test averaging logic with errors, NaNs, and Timedelta values.
+
+    Mathematically reconciled:
+    Non-additive portfolio metrics such as Win Rate and Profit Factor must not
+    be averaged arithmetically across assets. Win Rate must be pooled:
+        Win Rate_pool = sum(Wins) / sum(Trades)
+    to prevent Simpson's paradox when trade counts differ across symbols.
+    """
     results = {
         "SYM1": {"Error": "Exception"},
         "SYM2": {
@@ -205,6 +213,27 @@ def test_calculate_averages_with_errors_and_nans(backtester):
     assert avg["Return [%]"] == 5.0
     assert pd.isna(avg["Sharpe Ratio"])
     assert avg["Duration"] == pd.Timedelta(days=1)
+
+    # Verify pooled trade-count weighting prevents Simpson's paradox
+    results_pooled = {
+        "SYM1": {
+            "# Trades": 10,
+            "Win Rate [%]": 80.0,
+            "Gross Profit": 800.0,
+            "Gross Loss": 200.0,
+        },
+        "SYM2": {
+            "# Trades": 90,
+            "Win Rate [%]": 20.0,
+            "Gross Profit": 200.0,
+            "Gross Loss": 800.0,
+        },
+    }
+    avg_pooled = backtester._calculate_averages(results_pooled)
+    # Expected pooled Win Rate is (10*80 + 90*20) / (10 + 90) = 26.0% (not (80+20)/2 = 50.0%)
+    assert abs(avg_pooled["Win Rate [%]"] - 26.0) < 1e-4
+    # Expected pooled Profit Factor is sum(Gross Profit) / sum(Gross Loss) = 1000 / 1000 = 1.0
+    assert abs(avg_pooled["Profit Factor"] - 1.0) < 1e-4
 
 
 @patch("pyquantflow.backtesting.batchbacktest.BacktestDatabaseManager")

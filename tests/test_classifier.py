@@ -1,538 +1,543 @@
-import os
+"""Offline unit and property tests for ``pyquantflow.model.classifier``."""
+
+from __future__ import annotations
+
 import unittest
+import warnings
+from unittest.mock import MagicMock
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.dummy import DummyClassifier
+from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import KFold
+from sklearn.tree import DecisionTreeClassifier
 
-from pyquantflow.data.database import DatabaseManager
+from pyquantflow.core import LabelSchema
 from pyquantflow.model.classifier import (
+    BaseQuantClassifier,
     IchimokuBaselineClassifier,
     PrimarySecondaryClassifier,
+    derive_meta_labels,
 )
+from tests import oracles
+
+pytestmark = pytest.mark.offline
 
 
-class TestPrimarySecondaryClassifier(unittest.TestCase):
-    """Unit tests for the PrimarySecondaryClassifier meta-modelling class."""
+class _NoProbaEstimator(BaseEstimator, ClassifierMixin):
+    """Minimal fitted estimator with no predict_proba for validation checks."""
 
-    def setUp(self):
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-        self.ohlc_data = None
+    def fit(self, X, y):
+        self.classes_ = np.unique(y)
+        return self
 
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                for ticker in ["FMG.AX", "CBA.AX"]:
-                    df = db_manager.get_data(ticker)
-                    if not df.empty and len(df) >= 150:
-                        self.ohlc_data = df
-                        break
-                db_manager.conn.close()
-            except Exception:
-                pass
+    def predict(self, X):
+        return np.zeros(len(X), dtype=int)
 
-        if self.ohlc_data is None:
-            self.ohlc_data = self.generate_synthetic_ohlc()
 
-        # Construct realistic features and targets for meta-labelling testing
-        df = self.ohlc_data.copy()
-        df["feat_1"] = df["Close"].pct_change(5)
-        df["feat_2"] = df["Close"].rolling(10).std()
-        df["feat_3"] = df["Close"].rolling(20).mean() / df["Close"]
-        df = df.dropna()
+class TestDeriveMetaLabels(unittest.TestCase):
+    """Verify explicit meta-label derivation across all LabelSchema variants."""
 
-        # Create binary labels
-        # Primary target: 1 if future 5-day return > 0, else 0
-        df["y_primary"] = (df["Close"].shift(-5) > df["Close"]).astype(int)
-        # Secondary target: 1 if return was positive AND absolute return was larger than 1%
-        df["y_secondary"] = (df["Close"].shift(-5) > df["Close"] * 1.01).astype(int)
-        df = df.dropna()
+    def test_binary_schema_marks_only_true_positives(self):
+        oof = np.array([0, 1, 0, 1])
+        y = np.array([0, 1, 1, 0])
+        meta = derive_meta_labels(oof, y, LabelSchema.BINARY)
+        np.testing.assert_array_equal(meta, np.array([0, 1, 0, 0]))
 
-        self.X = df[["feat_1", "feat_2", "feat_3"]]
-        self.y = df[["y_primary", "y_secondary"]]
+    def test_signed_ternary_marks_both_long_and_short_agreements(self):
+        oof = np.array([1, -1, 0, 1, -1, 0])
+        y = np.array([1, -1, 0, -1, 1, 1])
+        meta = derive_meta_labels(oof, y, LabelSchema.SIGNED_TERNARY)
+        # Only (+1, +1) and (-1, -1) are actionable successes; (0, 0) is neutral -> 0
+        np.testing.assert_array_equal(meta, np.array([1, 1, 0, 0, 0, 0]))
 
-    def generate_synthetic_ohlc(self, n=200, seed=42):
-        """Generates synthetic OHLC data as fallback."""
-        np.random.seed(seed)
-        dates = pd.date_range(start="2023-01-01", periods=n, freq="D")
-        returns = np.random.normal(0, 0.01, n)
-        price_path = 100 * np.cumprod(1 + returns)
-        high = price_path * (1 + np.abs(np.random.normal(0, 0.005, n)))
-        low = price_path * (1 - np.abs(np.random.normal(0, 0.005, n)))
-        open_ = (high + low) / 2 + np.random.normal(0, 0.002, n)
-        high = np.maximum(high, np.maximum(open_, price_path))
-        low = np.minimum(low, np.minimum(open_, price_path))
-        volume = np.random.randint(1000, 100000, n)
-        df = pd.DataFrame(
+    def test_ordinal_ternary_marks_only_tp_2_not_timeout_1_or_sl_0(self):
+        oof = np.array([0, 1, 2, 2, 1, 0])
+        y = np.array([0, 1, 2, 1, 2, 2])
+        meta = derive_meta_labels(oof, y, LabelSchema.ORDINAL_TERNARY)
+        # Only (2, 2) -> 1; (0, 0) SL and (1, 1) Timeout must remain 0
+        np.testing.assert_array_equal(meta, np.array([0, 0, 1, 0, 0, 0]))
+
+    def test_oracle_d_schemas_compatibility(self):
+        bundle = oracles.oracle_d_two_ticker_label_schemas(n_days=20)
+        y_ord = bundle.ordinal_ternary.y.to_numpy()
+        meta_ord = derive_meta_labels(y_ord, y_ord, LabelSchema.ORDINAL_TERNARY)
+        np.testing.assert_array_equal(meta_ord, (y_ord == 2).astype(int))
+
+        y_sig = bundle.signed_ternary.y.to_numpy()
+        meta_sig = derive_meta_labels(y_sig, y_sig, LabelSchema.SIGNED_TERNARY)
+        np.testing.assert_array_equal(meta_sig, (np.abs(y_sig) == 1).astype(int))
+
+    def test_mismatched_lengths_or_invalid_schema_raises(self):
+        with pytest.raises(ValueError, match="length"):
+            derive_meta_labels([0, 1], [0, 1, 0], LabelSchema.BINARY)
+        with pytest.raises(ValueError):
+            derive_meta_labels([0, 1], [0, 1], "unknown_schema")
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        pairs=st.lists(
+            st.tuples(
+                st.sampled_from([-1, 0, 1]),
+                st.sampled_from([-1, 0, 1]),
+            ),
+            min_size=1,
+            max_size=50,
+        )
+    )
+    def test_hypothesis_signed_ternary_meta_label_symmetry(self, pairs):
+        oof = np.array([p[0] for p in pairs], dtype=int)
+        y = np.array([p[1] for p in pairs], dtype=int)
+        meta_pos = derive_meta_labels(oof, y, LabelSchema.SIGNED_TERNARY)
+        meta_neg = derive_meta_labels(-oof, -y, LabelSchema.SIGNED_TERNARY)
+        np.testing.assert_array_equal(meta_pos, meta_neg)
+        assert np.all(meta_pos[(oof == 0) | (y == 0)] == 0)
+
+
+class TestPrimarySecondaryClassifierInferenceOnly:
+    """Tests for inference-only PrimarySecondaryClassifier contract."""
+
+    @staticmethod
+    def _make_df(n: int = 40) -> pd.DataFrame:
+        rng = np.random.default_rng(42)
+        return pd.DataFrame(
             {
-                "Open": open_,
-                "High": high,
-                "Low": low,
-                "Close": price_path,
-                "Volume": volume,
-            },
-            index=dates,
+                "f1": rng.normal(size=n),
+                "f2": rng.normal(size=n),
+                "f3": rng.normal(size=n),
+            }
         )
-        return df
 
-    def test_instantiation_prefitted_true(self):
-        """Test instantiation with prefitted=True attribute propagation."""
-        primary = RandomForestClassifier(n_estimators=10, random_state=42)
-        secondary = LogisticRegression(random_state=42)
+    def test_inference_only_contract_no_fit_no_prefitted_no_init_fitted_attrs(self):
+        assert not hasattr(PrimarySecondaryClassifier, "fit")
+        prim = LogisticRegression()
+        sec = LogisticRegression()
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1", "f2"],
+            secondary_features=["f2", "f3"],
+        )
+        assert not hasattr(clf, "prefitted")
+        fitted_attrs = [
+            k for k in vars(clf) if k.endswith("_") and not k.startswith("__")
+        ]
+        assert fitted_attrs == []
+
+        with pytest.raises(TypeError):
+            PrimarySecondaryClassifier(  # type: ignore[call-arg]
+                primary_model=prim,
+                secondary_model=sec,
+                primary_features=["f1"],
+                secondary_features=["f2"],
+                prefitted=True,
+            )
+
+    def test_diagnostics_magicmock_construction_does_not_fail_in_init(self):
+        clf = PrimarySecondaryClassifier(
+            MagicMock(),
+            MagicMock(),
+            primary_features=["a"],
+            secondary_features=["a"],
+        )
+        assert clf.include_primary_pred is True
+        assert clf.label_schema == LabelSchema.BINARY
+
+    def test_unfitted_sub_estimators_raise_not_fitted_at_inference(self):
+        X = self._make_df(20)
+        prim = LogisticRegression()
+        sec = LogisticRegression()
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1", "f2"],
+            secondary_features=["f2", "f3"],
+        )
+        for fn in (
+            lambda: clf.predict(X),
+            lambda: clf.predict_proba(X),
+            lambda: clf.transform(X),
+            lambda: clf.classes_,
+            lambda: clf.n_features_in_,
+        ):
+            with pytest.raises(NotFittedError):
+                fn()
+
+    def test_include_primary_pred_explicit_feature_construction(self):
+        X = self._make_df(40)
+        y_prim = np.tile([0, 1], 20)
+        y_sec = np.tile([0, 1], 20)
+        prim = DecisionTreeClassifier(random_state=0).fit(X[["f1", "f2"]], y_prim)
+
+        # include_primary_pred=False: [f2, f3, entropy] -> 3 features
+        sec_no_pred = LogisticRegression(random_state=0).fit(
+            np.column_stack([X[["f2", "f3"]].to_numpy(), np.full(40, 0.5)]), y_sec
+        )
+        clf_no_pred = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec_no_pred,
+            primary_features=["f1", "f2"],
+            secondary_features=["f2", "f3"],
+            include_primary_pred=False,
+        )
+        out_no_pred = clf_no_pred.transform(X)
+        assert "final_decision" in out_no_pred.columns
+
+        # include_primary_pred=True: [f2, f3, primary_pred, entropy] -> 4 features
+        sec_with_pred = LogisticRegression(random_state=0).fit(
+            np.column_stack(
+                [X[["f2", "f3"]].to_numpy(), y_prim.reshape(-1, 1), np.full(40, 0.5)]
+            ),
+            y_sec,
+        )
+        clf_with_pred = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec_with_pred,
+            primary_features=["f1", "f2"],
+            secondary_features=["f2", "f3"],
+            include_primary_pred=True,
+        )
+        out_with_pred = clf_with_pred.transform(X)
+        assert "final_decision" in out_with_pred.columns
+        np.testing.assert_array_equal(clf_with_pred.classes_, np.array([0, 1]))
+        assert clf_with_pred.n_features_in_ == 3
+
+    def test_single_class_zero_secondary_yields_zero_confidence(self):
+        X = self._make_df(30)
+        prim = DummyClassifier(strategy="constant", constant=1).fit(
+            X[["f1"]], np.ones(30, dtype=int)
+        )
+        sec = DummyClassifier(strategy="constant", constant=0).fit(
+            np.column_stack([X[["f2"]].to_numpy(), np.ones((30, 2))]),
+            np.zeros(30, dtype=int),
+        )
+        assert list(sec.classes_) == [0]
 
         clf = PrimarySecondaryClassifier(
-            primary_model=primary,
-            secondary_model=secondary,
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            prefitted=True,
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            include_primary_pred=True,
+            label_schema=LabelSchema.BINARY,
         )
+        transformed = clf.transform(X)
+        np.testing.assert_array_equal(transformed["secondary_proba"].to_numpy(), 0.0)
+        np.testing.assert_array_equal(transformed["final_decision"].to_numpy(), 0)
+        np.testing.assert_array_equal(clf.predict(X), np.zeros(30, dtype=int))
 
-        self.assertTrue(clf.prefitted)
-        self.assertIs(clf.primary_model_, primary)
-        self.assertIs(clf.secondary_model_, secondary)
+        probas = clf.predict_proba(X)
+        assert probas.shape == (30, 2)
+        np.testing.assert_allclose(probas, np.tile([1.0, 0.0], (30, 1)))
 
-    def test_instantiation_prefitted_false(self):
-        """Test instantiation with prefitted=False marks attributes as None."""
-        primary = RandomForestClassifier(n_estimators=10, random_state=42)
-        secondary = LogisticRegression(random_state=42)
-
-        clf = PrimarySecondaryClassifier(
-            primary_model=primary,
-            secondary_model=secondary,
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            prefitted=False,
+    def test_signed_ternary_short_and_rejection_semantics(self):
+        X = self._make_df(20)
+        prim = DummyClassifier(strategy="constant", constant=-1).fit(
+            X[["f1"]], np.full(20, -1, dtype=int)
         )
-
-        self.assertFalse(clf.prefitted)
-        self.assertIsNone(clf.primary_model_)
-        self.assertIsNone(clf.secondary_model_)
-
-    def test_calculate_entropy(self):
-        """Test internal Shannon entropy computation on candidate probabilities."""
-        clf = PrimarySecondaryClassifier(
-            primary_model=None,
-            secondary_model=None,
-            primary_features=[],
-            secondary_features=[],
+        sec_accept = DummyClassifier(strategy="constant", constant=1).fit(
+            np.column_stack([X[["f2"]].to_numpy(), np.zeros((20, 2))]),
+            np.ones(20, dtype=int),
         )
-
-        # Test case 1: Uniform distribution (maximum uncertainty)
-        # H = - (0.5 * ln(0.5) + 0.5 * ln(0.5)) = ln(2) ~ 0.693147
-        probas = np.array([[0.5, 0.5]])
-        entropy_val = clf._calculate_entropy(probas)
-        self.assertEqual(entropy_val.shape, (1, 1))
-        self.assertAlmostEqual(entropy_val[0, 0], np.log(2.0))
-
-        # Test case 2: Certain distribution (zero uncertainty)
-        probas_certain = np.array([[1.0, 0.0], [0.0, 1.0]])
-        entropy_val_certain = clf._calculate_entropy(probas_certain)
-        self.assertEqual(entropy_val_certain.shape, (2, 1))
-        self.assertAlmostEqual(entropy_val_certain[0, 0], 0.0)
-        self.assertAlmostEqual(entropy_val_certain[1, 0], 0.0)
-
-    def test_fit_and_predict_workflows(self):
-        """Test standard fit, predict, and predict_proba workflows."""
-        clf = PrimarySecondaryClassifier(
-            primary_model=RandomForestClassifier(n_estimators=10, random_state=42),
-            secondary_model=LogisticRegression(random_state=42),
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            cv_generator=KFold(n_splits=3, shuffle=False),
-            prefitted=False,
+        clf_acc = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec_accept,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            label_schema=LabelSchema.SIGNED_TERNARY,
         )
+        np.testing.assert_array_equal(clf_acc.predict(X), np.full(20, -1))
+        probas_acc = clf_acc.predict_proba(X)
+        assert probas_acc.shape == (20, 3)
+        np.testing.assert_allclose(probas_acc.sum(axis=1), 1.0)
+        np.testing.assert_allclose(probas_acc[0], [1.0, 0.0, 0.0])
 
-        # Fit models
-        clf.fit(self.X, self.y)
-        self.assertFalse(clf.prefitted)
-        self.assertIsNotNone(clf.primary_model_)
-        self.assertIsNotNone(clf.secondary_model_)
-
-        # Predict
-        preds = clf.predict(self.X)
-        self.assertIsInstance(preds, np.ndarray)
-        self.assertEqual(len(preds), len(self.X))
-
-        # Predict proba
-        probas = clf.predict_proba(self.X)
-        self.assertIsInstance(probas, np.ndarray)
-        self.assertEqual(probas.shape, (len(self.X), 2))
-        np.testing.assert_array_almost_equal(probas.sum(axis=1), np.ones(len(self.X)))
-
-    def test_fit_with_sample_weight(self):
-        """Test fitting workflow with sample_weight propagation."""
-        clf = PrimarySecondaryClassifier(
-            primary_model=RandomForestClassifier(n_estimators=10, random_state=42),
-            secondary_model=LogisticRegression(random_state=42),
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            cv_generator=KFold(n_splits=3, shuffle=False),
-            prefitted=False,
+        sec_reject = DummyClassifier(strategy="constant", constant=0).fit(
+            np.column_stack([X[["f2"]].to_numpy(), np.zeros((20, 2))]),
+            np.zeros(20, dtype=int),
         )
-
-        weights = np.ones(len(self.X))
-        weights[:10] = 2.0
-
-        # Fit with weights
-        clf.fit(self.X, self.y, sample_weight=weights)
-
-        preds = clf.predict(self.X)
-        self.assertEqual(len(preds), len(self.X))
-
-    def test_fit_numpy_target_arrays(self):
-        """Test that fit method accepts targets as raw numpy arrays."""
-        clf = PrimarySecondaryClassifier(
-            primary_model=RandomForestClassifier(n_estimators=10, random_state=42),
-            secondary_model=LogisticRegression(random_state=42),
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            cv_generator=KFold(n_splits=3, shuffle=False),
-            prefitted=False,
+        clf_rej = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec_reject,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            label_schema=LabelSchema.SIGNED_TERNARY,
         )
+        np.testing.assert_array_equal(clf_rej.predict(X), np.zeros(20, dtype=int))
+        probas_rej = clf_rej.predict_proba(X)
+        # Rejected directional mass transfers into neutral 0 (middle column)
+        np.testing.assert_allclose(probas_rej[0], [0.0, 1.0, 0.0])
 
-        y_arr = self.y.values
-        clf.fit(self.X, y_arr)
+    def test_ordinal_ternary_decision_and_probability_calibration_semantics(self):
+        X = self._make_df(15)
+        # Primary predicts [0 (SL), 1 (Timeout), 2 (TP)] equally across rows
+        y_prim = np.tile([0, 1, 2], 5)
+        prim = LogisticRegression(random_state=0).fit(X[["f1", "f2"]], y_prim)
 
-        preds = clf.predict(self.X)
-        self.assertEqual(len(preds), len(self.X))
-
-    def test_transform_enrichment(self):
-        """Test transformation workflow enriches dataset with model outputs."""
-        clf = PrimarySecondaryClassifier(
-            primary_model=RandomForestClassifier(n_estimators=10, random_state=42),
-            secondary_model=LogisticRegression(random_state=42),
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            cv_generator=KFold(n_splits=3, shuffle=False),
-            prefitted=False,
+        # Case 1: secondary rejects everything (sec_conf == 0.0)
+        sec_rej = DummyClassifier(strategy="constant", constant=0).fit(
+            np.column_stack([X[["f3"]].to_numpy(), np.zeros((15, 2))]),
+            np.zeros(15, dtype=int),
         )
+        clf_rej = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec_rej,
+            primary_features=["f1", "f2"],
+            secondary_features=["f3"],
+            label_schema=LabelSchema.ORDINAL_TERNARY,
+        )
+        preds_rej = clf_rej.predict(X)
+        # Rejected TP (2) or SL (0) or Timeout (1) MUST map to neutral 1 (never 0 SL!)
+        np.testing.assert_array_equal(preds_rej, np.ones(15, dtype=int))
 
-        clf.fit(self.X, self.y)
-        res = clf.transform(self.X)
+        raw_prim_probas = prim.predict_proba(X[["f1", "f2"]])
+        cal_probas_rej = clf_rej.predict_proba(X)
+        assert cal_probas_rej.shape == (15, 3)
+        np.testing.assert_allclose(cal_probas_rej.sum(axis=1), 1.0)
+        assert not np.any(np.all(cal_probas_rej == 0.0, axis=1))
+        # SL probability (col 0) MUST NOT be inflated; rejected TP (col 2) moves to Timeout (col 1)
+        np.testing.assert_allclose(cal_probas_rej[:, 0], raw_prim_probas[:, 0])
+        np.testing.assert_allclose(
+            cal_probas_rej[:, 1], raw_prim_probas[:, 1] + raw_prim_probas[:, 2]
+        )
+        np.testing.assert_allclose(cal_probas_rej[:, 2], 0.0)
 
-        self.assertIsInstance(res, pd.DataFrame)
-        self.assertEqual(len(res), len(self.X))
-
-        expected_cols = [
+        out_df = clf_rej.transform(X)
+        for col in (
             "primary_pred",
             "primary_proba",
             "primary_entropy",
+            "secondary_pred",
             "secondary_proba",
             "final_decision",
-        ]
-        for col in expected_cols:
-            self.assertIn(col, res.columns)
+            "primary_proba_0",
+            "primary_proba_1",
+            "primary_proba_2",
+        ):
+            assert col in out_df.columns
+        np.testing.assert_allclose(out_df["primary_proba"], out_df["primary_proba_2"])
+        np.testing.assert_array_equal(out_df["final_decision"], preds_rej)
+
+        # Case 2: primary predicts Timeout (1), secondary accepts (1) -> final_decision == 1 (non-actionable)
+        prim_timeout = DummyClassifier(strategy="constant", constant=1).fit(
+            X[["f1"]], np.ones(15, dtype=int)
+        )
+        sec_acc = DummyClassifier(strategy="constant", constant=1).fit(
+            np.column_stack([X[["f3"]].to_numpy(), np.zeros((15, 2))]),
+            np.ones(15, dtype=int),
+        )
+        clf_to = PrimarySecondaryClassifier(
+            primary_model=prim_timeout,
+            secondary_model=sec_acc,
+            primary_features=["f1"],
+            secondary_features=["f3"],
+            label_schema=LabelSchema.ORDINAL_TERNARY,
+        )
+        np.testing.assert_array_equal(clf_to.predict(X), np.ones(15, dtype=int))
+
+    def test_schema_mismatch_raises_value_error(self):
+        X = self._make_df(15)
+        prim_3 = LogisticRegression(random_state=0).fit(
+            X[["f1", "f2"]], np.tile([0, 1, 2], 5)
+        )
+        sec = DummyClassifier(strategy="constant", constant=1).fit(
+            np.column_stack([X[["f3"]].to_numpy(), np.zeros((15, 2))]),
+            np.ones(15, dtype=int),
+        )
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim_3,
+            secondary_model=sec,
+            primary_features=["f1", "f2"],
+            secondary_features=["f3"],
+            label_schema=LabelSchema.BINARY,
+        )
+        with pytest.raises(ValueError, match="label_schema"):
+            clf.predict_proba(X)
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        schema=st.sampled_from(
+            [
+                LabelSchema.BINARY,
+                LabelSchema.SIGNED_TERNARY,
+                LabelSchema.ORDINAL_TERNARY,
+            ]
+        ),
+        raw_weights=st.lists(
+            st.floats(min_value=0.01, max_value=10.0), min_size=3, max_size=3
+        ),
+        conf_a=st.floats(min_value=0.0, max_value=1.0),
+        conf_b=st.floats(min_value=0.0, max_value=1.0),
+    )
+    def test_hypothesis_calibrated_proba_simplex_and_sl_monotonicity(
+        self, schema, raw_weights, conf_a, conf_b
+    ):
+        low_conf, high_conf = min(conf_a, conf_b), max(conf_a, conf_b)
+        n_classes = len(schema.allowed_values)
+        weights = np.array(raw_weights[:n_classes], dtype=float)
+        p_vec = (weights / weights.sum()).reshape(1, -1)
+
+        classes = np.array(sorted(schema.allowed_values))
+
+        class _FixedProbaModel(BaseEstimator, ClassifierMixin):
+            def __init__(self, probs, cls):
+                self.probs = probs
+                self.cls = cls
+                self.is_fitted_ = True
+
+            def fit(self, X, y=None):
+                self.is_fitted_ = True
+                return self
+
+            @property
+            def classes_(self):
+                return self.cls
+
+            def predict(self, X):
+                return np.full(len(X), self.cls[int(np.argmax(self.probs[0]))])
+
+            def predict_proba(self, X):
+                return np.repeat(self.probs, len(X), axis=0)
+
+        prim = _FixedProbaModel(p_vec, classes)
+
+        def _run_with_conf(conf: float) -> np.ndarray:
+            sec_probs = np.array([[1.0 - conf, conf]])
+            sec = _FixedProbaModel(sec_probs, np.array([0, 1]))
+            clf = PrimarySecondaryClassifier(
+                primary_model=prim,
+                secondary_model=sec,
+                primary_features=["f1"],
+                secondary_features=["f2"],
+                label_schema=schema,
+            )
+            X = pd.DataFrame({"f1": [0.5], "f2": [0.5]})
+            return clf.predict_proba(X)
+
+        cal_low = _run_with_conf(low_conf)
+        cal_high = _run_with_conf(high_conf)
+
+        for cal in (cal_low, cal_high):
+            assert cal.shape == (1, n_classes)
+            assert np.all(np.isfinite(cal))
+            assert np.all((cal >= -1e-12) & (cal <= 1.0 + 1e-12))
+            np.testing.assert_allclose(cal.sum(axis=1), 1.0, atol=1e-9)
+            assert not np.all(cal == 0.0)
+
+        if schema is LabelSchema.ORDINAL_TERNARY:
+            # SL (col 0) must be non-increasing when confidence drops; Timeout (col 1) non-decreasing
+            assert cal_low[0, 0] <= cal_high[0, 0] + 1e-12
+            assert cal_low[0, 1] >= cal_high[0, 1] - 1e-12
 
 
-class TestIchimokuBaselineClassifier(unittest.TestCase):
-    """Unit tests for the stateless IchimokuBaselineClassifier."""
+class TestIchimokuBaselineClassifier:
+    """Offline tests for IchimokuBaselineClassifier column tracking & proba invariants."""
 
-    def _make_X(self, n=50, regime_values=None):
-        """
-        Creates a synthetic feature DataFrame with an ``ichimoku_regime`` column.
-        """
-        np.random.seed(42)
-        if regime_values is None:
-            regime_values = np.random.randint(0, 2, n)
-        return pd.DataFrame(
+    def test_fit_records_regime_col_idx_for_ndarray_inference(self):
+        df = pd.DataFrame(
             {
-                "feat_a": np.random.randn(n),
-                "feat_b": np.random.randn(n),
-                "ichimoku_regime": regime_values,
+                "Open": [100.0, 101.0, 102.0, 103.0],
+                "ichimoku_regime": [0, 1, 0, 1],
+                "Close": [101.0, 102.0, 103.0, 104.0],
             }
         )
-
-    def test_fit_is_stateless_and_returns_self(self):
-        """fit() must return self and set classes_ without altering state."""
-        clf = IchimokuBaselineClassifier()
-        X = self._make_X()
-        y = np.random.randint(0, 2, len(X))
-
-        result = clf.fit(X, y)
-
-        self.assertIs(result, clf)
-        np.testing.assert_array_equal(clf.classes_, np.array([0, 1]))
-
-    def test_predict_extracts_regime_column(self):
-        """predict() must return the ichimoku_regime column as integers."""
-        regime = np.array([1, 0, 1, 1, 0])
-        X = self._make_X(n=5, regime_values=regime)
-
-        clf = IchimokuBaselineClassifier()
-        clf.fit(X)
-        preds = clf.predict(X)
-
-        self.assertIsInstance(preds, np.ndarray)
-        self.assertEqual(preds.dtype, int)
-        np.testing.assert_array_equal(preds, regime)
-
-    def test_predict_proba_shape_and_row_sums(self):
-        """predict_proba() must return (N, 2) array with rows summing to 1."""
-        regime = np.array([1, 0, 1, 0, 1])
-        X = self._make_X(n=5, regime_values=regime)
-
-        clf = IchimokuBaselineClassifier()
-        clf.fit(X)
-        probas = clf.predict_proba(X)
-
-        self.assertEqual(probas.shape, (5, 2))
-        np.testing.assert_array_almost_equal(probas.sum(axis=1), np.ones(5))
-
-        # Class 1 probability should match the regime signal exactly
-        np.testing.assert_array_equal(probas[:, 1], regime.astype(float))
-
-    def test_predict_raises_on_missing_column(self):
-        """predict() must raise KeyError when regime column is absent."""
-        X = pd.DataFrame({"feat_a": [1.0, 2.0], "feat_b": [3.0, 4.0]})
-        clf = IchimokuBaselineClassifier()
-        clf.fit(X)
-
-        with self.assertRaises(KeyError):
-            clf.predict(X)
-
-    def test_custom_regime_col_name(self):
-        """Classifier honours a custom regime_col parameter."""
-        X = pd.DataFrame({"feat": [1.0, 2.0, 3.0], "my_regime": [0, 1, 0]})
-        clf = IchimokuBaselineClassifier(regime_col="my_regime")
-        clf.fit(X)
-        preds = clf.predict(X)
-
-        np.testing.assert_array_equal(preds, np.array([0, 1, 0]))
-
-    def test_predict_1d_numpy_array(self):
-        """predict() with a 1-D NumPy array must return the array cast to int."""
-        regime = np.array([0, 1, 1, 0, 1])
-        clf = IchimokuBaselineClassifier()
-        clf.fit(self._make_X())
-
-        preds = clf.predict(regime)
-
-        self.assertIsInstance(preds, np.ndarray)
-        np.testing.assert_array_equal(preds, regime.astype(int))
-
-    def test_predict_2d_numpy_array_default_col_0(self):
-        """
-        predict() with a 2-D NumPy array and a string regime_col must fall
-        back to column index 0.
-        """
-        regime_col_0 = np.array([1, 0, 1, 0, 1])
-        other_col = np.array([5, 6, 7, 8, 9])
-        X_np = np.column_stack([regime_col_0, other_col])
-
         clf = IchimokuBaselineClassifier(regime_col="ichimoku_regime")
-        clf.fit(self._make_X())
+        clf.fit(df, np.array([0, 1, 0, 1]))
+        assert clf.regime_col_idx_ == 1
 
-        preds = clf.predict(X_np)
-        np.testing.assert_array_equal(preds, regime_col_0.astype(int))
+        # Stripped numpy array must read column 1 (regime), NOT column 0 (Open = 100..103)!
+        arr = df.to_numpy()
+        preds = clf.predict(arr)
+        np.testing.assert_array_equal(preds, np.array([0, 1, 0, 1]))
 
-    def test_predict_2d_numpy_array_integer_regime_col(self):
-        """
-        When regime_col is an integer, predict() uses it as the positional
-        column index in a 2-D NumPy array.
-        """
-        other_col = np.array([5, 6, 7, 8, 9])
-        regime_col_1 = np.array([0, 1, 0, 1, 0])
-        X_np = np.column_stack([other_col, regime_col_1])
+        probas = clf.predict_proba(arr)
+        np.testing.assert_allclose(probas.sum(axis=1), 1.0)
+        np.testing.assert_allclose(probas[:, 1], np.array([0.0, 1.0, 0.0, 1.0]))
 
+    def test_ndarray_without_fitted_col_idx_or_int_raises_value_error(self):
+        clf = IchimokuBaselineClassifier(regime_col="ichimoku_regime")
+        arr = np.array([[0, 1], [1, 0]])
+        with pytest.raises(ValueError, match="column"):
+            clf.predict(arr)
+
+        # Fit on DataFrame missing regime_col then pass ndarray -> raises ValueError
+        df_missing = pd.DataFrame({"Open": [100.0, 101.0], "Close": [101.0, 102.0]})
+        clf.fit(df_missing)
+        with pytest.raises(ValueError, match="column"):
+            clf.predict(arr)
+
+    def test_explicit_int_regime_col_works_on_ndarray(self):
+        arr = np.array([[99.0, 0.0], [98.0, 1.0], [97.0, 1.0]])
         clf = IchimokuBaselineClassifier(regime_col=1)
-        clf.fit(self._make_X())
+        np.testing.assert_array_equal(clf.predict(arr), np.array([0, 1, 1]))
+        with pytest.raises(ValueError):
+            IchimokuBaselineClassifier(regime_col=5).predict(arr)
 
-        preds = clf.predict(X_np)
-        np.testing.assert_array_equal(preds, regime_col_1.astype(int))
+    def test_predict_missing_col_dataframe_raises_key_error(self):
+        df = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+        clf = IchimokuBaselineClassifier().fit(df)
+        with pytest.raises(KeyError):
+            clf.predict(df)
 
-    def test_predict_raises_value_error_ndarray_col_out_of_bounds(self):
-        """
-        predict() must raise ValueError when a 2-D NumPy array has fewer
-        columns than the requested integer regime_col index.
-        """
-        X_np = np.array([[1, 0], [0, 1], [1, 1]])  # Only 2 columns
-        clf = IchimokuBaselineClassifier(regime_col=5)  # Index 5 out of bounds
-        clf.fit(self._make_X())
+    def test_predict_proba_rows_always_sum_to_one_with_out_of_class_values(self):
+        # y_train only has {0, 1}, but regime_col at inference has {-1, 0, 1, 2}
+        df_train = pd.DataFrame({"ichimoku_regime": [0, 1, 0, 1]})
+        clf = IchimokuBaselineClassifier().fit(df_train, np.array([0, 1, 0, 1]))
 
-        with self.assertRaises(ValueError):
-            clf.predict(X_np)
+        df_test = pd.DataFrame({"ichimoku_regime": [0, 1, 2, -1]})
+        probas = clf.predict_proba(df_test)
+        assert probas.shape == (4, 2)
+        assert np.all((probas >= 0.0) & (probas <= 1.0))
+        np.testing.assert_allclose(probas.sum(axis=1), 1.0)
 
-    def test_predict_raises_type_error_invalid_input(self):
-        """predict() must raise TypeError for unsupported input types."""
-        clf = IchimokuBaselineClassifier()
-        clf.fit(self._make_X())
+        # Multi-class {0, 1, 2} with unexpected 99
+        df_mc = pd.DataFrame({"ichimoku_regime": [0, 1, 2, 99]})
+        clf_mc = IchimokuBaselineClassifier().fit(df_mc, np.array([0, 1, 2, 0]))
+        probas_mc = clf_mc.predict_proba(df_mc)
+        assert probas_mc.shape == (4, 3)
+        assert np.all((probas_mc >= 0.0) & (probas_mc <= 1.0))
+        np.testing.assert_allclose(probas_mc.sum(axis=1), 1.0)
 
-        with self.assertRaises(TypeError):
-            clf.predict([[1, 0], [0, 1]])  # Plain list — not ndarray or DataFrame
+    def test_predict_handles_warmup_nans_without_int64_min_corruption(self):
+        df = pd.DataFrame({"ichimoku_regime": [np.nan, np.nan, 0.0, 1.0]})
+        clf = IchimokuBaselineClassifier().fit(df, np.array([0, 0, 0, 1]))
 
-    def test_predict_proba_with_numpy_input(self):
-        """
-        predict_proba() must accept a 2-D NumPy array input and return an
-        (N, 2) probability matrix whose rows sum to 1.
-        """
-        regime_col_0 = np.array([1, 0, 1, 0, 1])
-        other_col = np.array([9, 8, 7, 6, 5])
-        X_np = np.column_stack([regime_col_0, other_col])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            preds_df = clf.predict(df)
+            preds_arr = clf.predict(df.to_numpy())
+            probas = clf.predict_proba(df)
 
-        clf = IchimokuBaselineClassifier(regime_col="ichimoku_regime")
-        clf.fit(self._make_X())
+        assert not caught
+        np.testing.assert_array_equal(preds_df, np.array([0, 0, 0, 1]))
+        np.testing.assert_array_equal(preds_arr, np.array([0, 0, 0, 1]))
+        np.testing.assert_allclose(probas.sum(axis=1), 1.0)
 
-        probas = clf.predict_proba(X_np)
-
-        self.assertEqual(probas.shape, (5, 2))
-        np.testing.assert_array_almost_equal(probas.sum(axis=1), np.ones(5))
-        # Class-1 probability must match regime column (col 0 by string fallback)
-        np.testing.assert_array_equal(probas[:, 1], regime_col_0.astype(float))
+    def test_ordinal_ternary_proba_class_idx_neutral_raises_value_error(self):
+        X = pd.DataFrame({"f1": [0.1, 0.2, 0.3], "f2": [1.0, 2.0, 3.0]})
+        prim = DummyClassifier(strategy="prior").fit(X[["f1"]], [0, 1, 2])
+        sec = DummyClassifier(strategy="prior").fit(
+            np.column_stack([X[["f2"]].to_numpy(), [0, 1, 2], [0.5, 0.5, 0.5]]),
+            [0, 0, 1],
+        )
+        clf = PrimarySecondaryClassifier(
+            primary_model=prim,
+            secondary_model=sec,
+            primary_features=["f1"],
+            secondary_features=["f2"],
+            label_schema=LabelSchema.ORDINAL_TERNARY,
+            proba_class_idx=1,
+        )
+        with pytest.raises(ValueError, match="neutral"):
+            clf.predict_proba(X)
 
 
 class TestBaseQuantClassifier(unittest.TestCase):
-    """Verifies that BaseQuantClassifier cannot be instantiated directly."""
-
     def test_cannot_instantiate_abstract_class(self):
-        """
-        BaseQuantClassifier is abstract; directly instantiating it must
-        raise TypeError due to unimplemented abstract methods.
-        """
-        from pyquantflow.model.classifier import BaseQuantClassifier
-
-        with self.assertRaises(TypeError):
+        with pytest.raises(TypeError):
             BaseQuantClassifier()  # type: ignore[abstract]
-
-
-class TestPrimarySecondaryClassifierExtended(unittest.TestCase):
-    """
-    Additional tests for PrimarySecondaryClassifier covering branches not
-    exercised by TestPrimarySecondaryClassifier.
-    """
-
-    def _make_fitted_clf(self):
-        """
-        Returns a PrimarySecondaryClassifier that is marked prefitted=True
-        with pre-trained RandomForest and LogisticRegression models.
-        """
-        np.random.seed(0)
-        n = 100
-        dates = pd.date_range("2023-01-01", periods=n, freq="D")
-        X = pd.DataFrame(
-            {
-                "feat_1": np.random.randn(n),
-                "feat_2": np.random.randn(n),
-                "feat_3": np.random.randn(n),
-            },
-            index=dates,
-        )
-        y = pd.DataFrame(
-            {
-                "y_primary": np.random.randint(0, 2, n),
-                "y_secondary": np.random.randint(0, 2, n),
-            },
-            index=dates,
-        )
-
-        from sklearn.ensemble import RandomForestClassifier
-        from sklearn.linear_model import LogisticRegression
-
-        primary = RandomForestClassifier(n_estimators=5, random_state=0)
-        secondary = LogisticRegression(random_state=0)
-
-        # Train them separately so we can pass them in as prefitted
-        primary.fit(X[["feat_1", "feat_2"]], y["y_primary"])
-
-        oof_entropy = np.full((n, 1), 0.5)  # dummy entropy
-        X_sec_train = np.hstack([X[["feat_2", "feat_3"]].values, oof_entropy])
-        secondary.fit(X_sec_train, y["y_secondary"])
-
-        clf = PrimarySecondaryClassifier(
-            primary_model=primary,
-            secondary_model=secondary,
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            prefitted=True,
-        )
-        return clf, X
-
-    def test_predict_prefitted_no_fit_called(self):
-        """
-        predict() must work correctly when prefitted=True and fit() was never
-        called on the PrimarySecondaryClassifier instance itself.
-        """
-        clf, X = self._make_fitted_clf()
-
-        preds = clf.predict(X)
-
-        self.assertIsInstance(preds, np.ndarray)
-        self.assertEqual(len(preds), len(X))
-        # Predictions must be binary
-        self.assertTrue(set(preds).issubset({0, 1}))
-
-    def test_predict_proba_prefitted_no_fit_called(self):
-        """
-        predict_proba() must work correctly when prefitted=True without
-        calling fit() first.
-        """
-        clf, X = self._make_fitted_clf()
-
-        probas = clf.predict_proba(X)
-
-        self.assertIsInstance(probas, np.ndarray)
-        self.assertEqual(probas.shape, (len(X), 2))
-        np.testing.assert_array_almost_equal(probas.sum(axis=1), np.ones(len(X)))
-
-    def test_fit_oof_entropy_nan_fill(self):
-        """
-        When a CV split leaves some validation rows without entropy (NaN),
-        the ffill/bfill path in fit() must resolve those gaps before fitting
-        the secondary model.
-
-        We use a custom CV generator that produces a single fold covering
-        only part of the dataset, leaving the remaining rows without
-        predictions (NaN in oof_entropy).
-        """
-        from sklearn.ensemble import RandomForestClassifier
-        from sklearn.linear_model import LogisticRegression
-
-        np.random.seed(1)
-        n = 50
-        X = pd.DataFrame(
-            {
-                "feat_1": np.random.randn(n),
-                "feat_2": np.random.randn(n),
-                "feat_3": np.random.randn(n),
-            }
-        )
-        y = pd.DataFrame(
-            {
-                "y_primary": np.random.randint(0, 2, n),
-                "y_secondary": np.random.randint(0, 2, n),
-            }
-        )
-
-        class PartialCVGenerator:
-            """
-            A CV generator that produces only one split covering the first
-            half for training and the second quarter for validation — leaving
-            the final quarter as NaN in oof_entropy.
-            """
-
-            def split(self, X, y=None, groups=None):
-                n = len(X)
-                train_idx = np.arange(0, n // 2)
-                val_idx = np.arange(n // 2, 3 * n // 4)
-                yield train_idx, val_idx
-
-        clf = PrimarySecondaryClassifier(
-            primary_model=RandomForestClassifier(n_estimators=5, random_state=1),
-            secondary_model=LogisticRegression(random_state=1),
-            primary_features=["feat_1", "feat_2"],
-            secondary_features=["feat_2", "feat_3"],
-            cv_generator=PartialCVGenerator(),
-            prefitted=False,
-        )
-
-        # This must not raise — the ffill/bfill should handle the NaN gap
-        clf.fit(X, y)
-
-        preds = clf.predict(X)
-        self.assertEqual(len(preds), n)
-
-
-if __name__ == "__main__":
-    unittest.main()

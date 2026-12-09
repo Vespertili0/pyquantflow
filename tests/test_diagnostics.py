@@ -4,6 +4,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
 from pyquantflow.data.features.fractional_differentiation import frac_diff_ffd
@@ -28,6 +30,7 @@ from pyquantflow.diagnostics import (
 from pyquantflow.model.classifier import PrimarySecondaryClassifier
 from pyquantflow.model.cross_validation import CombinatorialPurgedKFold, PurgedKFoldCV
 from pyquantflow.model.feature_evaluation import FeatureEvaluator, StationaryTransformer
+from tests.strategies import multi_asset_panel, ohlcv_series
 
 # ==============================================================================
 # Synthetic Data Fixtures
@@ -328,10 +331,26 @@ class TestConcurrencyProfiler(unittest.TestCase):
         self.assertTrue(len(shapes) > 0)
 
     def test_effective_sample_size_with_weights(self):
+        """
+        Verify Kish's Effective Sample Size: N_eff = (sum w_i)^2 / sum w_i^2.
+        Reconciled from unnormalised sum(w_i) to Kish ESS to ensure scale-invariance
+        (N_eff(c * w) == N_eff(w)) and boundedness in [1, N].
+        """
         barrier_df = make_barrier_labels()
         weights = barrier_df["sample_weight"]
         res = plot_sample_concurrency(barrier_df["t1"], weight_series=weights)
-        self.assertAlmostEqual(res.metadata["effective_sample_size"], weights.sum())
+        expected_kish_ess = float((weights.sum() ** 2) / ((weights**2).sum()))
+        self.assertAlmostEqual(res.metadata["effective_sample_size"], expected_kish_ess)
+
+        # Scale invariance check: N_eff(c * w) == N_eff(w)
+        res_scaled = plot_sample_concurrency(
+            barrier_df["t1"], weight_series=weights * 100.0
+        )
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"],
+            res_scaled.metadata["effective_sample_size"],
+            places=4,
+        )
 
     def test_no_weight_series(self):
         barrier_df = make_barrier_labels()
@@ -593,10 +612,53 @@ class TestPBOPaths(unittest.TestCase):
         self.assertIsInstance(res, DiagnosticResult)
         self.assertEqual(res.metadata["n_paths"], 10)
         self.assertIn("pbo_estimate", res.metadata)
+        self.assertIn("pbo_matrix", res.metadata)
+        self.assertIn("rank_distribution", res.metadata)
         self.assertEqual(len(res.figure.data), 14)
+        self.assertTrue(0.0 <= res.metadata["pbo_estimate"] <= 1.0)
+
+
+_ACCESSOR_TARGETS = (
+    (AssetOrganiser, ("diagnostics", "plot_cusum_events", "plot_sample_concurrency")),
+    (StationaryTransformer, ("diagnostics", "plot_stationarity_profile")),
+    (FeatureEvaluator, ("diagnostics", "plot_feature_clusters")),
+    (PurgedKFoldCV, ("diagnostics", "plot_splits")),
+    (CombinatorialPurgedKFold, ("diagnostics", "plot_splits")),
+    (PrimarySecondaryClassifier, ("diagnostics", "plot_meta_diagnostics")),
+    (GSADFTransformer, ("diagnostics", "plot_sadf_regimes")),
+)
+
+
+def _bind_legacy_accessors() -> None:
+    import importlib
+    import sys
+
+    module_name = "pyquantflow.diagnostics._accessors"
+    if module_name in sys.modules:
+        importlib.reload(sys.modules[module_name])
+    else:
+        importlib.import_module(module_name)
+
+
+def _unbind_legacy_accessors() -> None:
+    import sys
+
+    for cls, attrs in _ACCESSOR_TARGETS:
+        for attr in attrs:
+            if attr in cls.__dict__:
+                delattr(cls, attr)
+    sys.modules.pop("pyquantflow.diagnostics._accessors", None)
 
 
 class TestAccessors(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _bind_legacy_accessors()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _unbind_legacy_accessors()
+
     def test_asset_organiser_accessors_bound(self):
         self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_cusum_events"))
         self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_sample_concurrency"))
@@ -612,6 +674,20 @@ class TestAccessors(unittest.TestCase):
             hasattr(PrimarySecondaryClassifier.diagnostics, "plot_meta_diagnostics")
         )
         self.assertTrue(hasattr(GSADFTransformer.diagnostics, "plot_sadf_regimes"))
+
+    def test_accessors_import_does_not_raise(self):
+        """
+        Reloading pyquantflow.diagnostics._accessors must not raise
+        ImportError or AttributeError, verifying idempotent lazy imports.
+        """
+        import importlib
+
+        import pyquantflow.diagnostics._accessors as acc_module
+
+        try:
+            importlib.reload(acc_module)
+        except (ImportError, AttributeError) as exc:
+            self.fail(f"Reloading _accessors raised {type(exc).__name__}: {exc}")
 
 
 class TestClusteringCoverage(unittest.TestCase):
@@ -808,6 +884,14 @@ class TestRegimesCoverage(unittest.TestCase):
 
 
 class TestAccessorsCoverage(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _bind_legacy_accessors()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        _unbind_legacy_accessors()
+
     def test_ao_cusum_events(self):
         df, events = make_cusum_events()
         multi_asset = df.reset_index().set_index(["index"])
@@ -815,7 +899,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
         multi_asset.index.names = ["datetime", "ticker"]
         ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
         )
         ao.cusum_events_map = {"ABC": events}
         res = ao.plot_cusum_events()
@@ -828,9 +912,9 @@ class TestAccessorsCoverage(unittest.TestCase):
         multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
         multi_asset.index.names = ["datetime", "ticker"]
         ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
         )
-        with self.assertRaises(AttributeError):
+        with self.assertRaisesRegex(AttributeError, "cusum_events_map is None"):
             ao.plot_cusum_events()
 
     def test_ao_sample_concurrency(self):
@@ -839,7 +923,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         barrier_df["ticker"] = "ABC"
         barrier_df = barrier_df.set_index(["datetime", "ticker"])
         ao = AssetOrganiser(
-            multi_asset=barrier_df, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=barrier_df, cutoff_date="2020-04-01", target_features=["Close"]
         )
         ao.weight_col = "sample_weight"
         res = ao.plot_sample_concurrency()
@@ -853,7 +937,7 @@ class TestAccessorsCoverage(unittest.TestCase):
         df["ticker"] = "ABC"
         df = df.set_index(["datetime", "ticker"])
         ao = AssetOrganiser(
-            multi_asset=df, cutoff_date="2020-01-01", target_features=["Close"]
+            multi_asset=df, cutoff_date="2020-01-02", target_features=["Close"]
         )
         with self.assertRaises(KeyError):
             ao.plot_sample_concurrency()
@@ -911,6 +995,69 @@ class TestAccessorsCoverage(unittest.TestCase):
         gt = GSADFTransformer()
         gt.plot_sadf_regimes(pd.Series([1]), pd.Series([1]))
         mock_plot.assert_called_once()
+
+
+class TestDiagnosticsProperties(unittest.TestCase):
+    """Property-based verification of diagnostic event scaling and calendar consistency."""
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        df=ohlcv_series(min_bars=40, max_bars=100),
+        sample_frac=st.floats(min_value=0.1, max_value=0.5),
+    )
+    def test_property_cusum_event_density_calendar_scaling(self, df, sample_frac):
+        """
+        Verify that plot_cusum_events calculates event_density using exact calendar year
+        scaling: n_events / ((df.index[-1] - df.index[0]).days / 365.25).
+        """
+        n_events = max(1, int(len(df) * sample_frac))
+        step = max(1, len(df) // n_events)
+        events = df.index[::step][:n_events]
+
+        res = plot_cusum_events(df, events=events)
+        self.assertEqual(res.metadata["n_events"], len(events))
+
+        calendar_days = (df.index[-1] - df.index[0]).days
+        if calendar_days > 0:
+            expected_density = len(events) / (calendar_days / 365.25)
+            self.assertAlmostEqual(
+                res.metadata["event_density"], expected_density, places=4
+            )
+        else:
+            self.assertEqual(res.metadata["event_density"], 0.0)
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        panel=multi_asset_panel(tickers=("AAA", "BBB"), min_bars=40, max_bars=80),
+    )
+    def test_property_multi_asset_event_density_calendar_scaling(self, panel):
+        """
+        Verify that plot_multi_asset_events calculates multi-asset event density using
+        aggregated calendar year duration (days / 365.25) across tickers.
+        """
+        tickers = ["AAA", "BBB"]
+        events_map = {}
+        total_events = 0
+        total_calendar_years = 0.0
+
+        for tk in tickers:
+            df_tk = panel.xs(tk, level="ticker")
+            sub_events = df_tk.index[::4]
+            events_map[tk] = sub_events
+            total_events += len(sub_events)
+            if len(df_tk) > 1:
+                total_calendar_years += (df_tk.index[-1] - df_tk.index[0]).days / 365.25
+
+        res = plot_multi_asset_events(panel, tickers=tickers, events_map=events_map)
+        self.assertEqual(res.metadata["n_events"], total_events)
+
+        if total_calendar_years > 0:
+            expected_density = total_events / total_calendar_years
+            self.assertAlmostEqual(
+                res.metadata["event_density"], expected_density, places=4
+            )
+        else:
+            self.assertEqual(res.metadata["event_density"], 0.0)
 
 
 if __name__ == "__main__":

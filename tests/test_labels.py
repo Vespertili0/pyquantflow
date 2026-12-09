@@ -1,410 +1,544 @@
-import unittest
+"""
+Offline unit tests for Triple Barrier labelling, Trend Scanning, Sample Weights,
+and Label Factories (AGY-83 / Wave 1A).
+
+Strictly offline: zero reads from ``tests/stocks.db`` and zero network calls.
+"""
+
+from __future__ import annotations
+
+import datetime
+import inspect
 
 import numpy as np
 import pandas as pd
+import pytest
 
-from pyquantflow.data.labels import TrendScanningLabelFactory
-from pyquantflow.data.labels.sample_weights import get_sample_weights
-from pyquantflow.data.labels.triple_barrier import apply_triple_barrier
+from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
+from pyquantflow.data.assetorganiser import AssetOrganiser
+from pyquantflow.data.labels import (
+    BaseLabelFactory,
+    TrendScanningLabelFactory,
+    TripleBarrierLabelFactory,
+    apply_triple_barrier,
+    get_sample_weights,
+    trend_scanning,
+)
+
+pytestmark = pytest.mark.offline
 
 
-class TestLabelsAndWeights(unittest.TestCase):
-    def setUp(self):
-        import os
+def _synthetic_prices(n: int = 100, seed: int = 42) -> pd.Series:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2023-01-01", periods=n, freq="1D", tz="UTC")
+    log_rets = rng.normal(0.0005, 0.015, size=n)
+    prices = 100.0 * np.exp(np.cumsum(log_rets))
+    return pd.Series(prices, index=dates, name="Close")
 
-        from pyquantflow.data.database import DatabaseManager
 
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-        self.prices = None
+# =====================================================================
+# Triple Barrier & TripleBarrierLabelFactory (Oracle A)
+# =====================================================================
+class TestTripleBarrier:
+    def test_oracle_a_intrabar_sl_wick_recovery_execution_consistent_return(
+        self, oracle_a_wick
+    ):
+        """
+        Oracle A: When Low breaches SL (94 <= 95) and Close recovers above entry (102),
+        label must be 0 (SL hit), t1 must be bar 1, and tbl_return must reflect
+        barrier fill (-0.05), NOT close-to-close (+0.02).
+        """
+        df = oracle_a_wick.ohlcv
+        res = apply_triple_barrier(
+            prices=df["Close"],
+            sl_col=oracle_a_wick.sl_series,
+            tp_mult=oracle_a_wick.tp_mult,
+            horizon=oracle_a_wick.horizon,
+            tp_col=oracle_a_wick.tp_series,
+            high_col=df["High"],
+            low_col=df["Low"],
+        )
+        assert res["label"].iloc[0] == oracle_a_wick.expected_label
+        assert res["t1"].iloc[0] == oracle_a_wick.expected_t1
+        assert res["tbl_return"].iloc[0] < 0.0
+        assert res["tbl_return"].iloc[0] == pytest.approx(
+            oracle_a_wick.expected_barrier_return, rel=1e-12
+        )
 
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                df = db_manager.get_data("CBA.AX")
-                if not df.empty and len(df) >= 100:
-                    self.prices = df["Close"].iloc[-100:].copy()
-                    if self.prices.index.tz is None:
-                        self.prices.index = self.prices.index.tz_localize("UTC")
-                    else:
-                        self.prices.index = self.prices.index.tz_convert("UTC")
-                db_manager.conn.close()
-            except Exception:
-                pass
+    def test_intrabar_tp_wick_reversal_execution_consistent_return(self):
+        """
+        Symmetric TP touch: When High breaches TP (112 >= 110) and Close drops
+        below entry (96 < 100), label must be 2 (TP hit) and tbl_return must be
+        execution-consistent (+0.10), NOT close-to-close (-0.04).
+        """
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        close = pd.Series([100.0, 96.0, 96.0, 96.0, 96.0], index=dates)
+        high = pd.Series([100.5, 112.0, 97.0, 97.0, 97.0], index=dates)
+        low = pd.Series([99.5, 95.5, 95.5, 95.5, 95.5], index=dates)
+        sl_col = pd.Series(90.0, index=dates)
+        tp_col = pd.Series(110.0, index=dates)
 
-        if self.prices is None:
-            np.random.seed(42)
-            self.dates = pd.date_range("2021-04-28", periods=100, tz="UTC")
-            self.prices = pd.Series(
-                100 + np.cumsum(np.random.randn(100)), index=self.dates
+        res = apply_triple_barrier(
+            prices=close,
+            sl_col=sl_col,
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=tp_col,
+            high_col=high,
+            low_col=low,
+        )
+        assert res["label"].iloc[0] == 2
+        assert res["t1"].iloc[0] == dates[1]
+        assert res["tbl_return"].iloc[0] == pytest.approx(0.10, rel=1e-12)
+
+    def test_oracle_a_extreme_high_vol_never_negative_sl(self, oracle_a_extreme_vol):
+        """
+        Oracle A (extreme vol): When sl_mult * vol >= 1.0, TripleBarrierLabelFactory
+        must not produce negative SL barriers or physically impossible tbl_return <= -1.0.
+        """
+        factory = TripleBarrierLabelFactory(
+            pt_mult=oracle_a_extreme_vol.pt_mult,
+            sl_mult=oracle_a_extreme_vol.sl_mult,
+            horizon=oracle_a_extreme_vol.horizon,
+            vol_span=oracle_a_extreme_vol.vol_span,
+        )
+        labels = factory.generate_labels(oracle_a_extreme_vol.ohlcv)
+        valid_rets = labels["tbl_return"].dropna()
+        assert len(valid_rets) > 0
+        assert (valid_rets > -1.0).all(), (
+            f"Found physically impossible tbl_return <= -1.0: {valid_rets.min()}"
+        )
+
+    def test_factory_uses_canonical_volatility_span_default(self):
+        sig = inspect.signature(TripleBarrierLabelFactory.__init__)
+        assert sig.parameters["vol_span"].default == DEFAULT_VOLATILITY_SPAN
+        factory = TripleBarrierLabelFactory()
+        assert factory.vol_span == DEFAULT_VOLATILITY_SPAN
+
+    def test_validation_misaligned_indices_raises(self):
+        dates_a = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        dates_b = pd.date_range("2023-01-02", periods=5, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, 101.0, 102.0, 103.0, 104.0], index=dates_a)
+        sl_bad = pd.Series([95.0] * 5, index=dates_b)
+        with pytest.raises(ValueError, match="index"):
+            apply_triple_barrier(prices, sl_bad, tp_mult=1.0, horizon=2)
+
+        sl_ok = pd.Series([95.0] * 5, index=dates_a)
+        tp_bad = pd.Series([110.0] * 5, index=dates_b)
+        with pytest.raises(ValueError, match="index"):
+            apply_triple_barrier(prices, sl_ok, tp_mult=1.0, horizon=2, tp_col=tp_bad)
+
+        high_bad = pd.Series([105.0] * 5, index=dates_b)
+        with pytest.raises(ValueError, match="index"):
+            apply_triple_barrier(
+                prices, sl_ok, tp_mult=1.0, horizon=2, high_col=high_bad
             )
 
-        self.dates = self.prices.index
-        self.sl_col = self.prices * 0.98
+        low_bad = pd.Series([95.0] * 5, index=dates_b)
+        with pytest.raises(ValueError, match="index"):
+            apply_triple_barrier(prices, sl_ok, tp_mult=1.0, horizon=2, low_col=low_bad)
 
-    def test_triple_barrier_and_sample_weights(self):
-        # 1. Test Triple Barrier
-        barrier_data = apply_triple_barrier(
-            self.prices, self.sl_col, tp_mult=3, horizon=10
+    def test_validation_mismatched_lengths_raises(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, 101.0, 102.0, 103.0, 104.0], index=dates)
+        sl_ok = pd.Series([95.0] * 5, index=dates)
+        with pytest.raises(ValueError, match="length"):
+            apply_triple_barrier(
+                prices, sl_ok, tp_mult=1.0, horizon=2, high_col=np.ones(4) * 105.0
+            )
+        with pytest.raises(ValueError, match="length"):
+            apply_triple_barrier(
+                prices, sl_ok, tp_mult=1.0, horizon=2, low_col=np.ones(6) * 95.0
+            )
+
+    def test_validation_non_positive_prices_raises(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        sl_ok = pd.Series([95.0] * 5, index=dates)
+        for bad_val in (0.0, -10.0):
+            prices = pd.Series([100.0, bad_val, 102.0, 103.0, 104.0], index=dates)
+            with pytest.raises(ValueError, match="positive"):
+                apply_triple_barrier(prices, sl_ok, tp_mult=1.0, horizon=2)
+
+    def test_validation_negative_horizon_raises(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, 101.0, 102.0, 103.0, 104.0], index=dates)
+        sl_ok = pd.Series([95.0] * 5, index=dates)
+        with pytest.raises(ValueError, match="horizon"):
+            apply_triple_barrier(prices, sl_ok, tp_mult=1.0, horizon=-1)
+
+    def test_close_only_sl_tp_timeout_incomplete_and_tie_breaking(self):
+        dates = pd.date_range("2023-01-01", periods=10, freq="1D", tz="UTC")
+        sl_col = pd.Series([90.0] * 10, index=dates)
+
+        # SL hit
+        prices_sl = pd.Series([100, 95, 90, 89, 85, 80, 80, 80, 80, 80], index=dates)
+        df_sl = apply_triple_barrier(prices_sl, sl_col, tp_mult=2.0, horizon=5)
+        assert df_sl["label"].iloc[0] == 0
+        assert df_sl["t1"].iloc[0] == dates[2]
+        assert df_sl["tbl_return"].iloc[0] == pytest.approx(90.0 / 100.0 - 1.0)
+
+        # TP hit
+        prices_tp = pd.Series(
+            [100, 105, 110, 120, 125, 130, 130, 130, 130, 130], index=dates
         )
-        self.assertIsInstance(barrier_data, pd.DataFrame)
-        self.assertIn("t1", barrier_data.columns)
-        self.assertIn("label", barrier_data.columns)
+        df_tp = apply_triple_barrier(prices_tp, sl_col, tp_mult=2.0, horizon=5)
+        assert df_tp["label"].iloc[0] == 2
+        assert df_tp["t1"].iloc[0] == dates[3]
+        assert df_tp["tbl_return"].iloc[0] == pytest.approx(120.0 / 100.0 - 1.0)
 
-        # t1 dtype should explicitly match index dtype or be a proper datetime array to avoid warnings
-        t1 = barrier_data["t1"]
-        returns = self.prices.pct_change()
+        # Timeout
+        prices_to = pd.Series(
+            [100, 105, 100, 105, 100, 105, 100, 100, 100, 100], index=dates
+        )
+        df_to = apply_triple_barrier(prices_to, sl_col, tp_mult=2.0, horizon=5)
+        assert df_to["label"].iloc[0] == 1
+        assert df_to["t1"].iloc[0] == dates[5]
+        assert df_to["tbl_return"].iloc[0] == pytest.approx(105.0 / 100.0 - 1.0)
 
-        # 2. Test Sample Weights
-        # It should handle t1 containing NaTs from Triple Barrier without throwing TypeError
-        weights = get_sample_weights(t1, returns=returns)
+        # Incomplete window
+        prices_inc = pd.Series([100.0, 105.0, 100.0], index=dates[:3])
+        df_inc = apply_triple_barrier(
+            prices_inc, sl_col.iloc[:3], tp_mult=2.0, horizon=5
+        )
+        assert np.isnan(df_inc["label"].iloc[0])
+        assert pd.isna(df_inc["t1"].iloc[0])
+        assert np.isnan(df_inc["tbl_return"].iloc[0])
 
-        self.assertIsInstance(weights, pd.Series)
-        # Expected weights should have length of non-NaT t1 items at the very least,
-        # though get_sample_weights reindexes to t1.index. Let's verify weights output shape matches.
-        self.assertEqual(len(weights), len(t1.dropna()))
+        # Tie-breaking conservative rule (SL wins)
+        prices_tie = pd.Series([100.0, 105.0, 100.0, 100.0, 100.0], index=dates[:5])
+        sl_tie = pd.Series([110.0] * 5, index=dates[:5])
+        df_tie = apply_triple_barrier(prices_tie, sl_tie, tp_mult=1.0, horizon=3)
+        assert df_tie["label"].iloc[0] == 0
+        assert df_tie["t1"].iloc[0] == dates[1]
 
-        # The result should not be entirely NaNs
-        self.assertFalse(weights.isna().all())
 
-    def test_trend_scanning_label_factory(self):
-        # Create a mock ticker DataFrame
-        ticker_df = pd.DataFrame({"Close": self.prices}, index=self.dates)
+# =====================================================================
+# Trend Scanning & TrendScanningLabelFactory (Oracle C)
+# =====================================================================
+class TestTrendScanning:
+    def test_p0_lookahead_t1_records_max_inspected_window_horizon(self):
+        """
+        P0 Lookahead Fix: Selecting w* = argmax_{w in W} |t_w| inspects bars up to
+        i + max(W_i) - 1. Even if w* = 5 wins over w = 20, t1[i] MUST equal
+        index[i + 20 - 1] (the true max-window purge horizon).
+        """
+        n = 40
+        dates = pd.date_range("2023-01-01", periods=n, freq="1D", tz="UTC")
+        # Construct a sharp 5-bar linear ramp followed by flat noise so w*=5 dominates |t|
+        vals = np.full(n, 100.0, dtype=np.float64)
+        vals[:5] = [100.0, 105.0, 110.0, 115.0, 120.0]
+        vals[5:] = 120.0 + np.sin(np.arange(n - 5)) * 2.0
+        series = pd.Series(vals, index=dates, name="Close")
 
-        # 1. Test with default bins [-10, 12]
-        factory = TrendScanningLabelFactory(windows=[5, 10], bins=[-10.0, 12.0])
-        labels_df = factory.generate_labels(ticker_df, price_col="Close")
+        res = trend_scanning(series, windows=[5, 10, 20])
+        # At bar 0, w=5 has infinite/dominant |t|, yet windows up to w=20 were inspected!
+        assert res["t1"].iloc[0] == dates[19], (
+            f"P0 lookahead leak: expected max-window purge horizon {dates[19]}, "
+            f"got {res['t1'].iloc[0]}"
+        )
+        # Near the tail where only w=5 and w=10 fit (i=25 -> n-i=15 -> max valid w is 10)
+        assert res["t1"].iloc[25] == dates[25 + 10 - 1]
+        # Where only w=5 fits (i=33 -> n-i=7 -> max valid w is 5)
+        assert res["t1"].iloc[33] == dates[33 + 5 - 1]
 
-        self.assertIn("label", labels_df.columns)
-        self.assertIn("t_value", labels_df.columns)
-        self.assertIn("t1", labels_df.columns)
+    def test_oracle_c_noiseless_linear_ramp_analytical_boundary_and_scale_invariance(
+        self, oracle_c_ramp
+    ):
+        """
+        Oracle C: Noiseless linear ramp (100 + 0.5*t) must not rely on an arbitrary
+        1e-12 SSR floor; upward ramp yields +inf, downward ramp yields -inf, flatline
+        yields 0.0, and scaling prices by a constant preserves t_value.
+        """
+        res_up = trend_scanning(oracle_c_ramp, windows=[5, 10])
+        valid_up = res_up["t_value"].dropna()
+        assert len(valid_up) > 0
+        assert np.all(valid_up.values == np.inf)
 
-        # Verify that classes are generated and valid values belong to {0.0, 1.0, 2.0}
-        valid_labels = labels_df["label"].dropna()
-        self.assertTrue(len(valid_labels) > 0)
-        self.assertTrue(set(valid_labels.unique()).issubset({0.0, 1.0, 2.0}))
+        down_ramp = 200.0 - 0.5 * np.arange(len(oracle_c_ramp), dtype=np.float64)
+        res_down = trend_scanning(
+            pd.Series(down_ramp, index=oracle_c_ramp.index), windows=[5, 10]
+        )
+        valid_down = res_down["t_value"].dropna()
+        assert np.all(valid_down.values == -np.inf)
 
-        # 2. Test with custom bins (e.g. [0.0] for binary mapping if user needs it, or custom ternary)
-        factory_custom = TrendScanningLabelFactory(windows=[5], bins=[0.0])
-        labels_custom = factory_custom.generate_labels(ticker_df, price_col="Close")
-        valid_custom = labels_custom["label"].dropna()
-        self.assertTrue(set(valid_custom.unique()).issubset({0.0, 1.0}))
+        flat = pd.Series(100.0, index=oracle_c_ramp.index)
+        res_flat = trend_scanning(flat, windows=[5, 10])
+        valid_flat = res_flat["t_value"].dropna()
+        np.testing.assert_allclose(valid_flat.values, 0.0, atol=1e-12)
 
-    def test_trend_scanning_label_factory_defaults(self):
-        """Test default arguments and mutable default isolation."""
+    def test_catastrophic_cancellation_large_offset(self):
+        """
+        Adding a large constant offset (1e8) to a noisy linear trend must not
+        cause catastrophic cancellation in SSR or alter the OLS t-statistic.
+        """
+        dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        rng = np.random.default_rng(7)
+        base = 0.5 * np.arange(30) + rng.normal(0.0, 0.2, size=30)
+        s_small = pd.Series(100.0 + base, index=dates)
+        s_large = pd.Series(1e8 + base, index=dates)
+
+        r_small = trend_scanning(s_small, windows=[10])
+        r_large = trend_scanning(s_large, windows=[10])
+        np.testing.assert_allclose(
+            r_large["t_value"].dropna().values,
+            r_small["t_value"].dropna().values,
+            rtol=1e-6,
+        )
+
+    def test_window_le_2_raises_and_w_eq_n_boundary_works(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        series = pd.Series([100.0, 101.0, 103.0, 102.0, 106.0], index=dates)
+
+        for bad_w in ([2], [0], [-5], [5, 2], []):
+            with pytest.raises(ValueError):
+                trend_scanning(series, windows=bad_w)
+
+        # w == n (5 == 5) must compute the single valid window at bar 0
+        res = trend_scanning(series, windows=[5])
+        assert pd.notna(res["t_value"].iloc[0])
+        assert res["t1"].iloc[0] == dates[4]
+        assert res["t_value"].iloc[1:].isna().all()
+
+    def test_no_mutable_default_windows(self):
+        sig = inspect.signature(trend_scanning)
+        default_w = sig.parameters["windows"].default
+        assert not isinstance(default_w, list), (
+            "trend_scanning must not use a mutable list as default for windows"
+        )
+
+    def test_trend_scanning_label_factory_defaults_and_bins(self):
+        prices = _synthetic_prices(60)
+        ticker_df = pd.DataFrame({"Close": prices}, index=prices.index)
+
         factory1 = TrendScanningLabelFactory()
-        self.assertEqual(factory1.windows, [5, 10, 20, 40, 80, 120])
-        self.assertEqual(factory1.bins, [-10.0, 12.0])
-
-        # Mutate instance attribute and verify new instance is unaffected
+        assert factory1.windows == [5, 10, 20, 40, 80, 120]
+        assert factory1.bins == [-10.0, 12.0]
         factory1.windows.append(999)
         factory2 = TrendScanningLabelFactory()
-        self.assertEqual(factory2.windows, [5, 10, 20, 40, 80, 120])
+        assert factory2.windows == [5, 10, 20, 40, 80, 120]
 
-    def test_asset_organiser_label_dropping(self):
-        # Verify that AssetOrganiser drops rows with NaN/NaT values in label-related columns
-        from pyquantflow.data.assetorganiser import AssetOrganiser
-        from pyquantflow.data.labels import TripleBarrierLabelFactory
+        factory = TrendScanningLabelFactory(windows=[5, 10], bins=[-10.0, 12.0])
+        labels_df = factory.generate_labels(ticker_df, price_col="Close")
+        assert {"label", "t_value", "t1"}.issubset(labels_df.columns)
+        valid_labels = labels_df["label"].dropna()
+        assert len(valid_labels) > 0
+        assert set(valid_labels.unique()).issubset({0.0, 1.0, 2.0})
 
-        # Create mock data map with 100 days of price data
-        df = pd.DataFrame(
-            {
-                "Close": self.prices,
-                "feature1": np.random.randn(100),
-                "target": np.random.randint(0, 2, 100),
-            },
-            index=self.dates,
-        )
-        df.index.name = "datetime"
-        data_map = {"AAA": df}
+        factory_bin = TrendScanningLabelFactory(windows=[5], bins=[0.0])
+        labels_bin = factory_bin.generate_labels(ticker_df, price_col="Close")
+        assert set(labels_bin["label"].dropna().unique()).issubset({0.0, 1.0})
 
-        factory = TripleBarrierLabelFactory(pt_mult=1.0, sl_mult=1.0, horizon=5)
-        organiser = AssetOrganiser(
-            data_map=data_map,
-            cutoff_date="2021-06-01",
-            target_features=["target"],
-            label_factory=factory,
-        )
-        organiser.prepare_multi_asset_frame()
 
-        # Before applying labels, multi_asset has 100 rows
-        initial_len = len(organiser.multi_asset)
-        self.assertEqual(initial_len, 100)
-
-        # Apply continuous labels (which should drop rows with NaN values in the label-related columns)
-        organiser.apply_continuous_labels(price_col="Close")
-
-        # The length of multi_asset should be less than 100 because the most recent datapoints
-        # (near the end of the series within the horizon) will have NaN values and thus be dropped
-        new_len = len(organiser.multi_asset)
-        self.assertTrue(new_len < 100)
-
-        # Ensure no NaN values exist in the label-related columns
-        self.assertFalse(organiser.multi_asset["label"].isna().any())
-        self.assertFalse(organiser.multi_asset["t1"].isna().any())
-
-    def test_asset_organiser_weight_dropping(self):
-        # Verify that AssetOrganiser drops rows with NaN values in weights column
-        from pyquantflow.data.assetorganiser import AssetOrganiser
-        from pyquantflow.data.labels import TripleBarrierLabelFactory
-
-        # Create mock data map with 100 days of price data
-        df = pd.DataFrame(
-            {
-                "Close": self.prices,
-                "feature1": np.random.randn(100),
-                "target": np.random.randint(0, 2, 100),
-            },
-            index=self.dates,
-        )
-        df.index.name = "datetime"
-        data_map = {"AAA": df}
-
-        factory = TripleBarrierLabelFactory(pt_mult=1.0, sl_mult=1.0, horizon=5)
-        organiser = AssetOrganiser(
-            data_map=data_map,
-            cutoff_date="2021-06-01",
-            target_features=["target"],
-            label_factory=factory,
-            weight_col="my_weight",
-        )
-        organiser.prepare_multi_asset_frame()
-        organiser.apply_continuous_labels(price_col="Close")
-
-        # Now apply sample weights
-        # Note: the first element of the returns will be NaN (due to pct_change)
-        # resulting in a NaN weight. This first row should be dropped.
-        len_before_weights = len(organiser.multi_asset)
-        organiser.apply_sample_weights(price_col="Close")
-        len_after_weights = len(organiser.multi_asset)
-
-        # Ensure that the row with NaN weight was dropped
-        self.assertEqual(len_after_weights, len_before_weights - 1)
-        self.assertFalse(organiser.multi_asset["my_weight"].isna().any())
-
-    def test_sample_weights_returns_utc_index(self):
+# =====================================================================
+# Sample Weights & Label Factory Weight Forwarding (Oracle B)
+# =====================================================================
+class TestSampleWeights:
+    def test_oracle_b_half_open_concurrency_with_and_without_bar_index(
+        self, oracle_b_concurrency
+    ):
         """
-        Req 1.3: get_sample_weights must always return a Series whose index is
-        timezone-aware and localised to UTC, regardless of the input timezone.
+        Oracle B: 6-bar exact half-open (t0, t1] concurrency grid must yield
+        u = [1.0, 0.75, 0.50] both WITH bar_index and WITHOUT bar_index.
         """
-        import datetime
-
-        np.random.seed(7)
-        # Provide a UTC-aware t1 series (typical output of apply_continuous_labels)
-        n = 50
-        dates_utc = pd.date_range("2021-01-01", periods=n, freq="D", tz="UTC")
-        # t1 values = index shifted forward by a few bars
-        t1 = pd.Series(
-            dates_utc.shift(5, freq="D"),
-            index=dates_utc,
-        ).dropna()
-
-        weights = get_sample_weights(t1)
-
-        self.assertIsInstance(weights, pd.Series)
-        self.assertIsNotNone(
-            weights.index.tz,
-            msg="weights.index must be timezone-aware (UTC).",
+        w_with_bars = get_sample_weights(
+            oracle_b_concurrency.t1, bar_index=oracle_b_concurrency.bar_index
         )
-        utc_tz = datetime.UTC
-        # Accept both pytz.UTC and datetime.timezone.utc representations
-        self.assertTrue(
-            str(weights.index.tz) in ("UTC", "utc")
-            or weights.index.tz == utc_tz
-            or getattr(weights.index.tz, "zone", None) == "UTC",
-            msg=f"Expected UTC timezone, got: {weights.index.tz}",
-        )
-
-    def test_sample_weights_logic(self):
-        """
-        Verify the mathematical calculation of sample weights (uniqueness and return weighting)
-        with overlapping samples.
-        """
-        dates = pd.date_range("2023-01-01", periods=3, freq="D", tz="UTC")
-        # Event 0: starts at bar 0, ends at bar 2 (duration = 2 bars)
-        # Event 1: starts at bar 1, ends at bar 2 (duration = 1 bar)
-        # Event 2: starts at bar 2, ends at bar 3 (duration = 1 bar)
-        t1 = pd.Series(
-            [dates[2], dates[2], dates[2] + pd.Timedelta(days=1)], index=dates
-        )
-
-        # Concurrency c_t:
-        # bar 0: [event 0] -> c_0 = 1
-        # bar 1: [event 0, event 1] -> c_1 = 2
-        # bar 2: [event 2] -> c_2 = 1
-
-        # Point Uniqueness (1/c_t):
-        # pu_0 = 1.0
-        # pu_1 = 0.5
-        # pu_2 = 1.0
-
-        # For overlapping intervals:
-        # dates = [Jan1, Jan2, Jan3]
-        # t1 = [Jan3, Jan3, Jan4]
-        # Concurrency c_t is actually:
-        # c_0=1, c_1=2, c_2=3. point=1.0, 0.5, 0.333
-        # Sample Uniqueness (u_i) = avg pu over lifespan:
-        # u_0 = (1 + 0.5 + 0.333) / 3 = 0.6111
-        # u_1 = (0.5 + 0.333) / 2 = 0.4166
-        # u_2 = (0.333) / 1 = 0.333
-
-        weights = get_sample_weights(t1)
-        expected_weights = np.array([0.61111111, 0.41666667, 0.33333333])
-        np.testing.assert_allclose(weights.values, expected_weights, rtol=1e-5)
-
-        # Test with returns
-        returns = pd.Series([0.1, -0.05, 0.02], index=dates)
-        weights_with_returns = get_sample_weights(t1, returns=returns)
-        expected_weights_returns = expected_weights * np.array([0.1, 0.05, 0.02])
         np.testing.assert_allclose(
-            weights_with_returns.values, expected_weights_returns, rtol=1e-5
+            w_with_bars.values,
+            oracle_b_concurrency.expected_uniqueness,
+            rtol=1e-12,
         )
 
-    def test_sample_weights_non_overlapping(self):
-        """
-        Verify that strictly consecutive (non-overlapping) samples yield a weight of 1.0.
-        """
-        dates = pd.date_range("2023-01-01", periods=3, freq="D", tz="UTC")
-        # Event 0: starts at bar 0, ends strictly before bar 1
-        # Event 1: starts at bar 1, ends strictly before bar 2
-        # Event 2: starts at bar 2, ends strictly before bar 3
-        t1 = pd.Series(
-            [
-                dates[0] + pd.Timedelta(hours=12),
-                dates[1] + pd.Timedelta(hours=12),
-                dates[2] + pd.Timedelta(hours=12),
-            ],
-            index=dates,
+        w_no_bars = get_sample_weights(oracle_b_concurrency.t1, bar_index=None)
+        np.testing.assert_allclose(
+            w_no_bars.values,
+            oracle_b_concurrency.expected_uniqueness,
+            rtol=1e-12,
         )
 
-        weights = get_sample_weights(t1)
-        expected_weights = np.array([1.0, 1.0, 1.0])
-        np.testing.assert_allclose(weights.values, expected_weights, rtol=1e-5)
+    def test_mixed_datetime_units_match_oracle_b_uniqueness(self, oracle_b_concurrency):
+        """
+        Mixed datetime64 resolutions (s, ms, us, ns) across t1.index, t1 values,
+        and bar_index must never corrupt np.searchsorted concurrency or t1 < t0
+        validation.
+        """
+        t1_base = oracle_b_concurrency.t1
+        bars_ns = oracle_b_concurrency.bar_index.as_unit("ns")
+        expected = oracle_b_concurrency.expected_uniqueness
 
-    def test_sample_weights_empty(self):
+        # Case 1: t1.index in us, t1 values and bar_index in ns
+        t1_us_idx = pd.Series(
+            pd.DatetimeIndex(t1_base).as_unit("ns"),
+            index=t1_base.index.as_unit("us"),
+            name="t1",
+        )
+        w_us_ns = get_sample_weights(t1_us_idx, bar_index=bars_ns)
+        np.testing.assert_allclose(w_us_ns.values, expected, rtol=1e-12)
+
+        # Case 2: t1 index & values in s, bar_index in ns
+        t1_s = pd.Series(
+            pd.DatetimeIndex(t1_base).as_unit("s"),
+            index=t1_base.index.as_unit("s"),
+            name="t1",
+        )
+        w_s_ns = get_sample_weights(t1_s, bar_index=bars_ns)
+        np.testing.assert_allclose(w_s_ns.values, expected, rtol=1e-12)
+
+        # Case 3: all three distinct units (ms index, s values, us bar_index) and bar_index=None
+        t1_ms_s = pd.Series(
+            pd.DatetimeIndex(t1_base).as_unit("s"),
+            index=t1_base.index.as_unit("ms"),
+            name="t1",
+        )
+        w_mixed = get_sample_weights(t1_ms_s, bar_index=bars_ns.as_unit("us"))
+        np.testing.assert_allclose(w_mixed.values, expected, rtol=1e-12)
+        w_mixed_no_bars = get_sample_weights(t1_ms_s, bar_index=None)
+        np.testing.assert_allclose(w_mixed_no_bars.values, expected, rtol=1e-12)
+
+        # Case 4: inverted t1 < t0 with mixed units (s vs ns) must raise ValueError
+        t1_inverted_mixed = pd.Series(
+            pd.DatetimeIndex([bars_ns[0], bars_ns[2], bars_ns[5]]).as_unit("s"),
+            index=pd.DatetimeIndex([bars_ns[1], bars_ns[1], bars_ns[3]]).as_unit("ns"),
+        )
+        with pytest.raises(ValueError, match="t1"):
+            get_sample_weights(t1_inverted_mixed, bar_index=bars_ns)
+
+        # Case 5: bar_index containing NaT entries handled cleanly
+        bars_with_nat = bars_ns.as_unit("us").insert(2, pd.NaT)
+        w_nat_bars = get_sample_weights(t1_s, bar_index=bars_with_nat)
+        np.testing.assert_allclose(w_nat_bars.values, expected, rtol=1e-12)
+
+    def test_no_full_series_median_leakage_and_no_iloc0_overwrite(self):
         """
-        Verify that passing an empty series returns an empty series appropriately.
+        Removing [0, T] valid_rets.abs().median() leakage and iloc[0] overwrite:
+        - A genuine 0.0 return at iloc[0] must remain 0.0 (not overwritten).
+        - Changing future returns at t > 0 must never alter weights.iloc[0].
         """
+        dates = pd.date_range("2023-01-01", periods=4, freq="1D", tz="UTC")
+        t1 = pd.Series([dates[1], dates[2], dates[3]], index=dates[:3])
+
+        rets_a = pd.Series([0.0, 0.05, 0.10], index=dates[:3])
+        rets_b = pd.Series([0.0, 0.05, 50.0], index=dates[:3])
+
+        w_a = get_sample_weights(t1, returns=rets_a, bar_index=dates)
+        w_b = get_sample_weights(t1, returns=rets_b, bar_index=dates)
+
+        assert w_a.iloc[0] == 0.0
+        assert w_b.iloc[0] == 0.0
+        assert w_a.iloc[1] == pytest.approx(0.05)
+
+    def test_rejects_inverted_t1_lt_t0(self):
+        dates = pd.date_range("2023-01-01", periods=4, freq="1D", tz="UTC")
+        t1_bad = pd.Series([dates[2], dates[0], dates[3]], index=dates[:3])
+        with pytest.raises(ValueError, match="t1"):
+            get_sample_weights(t1_bad, bar_index=dates)
+
+    def test_normalises_various_timezones_to_utc(self):
+        dates_syd = pd.date_range(
+            "2023-03-30", periods=6, freq="1D", tz="Australia/Sydney"
+        )
+        t1_syd = pd.Series(dates_syd[1:].values, index=dates_syd[:-1])
+        weights = get_sample_weights(t1_syd, bar_index=dates_syd)
+        assert weights.index.tz is not None
+        assert (
+            str(weights.index.tz) in ("UTC", "utc")
+            or weights.index.tz == datetime.UTC
+            or getattr(weights.index.tz, "zone", None) == "UTC"
+        )
+        np.testing.assert_allclose(weights.values, 1.0, atol=1e-12)
+
+        # Tz-naive input also normalised to UTC
+        dates_naive = pd.date_range("2023-01-01", periods=5, freq="1D")
+        t1_naive = pd.Series(dates_naive[1:].values, index=dates_naive[:-1])
+        weights_naive = get_sample_weights(t1_naive)
+        assert str(weights_naive.index.tz) == "UTC"
+
+    def test_handles_duplicate_indices_safely(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        # Duplicate t0 timestamps in t1
+        dup_idx = pd.DatetimeIndex([dates[0], dates[0], dates[2]])
+        t1_dup = pd.Series([dates[2], dates[2], dates[4]], index=dup_idx)
+        rets_unique = pd.Series([0.02, 0.03, 0.04, 0.05, 0.06], index=dates)
+
+        w = get_sample_weights(t1_dup, returns=rets_unique, bar_index=dates)
+        assert len(w) == 3
+        assert np.all(np.isfinite(w.values))
+        # Both events at dates[0] share concurrency 2 on (dates[0], dates[2]] -> u = 0.5
+        np.testing.assert_allclose(w.values[:2], 0.5 * 0.02, rtol=1e-12)
+
+        # Identical duplicate index on returns also works
+        rets_dup_match = pd.Series([0.02, 0.04, 0.06], index=dup_idx)
+        w2 = get_sample_weights(t1_dup, returns=rets_dup_match, bar_index=dates)
+        assert len(w2) == 3
+        np.testing.assert_allclose(w2.values, [0.5 * 0.02, 0.5 * 0.04, 1.0 * 0.06])
+
+    def test_empty_series(self):
         t1 = pd.Series(dtype="datetime64[ns, UTC]", index=pd.DatetimeIndex([]))
         weights = get_sample_weights(t1)
-        self.assertTrue(weights.empty)
-        self.assertIsInstance(weights, pd.Series)
-        self.assertEqual(len(weights), 0)
+        assert weights.empty
+        assert isinstance(weights, pd.Series)
 
-    def test_sample_weights_utc_survives_join(self):
+    def test_label_factories_accept_and_forward_bar_index(self, oracle_b_concurrency):
         """
-        Req 1.3: When AssetOrganiser.apply_sample_weights() joins the UTC-indexed
-        weights into the timezone-aware multi-asset panel, no rows should have NaN
-        in the weight column due to index misalignment.
+        BaseLabelFactory.generate_weights and both concrete subclasses must
+        expose ``bar_index: pd.Index | None = None`` and forward it.
         """
-        from pyquantflow.data.assetorganiser import AssetOrganiser
-        from pyquantflow.data.labels import TripleBarrierLabelFactory
+        for cls in (
+            BaseLabelFactory,
+            TripleBarrierLabelFactory,
+            TrendScanningLabelFactory,
+        ):
+            sig = inspect.signature(cls.generate_weights)
+            assert "bar_index" in sig.parameters
+            assert sig.parameters["bar_index"].default is None
 
+        rets = pd.Series(1.0, index=oracle_b_concurrency.t1.index)
+        for factory in (TripleBarrierLabelFactory(), TrendScanningLabelFactory()):
+            w = factory.generate_weights(
+                oracle_b_concurrency.t1,
+                rets,
+                bar_index=oracle_b_concurrency.bar_index,
+            )
+            np.testing.assert_allclose(
+                w.values, oracle_b_concurrency.expected_uniqueness, rtol=1e-12
+            )
+
+
+# =====================================================================
+# AssetOrganiser Integration (Pure Synthetic, Zero DB)
+# =====================================================================
+class TestAssetOrganiserLabelsIntegration:
+    def test_asset_organiser_label_and_weight_pipeline_utc_join(self):
+        prices = _synthetic_prices(100, seed=11)
+        rng = np.random.default_rng(11)
         df = pd.DataFrame(
             {
-                "Close": self.prices,
-                "feature1": np.random.randn(len(self.prices)),
-                "target": np.random.randint(0, 2, len(self.prices)),
+                "Close": prices,
+                "feature1": rng.normal(0.0, 1.0, len(prices)),
+                "target": rng.integers(0, 2, len(prices)),
             },
-            index=self.dates,
+            index=prices.index,
         )
         df.index.name = "datetime"
-        data_map = {"TZ_TEST": df}
 
         factory = TripleBarrierLabelFactory(pt_mult=1.0, sl_mult=1.0, horizon=5)
         organiser = AssetOrganiser(
-            data_map=data_map,
-            cutoff_date="2021-06-01",
+            data_map={"AAA": df},
+            cutoff_date=str(prices.index[60]),
             target_features=["target"],
             label_factory=factory,
             weight_col="sample_weight",
         )
         organiser.prepare_multi_asset_frame()
+        assert len(organiser.multi_asset) == 100
+
         organiser.apply_continuous_labels(price_col="Close")
+        assert len(organiser.multi_asset) < 100
+        assert not organiser.multi_asset["label"].isna().any()
+        assert not organiser.multi_asset["t1"].isna().any()
+
+        len_before = len(organiser.multi_asset)
         organiser.apply_sample_weights(price_col="Close")
-
-        # The join must not produce any NaN weights due to timezone mismatch
-        self.assertIn(
-            "sample_weight",
-            organiser.multi_asset.columns,
-            msg="'sample_weight' column missing from multi_asset.",
-        )
-        nan_count = organiser.multi_asset["sample_weight"].isna().sum()
-        self.assertEqual(
-            nan_count,
-            0,
-            msg=f"{nan_count} NaN weights found — timezone join failure.",
-        )
-
-
-class TestTripleBarrierScenarios(unittest.TestCase):
-    def setUp(self):
-        self.dates = pd.date_range("2021-01-01", periods=10, freq="D", tz="UTC")
-
-    def test_sl_hit(self):
-        # We start at 100. SL is at 90. TP mult is 2 (so TP is at 120).
-        prices = pd.Series([100, 95, 90, 89, 85, 80, 80, 80, 80, 80], index=self.dates)
-        sl_col = pd.Series([90] * 10, index=self.dates)
-
-        df = apply_triple_barrier(prices, sl_col, tp_mult=2.0, horizon=5)
-
-        # Starts at 100, hits 90 (<=90) at index 2.
-        self.assertEqual(df["label"].iloc[0], 0)
-        self.assertEqual(df["t1"].iloc[0], self.dates[2])
-        self.assertAlmostEqual(df["tbl_return"].iloc[0], 90 / 100 - 1.0)
-
-    def test_tp_hit(self):
-        # Prices increase, hitting TP.
-        prices = pd.Series(
-            [100, 105, 110, 120, 125, 130, 130, 130, 130, 130], index=self.dates
-        )
-        sl_col = pd.Series([90] * 10, index=self.dates)
-
-        df = apply_triple_barrier(prices, sl_col, tp_mult=2.0, horizon=5)
-
-        # Starts at 100, hits 120 (>=120) at index 3.
-        self.assertEqual(df["label"].iloc[0], 2)
-        self.assertEqual(df["t1"].iloc[0], self.dates[3])
-        self.assertAlmostEqual(df["tbl_return"].iloc[0], 120 / 100 - 1.0)
-
-    def test_timeout(self):
-        # Prices stay between SL and TP for the whole horizon (5 bars).
-        prices = pd.Series(
-            [100, 105, 100, 105, 100, 105, 100, 100, 100, 100], index=self.dates
-        )
-        sl_col = pd.Series([90] * 10, index=self.dates)
-
-        df = apply_triple_barrier(prices, sl_col, tp_mult=2.0, horizon=5)
-
-        # Horizon is 5, meaning if it starts at 0, it hits timeout at index 5.
-        self.assertEqual(df["label"].iloc[0], 1)
-        self.assertEqual(df["t1"].iloc[0], self.dates[5])
-        self.assertAlmostEqual(df["tbl_return"].iloc[0], 105 / 100 - 1.0)
-
-    def test_incomplete_window(self):
-        # No hit in the available bars, and the series ends before horizon ends.
-        prices = pd.Series([100, 105, 100], index=self.dates[:3])
-        sl_col = pd.Series([90] * 3, index=self.dates[:3])
-
-        df = apply_triple_barrier(prices, sl_col, tp_mult=2.0, horizon=5)
-
-        self.assertTrue(np.isnan(df["label"].iloc[0]))
-        self.assertTrue(pd.isna(df["t1"].iloc[0]))
-        self.assertTrue(np.isnan(df["tbl_return"].iloc[0]))
-
-    def test_tie_breaking(self):
-        # Hits SL and TP at the exact same timestep (offset 0 because of SL above price).
-        # Should be conservative and label as SL hit (0).
-        prices = pd.Series([100, 105, 100, 100, 100], index=self.dates[:5])
-        sl_col = pd.Series([110] * 5, index=self.dates[:5])
-        # TP = 100 + 1 * (100 - 110) = 90
-        # at offset 0, price is 100. 100 <= 110 (SL hit) and 100 >= 90 (TP hit).
-        # Both hit at offset 0.
-        df = apply_triple_barrier(prices, sl_col, tp_mult=1.0, horizon=3)
-
-        # Tie break conservative rule: label = 0 (SL)
-        self.assertEqual(df["label"].iloc[0], 0)
-        self.assertEqual(df["t1"].iloc[0], self.dates[0])
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert len(organiser.multi_asset) == len_before
+        assert "sample_weight" in organiser.multi_asset.columns
+        assert organiser.multi_asset["sample_weight"].isna().sum() == 0

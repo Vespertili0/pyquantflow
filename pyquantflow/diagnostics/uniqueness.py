@@ -61,9 +61,19 @@ def plot_sample_concurrency(
     if len(t0_idx_naive) == 0:
         raise ValueError("t1_series is empty or contains only NaTs")
 
+    unique_t0 = np.sort(t0_idx_naive.unique())
+    if len(unique_t0) >= 2:
+        median_delta = pd.Series(unique_t0).diff().median()
+        inferred_freq = "1h" if median_delta <= pd.Timedelta(hours=4) else "B"
+    else:
+        inferred_freq = "B"
     date_range = pd.date_range(
-        start=t0_idx_naive.min(), end=t1_vals_naive.max(), freq="B"
+        start=t0_idx_naive.min(), end=t1_vals_naive.max(), freq=inferred_freq
     )
+    if len(date_range) == 0:
+        date_range = pd.DatetimeIndex(
+            np.unique(np.concatenate([t0_idx_naive.values, t1_vals_naive.values]))
+        )
     bars = date_range.values  # numpy datetime64 array
 
     # 2. Difference-array concurrency
@@ -137,9 +147,15 @@ def plot_sample_concurrency(
             col=1,
         )
 
+    t0_plot = (
+        t0_idx_naive.tz_localize("UTC")
+        if hasattr(t0_idx_naive, "tz_localize")
+        else t0_idx_naive.dt.tz_localize("UTC")
+    )
+
     fig.add_trace(
         go.Scatter(
-            x=t0_dt,
+            x=t0_plot,
             y=u_i,
             mode="markers",
             name="Uniqueness u_i",
@@ -172,12 +188,22 @@ def plot_sample_concurrency(
         showlegend=False,
     )
 
+    # Kish's Effective Sample Size: N_eff = (sum w_i)^2 / sum w_i^2
+    # Scale-invariant (N_eff(c * w) == N_eff(w)) and bounded in [1, N].
+    weights = (
+        weight_series.dropna().to_numpy(dtype=float)
+        if weight_series is not None
+        else u_i
+    )
+    if len(weights) > 0 and np.sum(weights**2) > 0:
+        eff_sample_size = float((np.sum(weights) ** 2) / np.sum(weights**2))
+    else:
+        eff_sample_size = 0.0
+
     metadata = {
         "mean_uniqueness": float(u_i.mean()) if len(u_i) > 0 else 0.0,
         "peak_concurrency": int(c_t.max()) if len(c_t) > 0 else 0,
-        "effective_sample_size": float(weight_series.sum())
-        if weight_series is not None
-        else float(u_i.sum()),
+        "effective_sample_size": eff_sample_size,
         "pct_high_concurrency": float(high_conc_mask.sum() / len(c_t))
         if len(c_t) > 0
         else 0.0,

@@ -1,8 +1,13 @@
 import unittest
+import warnings
 from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, f1_score, log_loss
 from sklearn.model_selection import KFold
@@ -10,12 +15,19 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
+from pyquantflow.core.defaults import DEFAULT_FFD_D_GRID
+from pyquantflow.model.cross_validation import PurgedKFoldCV
 from pyquantflow.model.feature_evaluation import (
+    FeatureClusterer,
     FeatureEvaluator,
+    ImportanceEvaluator,
     StationaryTransformer,
     _adf_p_value,
     _adf_test_stat,
 )
+from tests.strategies import multi_asset_panel
+
+pytestmark = pytest.mark.offline
 
 
 class TestFeatureEvaluation(unittest.TestCase):
@@ -150,9 +162,10 @@ class TestFeatureEvaluation(unittest.TestCase):
             transformer.get_feature_names_out(), np.array(["feat1", "feat2"])
         )
 
-    def test_stationary_transformer_invalid_multiindex_fallback(self):
+    def test_stationary_transformer_invalid_multiindex_raises(self):
         """
-        Test fallback in fit() and transform() when MultiIndex lacks "ticker" level.
+        MultiIndex panels missing the 'ticker' level must fail fast via apply_by_ticker
+        instead of silently concatenating across assets.
         """
         idx = pd.MultiIndex.from_product(
             [pd.date_range("2020-01-01", periods=10), ["AAPL", "MSFT"]],
@@ -163,12 +176,8 @@ class TestFeatureEvaluation(unittest.TestCase):
         transformer = StationaryTransformer(
             d_grid=np.array([0.0, 0.5, 1.0]), z_mode="global"
         )
-        # Fit and transform should succeed by falling back to single-asset estimation path
-        transformer.fit(df_invalid)
-        self.assertIn("feat1", transformer.optimal_d_)
-
-        X_trans = transformer.transform(df_invalid)
-        self.assertEqual(X_trans.shape, df_invalid.shape)
+        with self.assertRaises(ValueError):
+            transformer.fit(df_invalid)
 
     def test_feature_evaluator_profiling(self):
         evaluator = FeatureEvaluator(
@@ -203,7 +212,7 @@ class TestFeatureEvaluation(unittest.TestCase):
 
         # feat1 and feat3 should likely be in the same cluster due to high correlation
         found_together = False
-        for c_id, cols in clusters.items():
+        for cols in clusters.values():
             if "feat1" in cols and "feat3" in cols:
                 found_together = True
         self.assertTrue(found_together)
@@ -228,7 +237,7 @@ class TestFeatureEvaluation(unittest.TestCase):
 
         # Check regime output structure
         self.assertTrue(len(results.keys()) > 0)
-        first_regime = list(results.keys())[0]
+        first_regime = next(iter(results.keys()))
         self.assertIn("MDA", results[first_regime])
         self.assertIn("SFI", results[first_regime])
         self.assertTrue(len(results[first_regime]["MDA"]) > 0)
@@ -269,7 +278,7 @@ class TestFeatureEvaluation(unittest.TestCase):
         )
 
         self.assertTrue(len(results) > 0)
-        first_regime = list(results.values())[0]
+        first_regime = next(iter(results.values()))
         mda_df = first_regime["MDA"]
         self.assertFalse(mda_df["mda_mean"].isna().all())
 
@@ -309,11 +318,20 @@ class TestFeatureEvaluation(unittest.TestCase):
         )
 
         self.assertTrue(len(results) > 0)
-        first_regime = list(results.values())[0]
+        first_regime = next(iter(results.values()))
         mda_df = first_regime["MDA"]
         self.assertFalse(mda_df["mda_mean"].isna().all())
 
     def test_feature_evaluator_gate1_pruning(self):
+        """
+        Gate 1 Memory Screening Invariant Reconciliation:
+        Gate 1 screens features based on two-sided autocorrelation magnitude (|ACF1| > tau).
+        Under finite samples (N=100), white noise has standard error 1/sqrt(N) = 0.10,
+        yielding empirical ACF1 = -0.122 after FFD and rolling standardisation.
+        Under the legacy one-sided check (ACF1 > 0.10), negative ACF1 was pruned regardless of magnitude.
+        With two-sided screening (|ACF1| > tau), threshold tau is set to 0.15 to separate
+        persistent AR(1) memory (|ACF1| ≈ 0.80) from finite-sample white noise fluctuations.
+        """
         idx = pd.MultiIndex.from_product(
             [pd.date_range("2020-01-01", periods=100), ["AAPL"]],
             names=["datetime", "ticker"],
@@ -336,20 +354,24 @@ class TestFeatureEvaluation(unittest.TestCase):
         evaluator = FeatureEvaluator(
             features=["ar1_feat", "white_noise"],
             target_col="target",
-            memory_threshold=0.10,
+            memory_threshold=0.15,
             significance_level=0.05,
         )
 
         df_trans = evaluator.fit_transform_features(df)
 
-        self.assertIn("ar1_feat", evaluator.features)
-        self.assertNotIn("white_noise", evaluator.features)
+        self.assertEqual(evaluator.features, ["ar1_feat", "white_noise"])
+        self.assertIn("ar1_feat", evaluator.selected_features_)
+        self.assertNotIn("white_noise", evaluator.selected_features_)
         self.assertIn("ar1_feat", df_trans.columns)
         self.assertNotIn("white_noise", df_trans.columns)
 
     def test_feature_evaluator_gate1_nan_fallback(self):
         """
-        Verify that features resulting in NaN for ACF1 memory check are kept.
+        Mathematical Invariant Reconciliation:
+        Constant features have zero variance and undefined/NaN autocorrelation.
+        Retaining uninformative features introduces singular covariance structures.
+        Gate 1 must prune zero-information features with NaN autocorrelation.
         """
         idx = pd.MultiIndex.from_product(
             [pd.date_range("2020-01-01", periods=10), ["AAPL"]],
@@ -368,7 +390,8 @@ class TestFeatureEvaluation(unittest.TestCase):
             memory_threshold=0.10,
         )
         evaluator.fit_transform_features(df)
-        self.assertIn("const_feat", evaluator.features)
+        self.assertEqual(evaluator.features, ["const_feat"])
+        self.assertNotIn("const_feat", evaluator.selected_features_)
 
     def test_feature_evaluator_freq_parameter(self):
         evaluator = FeatureEvaluator(
@@ -552,11 +575,17 @@ class TestFeatureEvaluation(unittest.TestCase):
         Test explicit cluster configuration and small entity boundary cases.
         """
         evaluator = FeatureEvaluator(features=["feat1"], target_col="target")
-        small_data = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
-        clusters = evaluator.cluster_entities(
-            small_data, method="correlation", n_clusters=None
+        collinear_data = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+        clusters_collinear = evaluator.cluster_entities(
+            collinear_data, method="correlation", n_clusters=None
         )
-        self.assertEqual(len(clusters), 2)
+        self.assertEqual(len(clusters_collinear), 1)
+
+        orthogonal_data = pd.DataFrame({"a": [1, -1, 1, -1], "b": [1, 1, -1, -1]})
+        clusters_orth = evaluator.cluster_entities(
+            orthogonal_data, method="correlation", n_clusters=None
+        )
+        self.assertEqual(len(clusters_orth), 2)
 
         data = pd.DataFrame(
             {
@@ -615,7 +644,7 @@ class TestFeatureEvaluation(unittest.TestCase):
             balance_classes=False,
         )
         self.assertTrue(len(results) > 0)
-        first_regime = list(results.values())[0]
+        first_regime = next(iter(results.values()))
         self.assertIn("MDA", first_regime)
         self.assertIn("SFI", first_regime)
 
@@ -693,7 +722,7 @@ class TestFeatureEvaluation(unittest.TestCase):
             needs_proba=False,
             balance_classes=False,
         )
-        first_regime = list(results.values())[0]
+        first_regime = next(iter(results.values()))
         self.assertTrue(np.isnan(first_regime["SFI"]["sfi_mean"].iloc[0]))
         self.assertTrue(np.isnan(first_regime["MDA"]["mda_mean"].iloc[0]))
 
@@ -759,6 +788,889 @@ class TestFeatureEvaluation(unittest.TestCase):
             all_feature_names,
             "'volume' (raw feature) must appear in importance_df.",
         )
+
+    def test_feature_evaluator_two_sided_memory_screening(self):
+        """
+        Verify two-sided Gate 1 memory screening:
+        Features with either strong positive momentum (ACF1 > 0) or strong
+        mean-reverting memory (ACF1 < 0) must survive, while zero-variance/constant
+        features with undefined autocorrelation must be strictly pruned.
+        """
+        n_samples = 100
+        dates = pd.date_range("2020-01-01", periods=n_samples)
+        rng = np.random.default_rng(42)
+
+        ar_neg = np.zeros(n_samples)
+        ar_pos = np.zeros(n_samples)
+        for t in range(1, n_samples):
+            ar_neg[t] = -0.75 * ar_neg[t - 1] + rng.normal(0, 1)
+            ar_pos[t] = 0.75 * ar_pos[t - 1] + rng.normal(0, 1)
+
+        df = pd.DataFrame(
+            {
+                "mean_reverting": ar_neg,
+                "momentum": ar_pos,
+                "zero_info_const": [55.0] * n_samples,
+                "target": rng.integers(0, 2, size=n_samples),
+            },
+            index=dates,
+        )
+
+        evaluator = FeatureEvaluator(
+            features=["mean_reverting", "momentum", "zero_info_const"],
+            target_col="target",
+            memory_threshold=0.10,
+        )
+        df_trans = evaluator.fit_transform_features(df)
+
+        self.assertEqual(
+            evaluator.features, ["mean_reverting", "momentum", "zero_info_const"]
+        )
+        self.assertIn("mean_reverting", evaluator.selected_features_)
+        self.assertIn("momentum", evaluator.selected_features_)
+        self.assertNotIn("zero_info_const", evaluator.selected_features_)
+        self.assertIn("mean_reverting", df_trans.columns)
+        self.assertIn("momentum", df_trans.columns)
+        self.assertNotIn("zero_info_const", df_trans.columns)
+
+    @settings(max_examples=15, deadline=None)
+    @given(
+        phi=st.sampled_from([-0.85, -0.65, 0.65, 0.85]),
+        memory_threshold=st.sampled_from([0.05, 0.10, 0.20]),
+        n_periods=st.sampled_from([120, 150]),
+    )
+    def test_property_gate1_two_sided_magnitude_invariance(
+        self, phi, memory_threshold, n_periods
+    ):
+        """
+        Hypothesis Property: Two-Sided Memory Screening Magnitude Invariance.
+        Features whose autocorrelation magnitude satisfies |ACF1| > tau must survive Gate 1
+        regardless of whether the autocorrelation sign is positive or negative.
+        Constant features with undefined autocorrelation must always be pruned.
+        """
+        dates = pd.date_range("2020-01-01", periods=n_periods)
+        rng = np.random.default_rng(12345)
+
+        ar_series = np.zeros(n_periods)
+        for t in range(1, n_periods):
+            ar_series[t] = phi * ar_series[t - 1] + rng.normal(0, 1)
+
+        df = pd.DataFrame(
+            {
+                "ar_feat": ar_series,
+                "const_feat": [42.0] * n_periods,
+                "target": rng.integers(0, 2, size=n_periods),
+            },
+            index=dates,
+        )
+
+        evaluator = FeatureEvaluator(
+            features=["ar_feat", "const_feat"],
+            target_col="target",
+            memory_threshold=memory_threshold,
+        )
+        evaluator.stationary_transformer.ffd_thres = 1e-2
+        evaluator.stationary_transformer.rolling_z_window = 10
+        df_trans = evaluator.fit_transform_features(df)
+
+        self.assertEqual(evaluator.features, ["ar_feat", "const_feat"])
+        self.assertIn("ar_feat", evaluator.selected_features_)
+        self.assertNotIn("const_feat", evaluator.selected_features_)
+        self.assertIn("ar_feat", df_trans.columns)
+        self.assertNotIn("const_feat", df_trans.columns)
+
+    @settings(max_examples=10, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=40, max_bars=60, tickers=("AAA", "BBB")))
+    def test_property_longitudinal_permutation_entity_isolation_and_sample_weighting(
+        self, panel
+    ):
+        """
+        Hypothesis Property: Longitudinal Entity Preservation & Validation Sample Weighting.
+        1. When evaluating importance on multi-asset panels, feature permutations
+           must preserve longitudinal entity structure (permuting within each ticker entity).
+        2. When weight_col is supplied, validation sample weights must be forwarded to the metric.
+        """
+        rng = np.random.default_rng(42)
+        n_rows = len(panel)
+        panel_df = panel.copy()
+        panel_df["target"] = rng.integers(0, 2, size=n_rows)
+        panel_df["weight"] = rng.uniform(0.5, 2.0, size=n_rows)
+
+        weights_received = []
+
+        def custom_metric(y_true, y_pred, sample_weight=None):
+            weights_received.append(sample_weight is not None)
+            return float(accuracy_score(y_true, y_pred, sample_weight=sample_weight))
+
+        evaluator = FeatureEvaluator(
+            features=["Open"],
+            raw_features=["Volume"],
+            target_col="target",
+            weight_col="weight",
+            cv=KFold(n_splits=2),
+            memory_threshold=-1.0,
+        )
+
+        df_trans = evaluator.fit_transform_features(panel_df).fillna(0)
+        results = evaluator.evaluate_importance(
+            df_trans,
+            estimator=DecisionTreeClassifier(max_depth=3, random_state=42),
+            metric=custom_metric,
+            greater_is_better=True,
+            needs_proba=False,
+            balance_classes=False,
+        )
+
+        self.assertTrue(len(results) > 0)
+        self.assertTrue(
+            any(weights_received),
+            "Validation sample weights must be received by metric during SFI/MDA evaluation.",
+        )
+        for regime_dict in results.values():
+            self.assertIn("MDA", regime_dict)
+            self.assertIn("SFI", regime_dict)
+            mda_df = regime_dict["MDA"]
+            self.assertFalse(mda_df.empty)
+            self.assertFalse(mda_df["mda_mean"].isna().all())
+
+    @settings(max_examples=10, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=35, max_bars=50, tickers=("AAA", "BBB")))
+    def test_property_stationary_transformer_multi_asset_consistency(self, panel):
+        """
+        Hypothesis Property: StationaryTransformer Multi-Asset Shape and Index Consistency.
+        Transforms multi-asset panels while strictly preserving MultiIndex levels,
+        feature dimensionality, and computing optimal d_ parameters per feature.
+        """
+        transformer = StationaryTransformer(d_grid=np.array([0.0, 0.5, 1.0]))
+        X = panel[["Open", "Close"]]
+        transformer.fit(X)
+        X_trans = transformer.transform(X)
+
+        self.assertEqual(X_trans.shape, X.shape)
+        self.assertTrue(isinstance(X_trans.index, pd.MultiIndex))
+        self.assertEqual(list(X_trans.index.names), ["datetime", "ticker"])
+        self.assertIn("Open", transformer.optimal_d_)
+        self.assertIn("Close", transformer.optimal_d_)
+
+
+class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
+    """Wave 2F Red -> Green TDD contracts for package decomposition and leakage removal."""
+
+    def test_package_submodules_and_public_exports(self):
+        """Package decomposition must expose stationarity, clustering, importance, and evaluator submodules."""
+        from pyquantflow.model.feature_evaluation import (
+            FeatureClusterer as PkgClusterer,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            FeatureEvaluator as PkgEvaluator,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            ImportanceEvaluator as PkgImportance,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            StationaryTransformer as PkgStationary,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            _adf_p_value as pkg_adf_p,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            _adf_test_stat as pkg_adf_t,
+        )
+        from pyquantflow.model.feature_evaluation import (
+            _import_tsfeatures as pkg_import_ts,
+        )
+        from pyquantflow.model.feature_evaluation.clustering import (
+            FeatureClusterer as SubClusterer,
+        )
+        from pyquantflow.model.feature_evaluation.clustering import (
+            _import_tsfeatures as sub_import_ts,
+        )
+        from pyquantflow.model.feature_evaluation.evaluator import (
+            FeatureEvaluator as SubEvaluator,
+        )
+        from pyquantflow.model.feature_evaluation.importance import (
+            ImportanceEvaluator as SubImportance,
+        )
+        from pyquantflow.model.feature_evaluation.stationarity import (
+            StationaryTransformer as SubStationary,
+        )
+
+        self.assertIs(PkgStationary, SubStationary)
+        self.assertIs(PkgClusterer, SubClusterer)
+        self.assertIs(PkgImportance, SubImportance)
+        self.assertIs(PkgEvaluator, SubEvaluator)
+        self.assertIs(pkg_import_ts, sub_import_ts)
+        self.assertIs(pkg_adf_t, _adf_test_stat)
+        self.assertIs(pkg_adf_p, _adf_p_value)
+
+    def test_stationary_transformer_sklearn_hygiene_and_z_mode_validation(self):
+        """No fitted attributes in __init__, immutable default d_grid, re-fit cleanup, and explicit z_mode validation."""
+        st_default = StationaryTransformer()
+        self.assertFalse(hasattr(st_default, "optimal_d_"))
+        self.assertFalse(hasattr(st_default, "z_mean_"))
+        self.assertFalse(hasattr(st_default, "z_std_"))
+        self.assertEqual(tuple(st_default.d_grid), DEFAULT_FFD_D_GRID)
+        with self.assertRaises((TypeError, ValueError)):
+            st_default.d_grid[0] = 99.0  # type: ignore[index]
+
+        with self.assertRaises(ValueError):
+            StationaryTransformer(z_mode="invalid_mode")
+
+        dates = pd.date_range("2023-01-01", periods=60, freq="1D", tz="UTC")
+        df1 = pd.DataFrame(
+            {"f1": np.linspace(1.0, 10.0, 60), "f2": np.sin(np.arange(60))},
+            index=dates,
+        )
+        st_default.fit(df1)
+        self.assertEqual(set(st_default.optimal_d_.keys()), {"f1", "f2"})
+
+        # Re-fitting on a single column must clear stale keys from previous fit
+        st_default.fit(df1[["f1"]])
+        self.assertEqual(set(st_default.optimal_d_.keys()), {"f1"})
+
+    def test_stationary_transformer_global_z_mode_per_ticker_isolation(self):
+        """Global z-mode must compute per-ticker mean/std without pooling scales across assets."""
+        dates = pd.date_range("2023-01-01", periods=100, freq="1D", tz="UTC")
+        rng = np.random.default_rng(7)
+        idx = pd.MultiIndex.from_product(
+            [dates, ["LOW", "HIGH"]], names=["datetime", "ticker"]
+        )
+        vals = np.empty(len(idx), dtype=float)
+        # LOW ~ N(10, 1), HIGH ~ N(10000, 100)
+        vals[0::2] = 10.0 + rng.normal(0.0, 1.0, size=len(dates))
+        vals[1::2] = 10000.0 + rng.normal(0.0, 100.0, size=len(dates))
+        X = pd.DataFrame({"feat": vals}, index=idx)
+
+        st_tx = StationaryTransformer(d_grid=np.array([0.0]), z_mode="global")
+        st_tx.fit(X)
+        X_trans = st_tx.transform(X)
+
+        low_vals = X_trans.xs("LOW", level="ticker")["feat"].dropna()
+        high_vals = X_trans.xs("HIGH", level="ticker")["feat"].dropna()
+        self.assertAlmostEqual(float(low_vals.mean()), 0.0, places=2)
+        self.assertAlmostEqual(float(low_vals.std()), 1.0, places=2)
+        self.assertAlmostEqual(float(high_vals.mean()), 0.0, places=2)
+        self.assertAlmostEqual(float(high_vals.std()), 1.0, places=2)
+
+    def test_stationary_transformer_no_fisher_underdifferencing(self):
+        """One stationary ticker must not force d=0.0 when another ticker is a random walk."""
+        dates = pd.date_range("2023-01-01", periods=120, freq="1D", tz="UTC")
+        rng = np.random.default_rng(123)
+        idx = pd.MultiIndex.from_product(
+            [dates, ["STAT", "RW"]], names=["datetime", "ticker"]
+        )
+        vals = np.empty(len(idx), dtype=float)
+        vals[0::2] = rng.normal(0.0, 1.0, size=len(dates))  # stationary white noise
+        vals[1::2] = 100.0 + np.cumsum(
+            rng.normal(0.0, 1.0, size=len(dates))
+        )  # unit root
+        X = pd.DataFrame({"price": vals}, index=idx)
+
+        st_tx = StationaryTransformer(
+            d_grid=np.array([0.0, 0.4, 0.8, 1.0]), ffd_thres=1e-2
+        )
+        st_tx.fit(X)
+        self.assertGreater(
+            st_tx.optimal_d_["price"],
+            0.0,
+            "One stationary ticker forced d=0.0 onto a random-walk ticker via Fisher pooling.",
+        )
+
+    def test_gate1_acf1_magnitude_aggregation_and_calendar_gap_safety(self):
+        """Opposite-sign ACF1 across tickers must not cancel to 0, and large gaps must not be correlated."""
+        dates = pd.date_range("2023-01-01", periods=100, freq="1D", tz="UTC")
+        rng = np.random.default_rng(99)
+        ar_pos = np.zeros(100)
+        ar_neg = np.zeros(100)
+        for t in range(1, 100):
+            ar_pos[t] = 0.75 * ar_pos[t - 1] + rng.normal(0.0, 1.0)
+            ar_neg[t] = -0.75 * ar_neg[t - 1] + rng.normal(0.0, 1.0)
+
+        idx = pd.MultiIndex.from_product(
+            [dates, ["POS", "NEG"]], names=["datetime", "ticker"]
+        )
+        vals = np.empty(len(idx), dtype=float)
+        vals[0::2] = ar_pos
+        vals[1::2] = ar_neg
+        df = pd.DataFrame(
+            {"opp_acf": vals, "target": rng.integers(0, 2, len(idx))}, index=idx
+        )
+
+        ev = FeatureEvaluator(
+            features=["opp_acf"],
+            target_col="target",
+            memory_threshold=0.30,
+            d_grid=np.array([0.0]),
+            rolling_z_window=10,
+        )
+        ev.fit_transform_features(df)
+        self.assertIn("opp_acf", ev.selected_features_)
+        self.assertEqual(ev.features, ["opp_acf"])
+
+        # Calendar gap safety: an extreme jump after a 60-day gap must not distort lag-1 ACF
+        d_pre = pd.date_range("2023-01-01", periods=10, freq="1D", tz="UTC")
+        d_post = pd.date_range("2023-06-01", periods=1, freq="1D", tz="UTC")
+        gapped_idx = d_pre.append(d_post)
+        gapped_series = pd.Series(
+            [1.0, -1.0] * 5 + [1e6],
+            index=gapped_idx,
+        )
+        from pyquantflow.model.feature_evaluation.evaluator import _safe_lag1_autocorr
+
+        self.assertAlmostEqual(_safe_lag1_autocorr(gapped_series), -1.0, places=6)
+
+    def test_feature_evaluator_validation_and_empty_train_mask_fail_fast(self):
+        """Disjoint features/raw_features validation, hyperparam exposure, and empty train mask ValueError."""
+        with self.assertRaises(ValueError):
+            FeatureEvaluator(features=["a", "b"], raw_features=["b"])
+
+        ev = FeatureEvaluator(
+            features=["a"],
+            d_grid=np.array([0.0, 0.5, 1.0]),
+            rolling_z_window=12,
+            ffd_thres=1e-2,
+            z_mode="global",
+        )
+        self.assertEqual(ev.stationary_transformer.rolling_z_window, 12)
+        self.assertEqual(ev.stationary_transformer.ffd_thres, 1e-2)
+        self.assertEqual(ev.stationary_transformer.z_mode, "global")
+
+        dates = pd.date_range("2023-05-01", periods=30, freq="1D", tz="UTC")
+        df = pd.DataFrame({"a": np.arange(30, dtype=float)}, index=dates)
+        with self.assertRaises(ValueError):
+            ev.fit_transform_features(df, cutoff_date="2023-01-01")
+
+    def test_clusterer_homogeneous_k1_integer_tickers_unified_ids_and_nan_handling(
+        self,
+    ):
+        """Allow k=1 for homogeneous universes, preserve int tickers, unify unique_id, and avoid 0.0 NaN injection."""
+        clusterer = FeatureClusterer(freq=1)
+
+        # Homogeneous 4-asset Euclidean profiles -> k=1
+        homo_profiles = pd.DataFrame(
+            {
+                "m1": [1.0, 1.0, 1.0, 1.0],
+                "m2": [2.0, 2.0, 2.0, 2.0],
+            },
+            index=["A", "B", "C", "D"],
+        )
+        homo_clusters = clusterer.cluster_entities(homo_profiles, method="euclidean")
+        self.assertEqual(len(homo_clusters), 1)
+
+        # Two-asset Euclidean profiles without explicit n_clusters -> k=1
+        two_profiles = pd.DataFrame(
+            {"m1": [1.0, 1.1], "m2": [2.0, 2.1]},
+            index=["A", "B"],
+        )
+        self.assertEqual(
+            len(clusterer.cluster_entities(two_profiles, method="euclidean")), 1
+        )
+
+        # No synthetic 0.0 injection on leading NaNs during correlation clustering
+        # Two features that are strictly negatively correlated (-1.0) on their valid tail,
+        # with shared leading NaNs. Injecting 0.0 on NaNs turns correlation positive/distorted.
+        tail = np.linspace(1.0, 10.0, 30)
+        fa = np.concatenate([np.full(20, np.nan), tail])
+        fb = np.concatenate([np.full(20, np.nan), 100.0 - tail])
+        df_nan = pd.DataFrame({"fa": fa, "fb": fb})
+        # Pairwise correlation on valid rows is -1.0 (dist = 1.0), so they are distinct clusters
+        nan_clusters = clusterer.cluster_entities(df_nan, method="correlation")
+        self.assertEqual(len(nan_clusters), 2)
+
+        # Unified unique_id format (MultiIndex [ticker, feature]) for single and multi-col
+        dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        idx_int = pd.MultiIndex.from_product(
+            [dates, [101, 202]], names=["datetime", "ticker"]
+        )
+        rng = np.random.default_rng(11)
+        df_int = pd.DataFrame(
+            {
+                "f1": rng.normal(size=len(idx_int)),
+                "f2": rng.normal(size=len(idx_int)),
+                "target": rng.integers(0, 2, len(idx_int)),
+            },
+            index=idx_int,
+        )
+        p1 = clusterer.compute_time_series_profiles(
+            df_int, ["f1"], groupby_level="ticker"
+        )
+        p2 = clusterer.compute_time_series_profiles(
+            df_int, ["f1", "f2"], groupby_level="ticker"
+        )
+        self.assertIsInstance(p1.index, pd.MultiIndex)
+        self.assertIsInstance(p2.index, pd.MultiIndex)
+        self.assertEqual(list(p1.index.names), ["ticker", "feature"])
+        self.assertEqual(list(p2.index.names), ["ticker", "feature"])
+
+        # Integer ticker IDs preserved through evaluate_importance
+        imp_eval = ImportanceEvaluator(
+            clusterer=clusterer,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            target_col="target",
+            weight_col=None,
+            t1_col=None,
+        )
+        res = imp_eval.evaluate_importance(
+            df_int,
+            estimator=DecisionTreeClassifier(max_depth=2, random_state=42),
+            metric=accuracy_score,
+            balance_classes=False,
+            needs_proba=False,
+            features=["f1", "f2"],
+        )
+        self.assertTrue(len(res) > 0)
+        regime_tickers = [
+            t for ents in imp_eval.regime_clusters_.values() for t in ents
+        ]
+        self.assertTrue(all(isinstance(t, (int, np.integer)) for t in regime_tickers))
+
+        # groupby_level=None on MultiIndex panel must not interleave duplicate ds
+        p_none = clusterer.compute_time_series_profiles(
+            df_int, ["f1", "f2"], groupby_level=None
+        )
+        self.assertEqual(set(p_none.index), {"f1", "f2"})
+
+    def test_import_tsfeatures_restores_warnings_warn(self):
+        """_import_tsfeatures must preserve warnings.warn."""
+        from pyquantflow.model.feature_evaluation import _import_tsfeatures
+
+        before = warnings.warn
+        _import_tsfeatures()
+        self.assertIs(warnings.warn, before)
+
+    def test_importance_evaluator_purged_t1_binding_and_cv_non_mutation(self):
+        """PurgedKFoldCV must receive per-call t1 without mutating cv.t1, and standard KFold + t1_col must fail."""
+        dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
+        rng = np.random.default_rng(5)
+        df = pd.DataFrame(
+            {
+                "f1": rng.normal(size=40),
+                "f2": rng.normal(size=40),
+                "target": rng.integers(0, 2, size=40),
+                # 10-day horizon overlapping across fold boundary
+                "t1": dates + pd.Timedelta(days=10),
+            },
+            index=dates,
+        )
+
+        # Standard KFold does not accept t1 -> must fail explicitly
+        bad_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=KFold(n_splits=2),
+            target_col="target",
+            weight_col=None,
+            t1_col="t1",
+        )
+        with self.assertRaises(TypeError):
+            bad_eval.evaluate_importance(
+                df,
+                estimator=DecisionTreeClassifier(random_state=0),
+                metric=accuracy_score,
+                needs_proba=False,
+                features=["f1", "f2"],
+            )
+
+        # PurgedKFoldCV with t1=None must receive t1 per split without mutating cv.t1
+        cv = PurgedKFoldCV(n_splits=2, embargo_pct=0.0)
+        seen_train_max_t1 = []
+        seen_val_min_t0 = []
+
+        class _RecordingClassifier(DecisionTreeClassifier):
+            def fit(self, X, y, sample_weight=None):
+                train_t1 = df.loc[X.index, "t1"]
+                seen_train_max_t1.append((X.index.min(), X.index.max(), train_t1))
+                return super().fit(X, y, sample_weight=sample_weight)
+
+            def predict(self, X):
+                seen_val_min_t0.append((X.index.min(), X.index.max()))
+                return super().predict(X)
+
+        good_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=cv,
+            target_col="target",
+            weight_col=None,
+            t1_col="t1",
+        )
+        good_eval.evaluate_importance(
+            df,
+            estimator=_RecordingClassifier(random_state=0),
+            metric=accuracy_score,
+            needs_proba=False,
+            balance_classes=False,
+            features=["f1", "f2"],
+        )
+        self.assertIsNone(cv.t1)
+        # In fold 0 (val = first 20 days), train rows start after day 20 (no earlier rows).
+        # In fold 1 (val = days 20..39), train rows before day 20 with t1 >= day 20 MUST be purged!
+        # Specifically for fold 1 (the last MDA fit), max train t1 must be < val_min
+        fold1_train_t1 = seen_train_max_t1[-1][2]
+        fold1_val_min = seen_val_min_t0[-1][0]
+        self.assertTrue((fold1_train_t1 < fold1_val_min).all())
+
+    def test_importance_evaluator_balance_classes_without_weight_col_and_fold_rng(self):
+        """balance_classes=True must apply weights even when weight_col=None, and RNG must advance across folds."""
+        dates = pd.date_range("2023-01-01", periods=60, freq="1D", tz="UTC")
+        rng = np.random.default_rng(12)
+        y = np.array([0] * 50 + [1] * 10)
+        rng.shuffle(y)
+        df = pd.DataFrame(
+            {"f1": np.arange(60, dtype=float), "target": y},
+            index=dates,
+        )
+
+        observed_sw = []
+        observed_val_orders = []
+
+        class _WeightCaptureClf(DummyClassifier):
+            def fit(self, X, y_in, sample_weight=None):
+                if sample_weight is not None:
+                    observed_sw.append(np.asarray(sample_weight).copy())
+                return super().fit(X, y_in, sample_weight=sample_weight)
+
+            def predict(self, X):
+                observed_val_orders.append(X["f1"].to_numpy().copy())
+                return super().predict(X)
+
+        imp_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            target_col="target",
+            weight_col=None,
+            t1_col=None,
+            random_state=42,
+        )
+        imp_eval.evaluate_importance(
+            df,
+            estimator=_WeightCaptureClf(strategy="prior"),
+            metric=accuracy_score,
+            balance_classes=True,
+            needs_proba=False,
+            features=["f1"],
+        )
+        self.assertTrue(
+            len(observed_sw) > 0,
+            "balance_classes=True did not pass sample_weight when weight_col=None",
+        )
+        self.assertGreater(np.std(observed_sw[0]), 0.0)
+
+        # Perturbed validation arrays from fold 0 and fold 1 (indices 2 and 5 in predict calls:
+        # per fold: SFI predict, MDA base predict, MDA pert predict)
+        pert_fold0 = observed_val_orders[2]
+        pert_fold1 = observed_val_orders[5]
+        self.assertFalse(
+            np.array_equal(pert_fold0 - pert_fold0.min(), pert_fold1 - pert_fold1.min())
+        )
+
+    def test_predict_for_metric_single_class_and_multiclass_alignment(self):
+        """Handle single-class (N, 1) binary folds and reordered multiclass classes_."""
+
+        class _SingleClassEst:
+            classes_ = np.array([0])
+
+            def predict_proba(self, X):
+                return np.ones((len(X), 1), dtype=float)
+
+        X_dummy = pd.DataFrame({"f1": [1.0, 2.0, 3.0]})
+        probs_0 = ImportanceEvaluator._predict_for_metric(
+            _SingleClassEst(),
+            X_dummy,
+            needs_proba=True,
+            metric_kwargs={"labels": [0, 1]},
+        )
+        np.testing.assert_allclose(probs_0, np.array([0.0, 0.0, 0.0]))
+
+        class _ReorderedMultiEst:
+            classes_ = np.array([2, 0, 1])
+
+            def predict_proba(self, X):
+                return np.tile([0.7, 0.2, 0.1], (len(X), 1))
+
+        probs_multi = ImportanceEvaluator._predict_for_metric(
+            _ReorderedMultiEst(),
+            X_dummy,
+            needs_proba=True,
+            metric_kwargs={"labels": [0, 1, 2]},
+        )
+        # Reordered from [2, 0, 1] -> [0, 1, 2] must give [0.2, 0.1, 0.7]
+        np.testing.assert_allclose(probs_multi[0], np.array([0.2, 0.1, 0.7]))
+
+    def test_single_failing_fold_and_sparse_singleton_ticker_mda(self):
+        """A single ValueError fold must warn without NaN-poisoning valid folds; 1-row tickers must still be perturbed."""
+        dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        rng = np.random.default_rng(77)
+        df = pd.DataFrame(
+            {
+                "f1": rng.normal(size=30),
+                "target": [0, 1] * 15,
+            },
+            index=dates,
+        )
+
+        call_count = {"n": 0}
+
+        def _flaky_metric(y_true, y_pred, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                raise ValueError("Single fold degenerate class error")
+            return float(accuracy_score(y_true, y_pred))
+
+        imp_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=PurgedKFoldCV(n_splits=3, embargo_pct=0.0),
+            target_col="target",
+            weight_col=None,
+            t1_col=None,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = imp_eval.evaluate_importance(
+                df,
+                estimator=DecisionTreeClassifier(random_state=0),
+                metric=_flaky_metric,
+                balance_classes=False,
+                needs_proba=False,
+                features=["f1"],
+            )
+        self.assertTrue(any("Single fold" in str(w.message) for w in caught))
+        sfi_mean = next(iter(res.values()))["SFI"]["sfi_mean"].iloc[0]
+        self.assertTrue(np.isfinite(sfi_mean))
+
+        # Sparse fold where every ticker in validation fold has only 1 row
+        d_sparse = pd.date_range("2023-01-01", periods=4, freq="1D", tz="UTC")
+        idx_sparse = pd.MultiIndex.from_product(
+            [d_sparse, ["T1", "T2", "T3"]], names=["datetime", "ticker"]
+        )
+        df_sparse = pd.DataFrame(
+            {
+                "f1": np.arange(len(idx_sparse), dtype=float),
+                "target": ([0, 1] * 6),
+            },
+            index=idx_sparse,
+        )
+        seen_pert_f1 = []
+
+        class _PertCaptureClf(DecisionTreeClassifier):
+            def predict(self, X):
+                seen_pert_f1.append(X["f1"].to_numpy().copy())
+                return super().predict(X)
+
+        # 4 splits on 4 dates -> each validation fold has exactly 1 date (1 row per ticker!)
+        sparse_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=PurgedKFoldCV(n_splits=4, embargo_pct=0.0),
+            target_col="target",
+            weight_col=None,
+            t1_col=None,
+            random_state=42,
+        )
+        sparse_eval.evaluate_importance(
+            df_sparse,
+            estimator=_PertCaptureClf(random_state=0),
+            metric=accuracy_score,
+            balance_classes=False,
+            needs_proba=False,
+            features=["f1"],
+        )
+        # In each fold, predict order is [SFI, MDA_base, MDA_pert]. Check MDA_pert != MDA_base!
+        any_perturbed = any(
+            not np.array_equal(seen_pert_f1[i + 1], seen_pert_f1[i + 2])
+            for i in range(0, len(seen_pert_f1), 3)
+        )
+        self.assertTrue(
+            any_perturbed,
+            "1-row tickers in sparse validation folds were left unpermuted.",
+        )
+
+    def test_per_fold_ordinal_encoding_unseen_category_no_leakage(self):
+        """Unseen category string in validation fold must not crash OrdinalEncoder or leak into training fit."""
+        dates = pd.date_range("2023-01-01", periods=20, freq="1D", tz="UTC")
+        cats = ["A", "B"] * 5 + ["C_UNSEEN"] * 10
+        df = pd.DataFrame(
+            {
+                "num": np.linspace(0.0, 1.0, 20),
+                "cat": cats,
+                "target": [0, 1] * 10,
+            },
+            index=dates,
+        )
+        imp_eval = ImportanceEvaluator(
+            clusterer=FeatureClusterer(),
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            target_col="target",
+            weight_col=None,
+            t1_col=None,
+        )
+        res = imp_eval.evaluate_importance(
+            df,
+            estimator=DecisionTreeClassifier(random_state=0),
+            metric=accuracy_score,
+            balance_classes=False,
+            needs_proba=False,
+            features=["num", "cat"],
+        )
+        self.assertTrue(len(res) > 0)
+
+    @settings(max_examples=10, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=50, max_bars=70, tickers=("AAA", "BBB")))
+    def test_property_gate1_invariant_to_post_cutoff_perturbations(self, panel):
+        """
+        Hypothesis Property: Gate 1 (d*, global z-stats, selected_features_, train transformed values)
+        must be 100% invariant to arbitrary perturbations on test rows (dt >= cutoff_date).
+        """
+        dt_vals = pd.to_datetime(panel.index.get_level_values("datetime"), utc=True)
+        unique_dts = np.sort(dt_vals.unique())
+        cutoff_ts = pd.Timestamp(unique_dts[int(len(unique_dts) * 0.65)])
+        if cutoff_ts.tzinfo is None:
+            cutoff_ts = cutoff_ts.tz_localize("UTC")
+        cutoff_str = cutoff_ts.isoformat()
+
+        panel_a = panel[["Open", "Close"]].copy()
+        panel_b = panel_a.copy()
+        test_mask = dt_vals >= cutoff_ts
+        panel_b.loc[test_mask, "Open"] = (
+            panel_b.loc[test_mask, "Open"] * 500.0 + 99999.0
+        )
+        panel_b.loc[test_mask, "Close"] = (
+            panel_b.loc[test_mask, "Close"] * -200.0 - 5000.0
+        )
+
+        ev_a = FeatureEvaluator(
+            features=["Open", "Close"],
+            d_grid=np.array([0.0, 0.5, 1.0]),
+            ffd_thres=1e-2,
+            rolling_z_window=10,
+            z_mode="global",
+            memory_threshold=0.05,
+        )
+        ev_b = FeatureEvaluator(
+            features=["Open", "Close"],
+            d_grid=np.array([0.0, 0.5, 1.0]),
+            ffd_thres=1e-2,
+            rolling_z_window=10,
+            z_mode="global",
+            memory_threshold=0.05,
+        )
+
+        out_a = ev_a.fit_transform_features(panel_a, cutoff_date=cutoff_str)
+        out_b = ev_b.fit_transform_features(panel_b, cutoff_date=cutoff_str)
+
+        self.assertEqual(
+            ev_a.stationary_transformer.optimal_d_,
+            ev_b.stationary_transformer.optimal_d_,
+        )
+        self.assertEqual(
+            ev_a.stationary_transformer.z_mean_, ev_b.stationary_transformer.z_mean_
+        )
+        self.assertEqual(
+            ev_a.stationary_transformer.z_std_, ev_b.stationary_transformer.z_std_
+        )
+        self.assertEqual(ev_a.selected_features_, ev_b.selected_features_)
+        train_mask = dt_vals < cutoff_ts
+        pd.testing.assert_frame_equal(out_a.loc[train_mask], out_b.loc[train_mask])
+
+    @settings(max_examples=8, deadline=None)
+    @given(panel=multi_asset_panel(min_bars=50, max_bars=70, tickers=("AAA", "BBB")))
+    def test_property_gate2_invariant_to_post_cutoff_and_t1_perturbations(self, panel):
+        """
+        Hypothesis Property: Gate 2 (regime clustering, correlation clustering, SFI/MDA scores)
+        must be 100% invariant to perturbations on rows with dt >= cutoff OR t1 >= cutoff.
+        """
+        rng = np.random.default_rng(123)
+        df_a = panel[["Open", "Close", "Volume"]].copy()
+        dt_vals = pd.to_datetime(df_a.index.get_level_values("datetime"), utc=True)
+        unique_dts = np.sort(dt_vals.unique())
+        cutoff_ts = pd.Timestamp(unique_dts[int(len(unique_dts) * 0.70)])
+        if cutoff_ts.tzinfo is None:
+            cutoff_ts = cutoff_ts.tz_localize("UTC")
+        cutoff_str = cutoff_ts.isoformat()
+
+        df_a["t1"] = dt_vals + pd.Timedelta(days=5)
+        df_a["target"] = rng.integers(0, 2, size=len(df_a))
+        df_a["weight"] = rng.uniform(0.5, 1.5, size=len(df_a))
+
+        df_b = df_a.copy()
+        t1_vals = pd.to_datetime(df_b["t1"], utc=True)
+        leak_mask = (dt_vals >= cutoff_ts) | (t1_vals >= cutoff_ts)
+        df_b.loc[leak_mask, "Open"] = 999999.0
+        df_b.loc[leak_mask, "Close"] = -999999.0
+        df_b.loc[leak_mask, "Volume"] = 1e9
+        df_b.loc[leak_mask, "target"] = 1 - df_b.loc[leak_mask, "target"]
+
+        ev_a = FeatureEvaluator(
+            features=["Open", "Close"],
+            raw_features=["Volume"],
+            target_col="target",
+            weight_col="weight",
+            t1_col="t1",
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.01),
+            memory_threshold=-1.0,
+        )
+        ev_b = FeatureEvaluator(
+            features=["Open", "Close"],
+            raw_features=["Volume"],
+            target_col="target",
+            weight_col="weight",
+            t1_col="t1",
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.01),
+            memory_threshold=-1.0,
+        )
+
+        ev_a.evaluate_importance(
+            df_a,
+            estimator=DecisionTreeClassifier(max_depth=3, random_state=42),
+            metric=accuracy_score,
+            needs_proba=False,
+            balance_classes=False,
+            cutoff_date=cutoff_str,
+            random_state=42,
+        )
+        ev_b.evaluate_importance(
+            df_b,
+            estimator=DecisionTreeClassifier(max_depth=3, random_state=42),
+            metric=accuracy_score,
+            needs_proba=False,
+            balance_classes=False,
+            cutoff_date=cutoff_str,
+            random_state=42,
+        )
+
+        self.assertEqual(ev_a.regime_clusters_, ev_b.regime_clusters_)
+        pd.testing.assert_frame_equal(ev_a.importance_df, ev_b.importance_df)
+
+    def test_safe_lag1_autocorr_multiindex_respects_calendar_gap_and_sorting(self):
+        """MultiIndex slices from groupby(level='ticker') must sort and skip >5x calendar gaps."""
+        from pyquantflow.model.feature_evaluation.evaluator import _safe_lag1_autocorr
+
+        idx_dt = pd.DatetimeIndex(
+            [
+                "2023-01-02",
+                "2023-01-03",
+                "2023-01-04",
+                "2023-06-01",
+                "2023-06-02",
+                "2023-06-03",
+            ],
+            tz="UTC",
+        )
+        mi = pd.MultiIndex.from_arrays(
+            [idx_dt, ["AAA"] * 6], names=["datetime", "ticker"]
+        )
+        s_mi = pd.Series([1.0, 2.0, 3.0, 100.0, 101.0, 102.0], index=mi)
+        for _, tk_s in s_mi.groupby(level="ticker", sort=False):
+            r_mi = _safe_lag1_autocorr(tk_s)
+            r_dt = _safe_lag1_autocorr(tk_s.droplevel("ticker"))
+            self.assertAlmostEqual(r_mi, r_dt, places=10)
+            self.assertAlmostEqual(r_mi, 1.0, places=10)
+
+    def test_cluster_correlation_matrix_does_not_double_correlate(self):
+        """Consensus clustering on a precomputed 2x2 correlation matrix must not re-correlate."""
+        fc = FeatureClusterer()
+        mean_corr = pd.DataFrame(
+            [[1.0, 0.9], [0.9, 1.0]], index=["f1", "f2"], columns=["f1", "f2"]
+        )
+        clusters = fc.cluster_correlation_matrix(mean_corr)
+        self.assertEqual(clusters, {1: ["f1", "f2"]})
 
 
 if __name__ == "__main__":

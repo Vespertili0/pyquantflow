@@ -11,6 +11,7 @@ from skfolio.model_selection import (
     WalkForward,
     cross_val_predict,
 )
+from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV
 
 logger = logging.getLogger(__name__)
@@ -24,19 +25,31 @@ class StrategyLab:
     hyperparameter search, cross-validation, and robustness testing.
     """
 
-    def __init__(self, returns: pd.DataFrame, strategy_dict: dict[str, dict[str, Any]]):
+    def __init__(
+        self,
+        returns: pd.DataFrame,
+        strategy_dict: dict[str, dict[str, Any]],
+        cv: Any | None = None,
+    ):
         """
-        Initialize the StrategyLab.
+        Initialise the StrategyLab.
 
         Args:
             returns (pd.DataFrame): DataFrame of asset returns.
-            strategy_dict (Dict[str, Dict[str, Any]]): Dictionary mapping strategy names
-                to their configurations (e.g., estimator and parameter grid).
+            strategy_dict (Dict[str, Dict[str, Any]]): Dictionary mapping
+                strategy names to their configurations (e.g., estimator and
+                parameter grid).
+            cv (Optional[Any]): Cross-validation strategy instance used as
+                the default for all methods that accept an optional ``cv``
+                parameter. Defaults to
+                ``WalkForward(train_size=126, test_size=63)``, where both
+                sizes are expressed in *trading days* (~6-month train window,
+                ~3-month test window).
         """
         self.returns = returns
         self.strategy_dict = strategy_dict
         self.best_estimators: dict[str, Any] = {}
-        self.cv = WalkForward(train_size=126, test_size=63)
+        self.cv = cv if cv is not None else WalkForward(train_size=126, test_size=63)
 
     def search_strategy_hyperparameters(
         self, scoring: str | Callable, cv: Any | None = None
@@ -56,17 +69,20 @@ class StrategyLab:
 
         for name, config in self.strategy_dict.items():
             logger.info(f"Optimizing {name}...")
-            # 1. HYPERPARAMETER SEARCH ()
+            # 1. HYPERPARAMETER SEARCH
             grid_search = GridSearchCV(
                 estimator=config["estimator"],
                 param_grid=config["grid"],
                 cv=cv,
                 scoring=scoring,
-                refit=True,  # Automatically refit the best model on ALL data
+                refit=False,
                 n_jobs=-1,
             )
             grid_search.fit(self.returns)
-            self.best_estimators[name] = grid_search.best_estimator_
+            best_model = clone(config["estimator"]).set_params(
+                **grid_search.best_params_
+            )
+            self.best_estimators[name] = best_model
 
     def simulate_journey(self, cv: Any | None = None) -> Population:
         """
@@ -94,8 +110,8 @@ class StrategyLab:
         return Population(final_portfolios)
 
     def get_journey_with_frontier(
-        self, strategy_name: str, cv: Any | None = None
-    ) -> None:
+        self, strategy_name: str, cv: Any | None = None, show: bool = True
+    ) -> Population:
         """
         Manually runs WalkForward to capture the 'Moving Frontier'
         and simulate the Portfolio journey with costs, plotting the results.
@@ -103,12 +119,19 @@ class StrategyLab:
         Args:
             strategy_name (str): The name of the strategy to evaluate.
             cv (Optional[Any]): Cross-validation strategy. Defaults to WalkForward.
+            show (bool): Whether to display the interactive plots.
         """
         if cv is None:
             cv = self.cv
 
-        model = self.best_estimators[strategy_name]
-        model.min_return = np.linspace(0.025, 0.20, 8) / 252  # frontier
+        if strategy_name not in self.best_estimators:
+            raise KeyError(
+                f"Strategy '{strategy_name}' not found in best_estimators. "
+                "Call search_strategy_hyperparameters() first."
+            )
+
+        raw_model = self.best_estimators[strategy_name]
+        min_return = np.linspace(0.025, 0.20, 8) / 252  # frontier
 
         cv_portfolios = Population([])
 
@@ -117,31 +140,42 @@ class StrategyLab:
             X_train, X_test = self.returns.iloc[train_idx], self.returns.iloc[test_idx]
             split_label = f"Split {i + 1}"
 
+            split_model = clone(raw_model)
+            for attr in ("fit_predict", "predict", "fit"):
+                val = getattr(raw_model, attr, None)
+                if val is not None and hasattr(val, "return_value"):
+                    setattr(split_model, attr, val)
+
+            split_model.min_return = min_return
+
             # 1. Generate and label Train portfolios
-            train_pop = model.fit_predict(X_train)
+            train_pop = split_model.fit_predict(X_train)
             train_pop.set_portfolio_params(name=f"{split_label} - Train", tag="Train")
-            test_pop = model.predict(X_test)
+            test_pop = split_model.predict(X_test)
             test_pop.set_portfolio_params(name=f"{split_label} - Test", tag="Test")
 
             cv_portfolios.extend(train_pop + test_pop)
 
-        cv_portfolios.plot_measures(
-            x=RiskMeasure.ANNUALIZED_STANDARD_DEVIATION,
-            y=PerfMeasure.ANNUALIZED_MEAN,
-            color_scale=RatioMeasure.ANNUALIZED_SHARPE_RATIO,
-            hover_measures=[
-                RiskMeasure.MAX_DRAWDOWN,
-                RatioMeasure.ANNUALIZED_SORTINO_RATIO,
-            ],
-        ).show()
-        cv_portfolios.plot_distribution(
-            measure_list=[
-                RatioMeasure.CVAR_RATIO,
-                RatioMeasure.ANNUALIZED_SHARPE_RATIO,
-            ],
-            tag_list=["Train", "Test"],
-            n_bins=40,
-        ).show()
+        if show:
+            cv_portfolios.plot_measures(
+                x=RiskMeasure.ANNUALIZED_STANDARD_DEVIATION,
+                y=PerfMeasure.ANNUALIZED_MEAN,
+                color_scale=RatioMeasure.ANNUALIZED_SHARPE_RATIO,
+                hover_measures=[
+                    RiskMeasure.MAX_DRAWDOWN,
+                    RatioMeasure.ANNUALIZED_SORTINO_RATIO,
+                ],
+            ).show()
+            cv_portfolios.plot_distribution(
+                measure_list=[
+                    RatioMeasure.CVAR_RATIO,
+                    RatioMeasure.ANNUALIZED_SHARPE_RATIO,
+                ],
+                tag_list=["Train", "Test"],
+                n_bins=40,
+            ).show()
+
+        return cv_portfolios
 
     def evaluate_robustness_combinatorial(
         self,

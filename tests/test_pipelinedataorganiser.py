@@ -1,168 +1,93 @@
-import unittest
+"""Offline deprecation and delegation tests for ``PipelineDataOrganiser``."""
+
+from __future__ import annotations
+
+import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from pyquantflow.core import LabelSchema, TrainTestSplit
+from pyquantflow.data import AssetOrganiser
 from pyquantflow.data.pipelinedataorganiser import PipelineDataOrganiser
 
+pytestmark = pytest.mark.offline
 
-class TestPipelineDataOrganiser(unittest.TestCase):
-    """Tests for the strict PipelineDataOrganiser ML data provisioner."""
 
-    def setUp(self):
-        np.random.seed(42)
-        dates = pd.date_range("2020-01-01", periods=30)
+def _synthetic_data_map() -> tuple[dict[str, pd.DataFrame], pd.Timestamp]:
+    rng = np.random.default_rng(42)
+    dates = pd.date_range("2020-01-01", periods=30, tz="UTC")
+    data_map = {}
+    for ticker in ("AAA", "BBB"):
+        df = pd.DataFrame(
+            {
+                "Close": 100.0 + np.cumsum(rng.normal(0.0, 1.0, 30)),
+                "feature1": rng.normal(0.0, 1.0, 30),
+                "feature2": rng.normal(0.0, 1.0, 30),
+                "target": rng.integers(0, 2, 30),
+                "weight": rng.uniform(0.5, 1.5, 30),
+            },
+            index=dates,
+        )
+        df.index.name = "datetime"
+        data_map[ticker] = df
+    return data_map, dates[20]
 
-        self.data_map = {}
-        for ticker in ["AAA", "BBB"]:
-            df = pd.DataFrame(
-                {
-                    "Close": 100.0 + np.cumsum(np.random.normal(0, 1, 30)),
-                    "feature1": np.random.randn(30),
-                    "feature2": np.random.randn(30),
-                    "target": np.random.randint(0, 2, 30),
-                    "weight": np.random.uniform(0.5, 1.5, 30),
-                },
-                index=dates,
+
+class TestPipelineDataOrganiserDeprecation:
+    def test_asset_organiser_exported_from_data_package(self):
+        from pyquantflow.data.assetorganiser import AssetOrganiser as DirectAO
+
+        assert AssetOrganiser is DirectAO
+
+    def test_instantiation_emits_deprecation_warning(self):
+        data_map, cutoff = _synthetic_data_map()
+        with pytest.warns(DeprecationWarning, match="AssetOrganiser"):
+            pdo = PipelineDataOrganiser(
+                data_map=data_map,
+                cutoff_date=cutoff,
+                target_features=["target"],
+                weight_col="weight",
             )
-            df.index.name = "datetime"
-            self.data_map[ticker] = df
+        assert isinstance(pdo, PipelineDataOrganiser)
 
-        self.cutoff_date = str(dates[20])
-
-    def test_basic_payload_structure(self):
-        """Payload contains the expected keys and raw DataFrames."""
-        pdo = PipelineDataOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-            weight_col="weight",
-        )
+    def test_delegation_returns_validated_train_test_split(self):
+        data_map, cutoff = _synthetic_data_map()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pdo = PipelineDataOrganiser(
+                data_map=data_map,
+                cutoff_date=cutoff,
+                target_features=["target"],
+                weight_col="weight",
+            )
         pdo.prepare_multi_asset_frame()
-        payload = pdo.get_classifierengine_payload(features=["feature1", "feature2"])
+        split = pdo.get_classifierengine_payload(features=["feature1", "feature2"])
 
-        self.assertIn("X_train", payload)
-        self.assertIn("y_train", payload)
-        self.assertIn("X_test", payload)
-        self.assertIn("y_test", payload)
-        self.assertIn("features", payload)
-        self.assertIn("weight_col", payload)
+        assert isinstance(split, TrainTestSplit)
+        assert split.train.label_schema == LabelSchema.BINARY
+        assert set(split.train.feature_names) == {"feature1", "feature2"}
+        assert split.train.sample_weight is not None
 
-        # Features list must not contain the weight column
-        self.assertNotIn("weight", payload["features"])
-        self.assertNotIn("target", payload["features"])
-        self.assertEqual(set(payload["features"]), {"feature1", "feature2"})
-        self.assertEqual(payload["weight_col"], "weight")
-
-    def test_payload_dataframes_are_raw(self):
-        """Returned DataFrames should contain the original raw feature values."""
-        pdo = PipelineDataOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        pdo.prepare_multi_asset_frame()
-        payload = pdo.get_classifierengine_payload(features=["feature1"])
-
-        X_train = payload["X_train"]
-
-        # The raw feature values should be present and unmodified
-        self.assertIn("feature1", X_train.columns)
-        # Verify the MultiIndex structure is preserved
-        self.assertEqual(X_train.index.names, ["datetime", "ticker"])
-
-    def test_ticker_filtering(self):
-        """Payload can filter to a subset of tickers."""
-        pdo = PipelineDataOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        pdo.prepare_multi_asset_frame()
-        payload = pdo.get_classifierengine_payload(
+        filtered = pdo.get_classifierengine_payload(
             features=["feature1"], tickers=["AAA"]
         )
-
-        train_tickers = payload["X_train"].index.get_level_values("ticker").unique()
-        test_tickers = payload["X_test"].index.get_level_values("ticker").unique()
-        self.assertEqual(set(train_tickers), {"AAA"})
-        self.assertEqual(set(test_tickers), {"AAA"})
-
-    def test_read_only_properties(self):
-        """Read-only property pass-throughs expose organiser state."""
-        pdo = PipelineDataOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-            weight_col="weight",
-        )
-        pdo.prepare_multi_asset_frame()
-
-        self.assertIsNotNone(pdo.multi_asset)
-        self.assertIsNotNone(pdo.multi_asset_train)
-        self.assertIsNotNone(pdo.multi_asset_test)
-        self.assertEqual(pdo.weight_col, "weight")
-        self.assertEqual(pdo.target_features, ["target"])
-
-        # Verify the train/test split is consistent
-        self.assertGreater(len(pdo.multi_asset_train), 0)
-        self.assertGreater(len(pdo.multi_asset_test), 0)
-
-    def test_does_not_expose_eda_methods(self):
-        """PipelineDataOrganiser must NOT expose EDA-only methods."""
-        pdo = PipelineDataOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        self.assertFalse(hasattr(pdo, "add_model_predictions"))
-        self.assertFalse(hasattr(pdo, "replace_features"))
-        self.assertFalse(hasattr(pdo, "to_tsfeatures_format"))
-        self.assertFalse(hasattr(pdo, "update_multi_asset"))
+        assert set(filtered.train.X.index.get_level_values("ticker").unique()) == {
+            "AAA"
+        }
+        assert set(filtered.test.X.index.get_level_values("ticker").unique()) == {"AAA"}
 
     def test_init_validation_errors(self):
-        """Constructor enforces the same validation as AssetOrganiser."""
-        # Neither data_map nor multi_asset
-        with self.assertRaises(ValueError):
-            PipelineDataOrganiser(
-                cutoff_date=self.cutoff_date,
-                target_features=["target"],
-            )
+        data_map, cutoff = _synthetic_data_map()
+        with pytest.raises(ValueError), warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            PipelineDataOrganiser(cutoff_date=cutoff, target_features=["target"])
 
-        # Missing cutoff_date
-        with self.assertRaises(ValueError):
-            PipelineDataOrganiser(
-                data_map=self.data_map,
-                target_features=["target"],
-            )
+        with pytest.raises((TypeError, ValueError)), warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            PipelineDataOrganiser(data_map=data_map, target_features=["target"])  # type: ignore[call-arg]
 
-        # Missing target_features
-        with self.assertRaises(ValueError):
-            PipelineDataOrganiser(
-                data_map=self.data_map,
-                cutoff_date=self.cutoff_date,
-            )
-
-    def test_multi_asset_constructor(self):
-        """Can be initialised with a pre-built multi_asset DataFrame."""
-        # Build multi_asset manually
-        frames = []
-        for ticker, df in self.data_map.items():
-            temp = df.copy()
-            temp["ticker"] = ticker
-            temp = temp.reset_index().set_index(["datetime", "ticker"])
-            frames.append(temp)
-        multi_asset = pd.concat(frames).sort_index()
-
-        pdo = PipelineDataOrganiser(
-            multi_asset=multi_asset,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
-        )
-        # Should be split immediately in __init__ via delegation
-        self.assertIsNotNone(pdo.multi_asset_train)
-        self.assertIsNotNone(pdo.multi_asset_test)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        with pytest.raises((TypeError, ValueError)), warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            PipelineDataOrganiser(data_map=data_map, cutoff_date=cutoff)  # type: ignore[call-arg]

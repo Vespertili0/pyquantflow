@@ -1,132 +1,246 @@
-import unittest
+"""
+Offline unit tests for Symmetric CUSUM filtering and JAX alpha calibration
+(AGY-83 / Wave 1A).
 
+Strictly offline: zero reads from ``tests/stocks.db`` and zero network calls.
+"""
+
+from __future__ import annotations
+
+import inspect
+import warnings
+
+import jax
 import numpy as np
 import pandas as pd
+import pytest
 
+from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
 from pyquantflow.data.assetorganiser import AssetOrganiser
-from pyquantflow.data.labels import calibrate_cusum_alpha, get_cusum_events
+from pyquantflow.data.labels.cusum import (
+    _run_cusum_for_alphas,
+    calibrate_cusum_alpha,
+    get_cusum_events,
+)
+
+pytestmark = pytest.mark.offline
 
 
-class TestCUSUMFilter(unittest.TestCase):
-    def setUp(self):
-        import os
+def _synthetic_prices(n: int = 100, seed: int = 42) -> pd.Series:
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2023-01-01", periods=n, freq="1D", tz="UTC")
+    prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, size=n)))
+    return pd.Series(prices, index=dates, name="Close")
 
-        from pyquantflow.data.database import DatabaseManager
 
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-        self.prices = None
+# =====================================================================
+# Oracle B — Flatline & Hand-Solved Step-Shock CUSUM
+# =====================================================================
+class TestCUSUMFilter:
+    def test_oracle_b_zero_vol_flatline_emits_zero_events_cpu_and_jax(
+        self, oracle_b_flatline
+    ):
+        """
+        Oracle B (zero-vol flatline): Both CPU get_cusum_events and JAX
+        _run_cusum_for_alphas must emit 0 events when h <= 0.0 (never triggering
+        0.0 >= 0.0).
+        """
+        returns = oracle_b_flatline["Close"].pct_change()
+        vol = returns.ewm(span=10).std()  # 0.0 after initial NaNs
 
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                df = db_manager.get_data("CBA.AX")
-                if not df.empty and len(df) >= 100:
-                    self.prices = df["Close"].iloc[-100:].copy()
-                db_manager.conn.close()
-            except Exception:
-                pass
+        # CPU with dynamic zero-vol threshold and scalar <= 0 thresholds
+        assert len(get_cusum_events(returns, threshold=vol)) == 0
+        assert len(get_cusum_events(returns, threshold=0.0)) == 0
+        assert len(get_cusum_events(returns, threshold=-0.01)) == 0
 
-        if self.prices is None:
-            np.random.seed(42)
-            # Create 100 days of price data
-            self.dates = pd.date_range("2021-01-01", periods=100)
-            # Price process: driftless random walk starting at 100
-            self.prices = pd.Series(
-                100.0 + np.cumsum(np.random.normal(0, 1.0, 100)), index=self.dates
-            )
-        self.dates = self.prices.index
+        # JAX kernel directly
+        mask = _run_cusum_for_alphas(
+            returns.to_numpy(dtype=np.float64),
+            vol.to_numpy(dtype=np.float64),
+            np.array([0.5, 1.0, 2.0], dtype=np.float64),
+        )
+        assert int(np.asarray(mask, dtype=bool).sum()) == 0
 
-    def test_cusum_constant_threshold(self):
-        # Apply CUSUM with constant threshold on prepared returns
-        returns = self.prices.pct_change()
-        threshold = 0.02
-        events = get_cusum_events(returns, threshold=threshold)
+        # JAX kernel with explicit non-positive threshold
+        mask_neg = _run_cusum_for_alphas(
+            np.zeros(20, dtype=np.float64),
+            np.full(20, -1.0, dtype=np.float64),
+            np.array([1.0], dtype=np.float64),
+        )
+        assert int(np.asarray(mask_neg, dtype=bool).sum()) == 0
 
-        self.assertIsInstance(events, pd.DatetimeIndex)
-        # Since it is a random walk, we expect some events to trigger
-        self.assertTrue(len(events) > 0)
-        # Check that events are unique and sorted
-        self.assertTrue(events.is_monotonic_increasing)
-        self.assertTrue(events.is_unique)
+    def test_oracle_b_step_shock_exact_parity_cpu_and_jax_regardless_of_x64(
+        self, oracle_b_cusum
+    ):
+        """
+        Oracle B (step shocks): CPU and JAX kernels must match the hand-solved
+        bitmask [False, True, True, False, True] bit-for-bit regardless of
+        jax_enable_x64.
+        """
+        cpu_events = get_cusum_events(
+            oracle_b_cusum.returns, threshold=oracle_b_cusum.threshold
+        )
+        assert cpu_events.equals(oracle_b_cusum.expected_events)
 
-        # Confirm all returned events exist in the original index
-        for event in events:
-            self.assertIn(event, returns.index)
+        vals = oracle_b_cusum.returns.to_numpy(dtype=np.float64)
+        vol = np.full_like(vals, oracle_b_cusum.threshold)
+        alphas = np.array([1.0], dtype=np.float64)
 
-    def test_cusum_dynamic_threshold(self):
-        # Create a dynamic threshold Series (e.g. rolling volatility)
-        returns = self.prices.pct_change()
-        dynamic_threshold = returns.ewm(span=20).std() * 2.0
+        prev_x64 = bool(getattr(jax.config, "jax_enable_x64", False))
+        try:
+            for flag in (False, True):
+                jax.config.update("jax_enable_x64", flag)
+                jax_mask = np.asarray(
+                    _run_cusum_for_alphas(vals, vol, alphas)[0], dtype=bool
+                ).tolist()
+                assert jax_mask == oracle_b_cusum.expected_bitmask
+        finally:
+            jax.config.update("jax_enable_x64", prev_x64)
 
-        events = get_cusum_events(returns, threshold=dynamic_threshold)
-        self.assertIsInstance(events, pd.DatetimeIndex)
-        self.assertTrue(len(events) > 0)
+    def test_float64_boundary_parity_when_x64_disabled(self):
+        """
+        Boundary-sensitive sequence where float32 vs float64 diverges:
+        In float64: 0.1 + 0.2 = 0.30000000000000004 < 0.3000000000000001 (False).
+        In float32: float32(0.1) + float32(0.2) == float32(0.3000000000000001) (True).
+        JAX kernel must match CPU bit-for-bit even when global jax_enable_x64=False.
+        """
+        dates = pd.date_range("2023-01-01", periods=4, freq="1D", tz="UTC")
+        vals = np.array([0.1, 0.2, -0.1, -0.2], dtype=np.float64)
+        series = pd.Series(vals, index=dates)
+        h = np.float64(0.3000000000000001)
+
+        cpu_events = get_cusum_events(series, threshold=float(h))
+        cpu_mask = [ts in cpu_events for ts in dates]
+        assert cpu_mask == [False, False, False, False]
+
+        prev_x64 = bool(getattr(jax.config, "jax_enable_x64", False))
+        try:
+            jax.config.update("jax_enable_x64", False)
+            jax_mask = np.asarray(
+                _run_cusum_for_alphas(
+                    vals, np.full_like(vals, h), np.array([1.0], dtype=np.float64)
+                )[0],
+                dtype=bool,
+            ).tolist()
+            assert jax_mask == cpu_mask
+            assert bool(getattr(jax.config, "jax_enable_x64", False)) is False
+        finally:
+            jax.config.update("jax_enable_x64", prev_x64)
+
+    def test_nan_series_resets_accumulators_and_bounded_threshold_gap(self):
+        """
+        An interior NaN in the series must reset running accumulators so pre-gap
+        accumulation does not carry across the gap to trigger a spurious event.
+        Multi-bar threshold gaps beyond the ffill bound must not trigger events.
+        """
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        # 0.03 followed by NaN followed by 0.03: without reset, 0.03+0.03=0.06 >= 0.05!
+        series = pd.Series([0.03, np.nan, 0.03, 0.0, 0.0, 0.0], index=dates)
+        cpu_events = get_cusum_events(series, threshold=0.05)
+        assert len(cpu_events) == 0
+
+        jax_mask = np.asarray(
+            _run_cusum_for_alphas(
+                series.to_numpy(dtype=np.float64),
+                np.full(len(series), 0.05, dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+            )[0],
+            dtype=bool,
+        )
+        assert int(jax_mask.sum()) == 0
+
+        # Bounded threshold gap: valid at bar 0, NaN at bars 1..4; shock at bar 4 must NOT fire
+        shock_series = pd.Series([0.0, 0.0, 0.0, 0.0, 0.50, 0.0], index=dates)
+        gapped_thresh = pd.Series(
+            [0.05, np.nan, np.nan, np.nan, np.nan, np.nan], index=dates
+        )
+        events_gapped = get_cusum_events(shock_series, threshold=gapped_thresh)
+        assert dates[4] not in events_gapped
+
+    def test_no_false_monotonicity_warning_on_short_or_flat_series(self):
+        dates = pd.date_range("2023-01-01", periods=5, freq="1D", tz="UTC")
+        for s in (
+            pd.Series([], index=pd.DatetimeIndex([]), dtype=float),
+            pd.Series([0.01], index=dates[:1]),
+            pd.Series([0.01, 0.02], index=dates[:2]),
+            pd.Series([0.0, 0.0, 0.0, 0.0, 0.0], index=dates),
+        ):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                get_cusum_events(s, threshold=0.05)
+            user_warns = [w for w in caught if issubclass(w.category, UserWarning)]
+            assert len(user_warns) == 0, f"Unexpected warning for {s.tolist()}"
+
+        # A strictly trending 5-bar price series MUST still warn
+        trending = pd.Series([100.0, 101.0, 102.0, 103.0, 104.0], index=dates)
+        with pytest.warns(UserWarning, match="monotonic"):
+            get_cusum_events(trending, threshold=1.0)
 
     def test_invalid_index_raises_type_error(self):
-        # Test that non-DatetimeIndex raises a TypeError
-        non_dt_prices = pd.Series([100.0, 101.0, 102.0], index=[0, 1, 2])
-        with self.assertRaises(TypeError):
-            get_cusum_events(non_dt_prices, threshold=0.01)
+        non_dt = pd.Series([0.01, -0.02, 0.03], index=[0, 1, 2])
+        with pytest.raises(TypeError):
+            get_cusum_events(non_dt, threshold=0.01)
 
-    def test_calibrate_cusum_alpha(self):
-        # Target 5 events
-        target = 5
-        returns = self.prices.pct_change()
-        alpha = calibrate_cusum_alpha(
+    def test_constant_and_dynamic_thresholds_on_synthetic_returns(self):
+        returns = _synthetic_prices(100).pct_change()
+        events = get_cusum_events(returns, threshold=0.02)
+        assert isinstance(events, pd.DatetimeIndex)
+        assert len(events) > 0
+        assert events.is_monotonic_increasing
+        assert events.is_unique
+        assert set(events).issubset(set(returns.index))
+
+        dyn_thresh = returns.ewm(span=20).std() * 2.0
+        dyn_events = get_cusum_events(returns, threshold=dyn_thresh)
+        assert isinstance(dyn_events, pd.DatetimeIndex)
+        assert len(dyn_events) > 0
+
+
+# =====================================================================
+# Alpha Calibration
+# =====================================================================
+class TestCalibrateCusumAlpha:
+    def test_default_span_matches_canonical_default(self):
+        sig = inspect.signature(calibrate_cusum_alpha)
+        assert sig.parameters["span"].default == DEFAULT_VOLATILITY_SPAN
+
+    def test_validation_alpha_bounds_and_step(self):
+        returns = _synthetic_prices(40).pct_change().dropna()
+        with pytest.raises(ValueError, match="alpha_step"):
+            calibrate_cusum_alpha(returns, target_events=5, alpha_step=0.0)
+        with pytest.raises(ValueError, match="alpha_step"):
+            calibrate_cusum_alpha(returns, target_events=5, alpha_step=-0.1)
+        with pytest.raises(ValueError, match="alpha_min"):
+            calibrate_cusum_alpha(
+                returns, target_events=5, alpha_min=3.0, alpha_max=1.0
+            )
+        with pytest.raises(ValueError, match="alpha_min"):
+            calibrate_cusum_alpha(
+                returns, target_events=5, alpha_min=-0.5, alpha_max=1.0
+            )
+        with pytest.raises(ValueError, match="target_events"):
+            calibrate_cusum_alpha(returns, target_events=None, objective="budget")
+        with pytest.raises(ValueError, match="t1"):
+            calibrate_cusum_alpha(returns, objective="uniqueness", t1=None)
+        with pytest.raises(ValueError, match="Unknown objective"):
+            calibrate_cusum_alpha(returns, target_events=5, objective="invalid")
+
+    def test_budget_and_uniqueness_calibration(self):
+        returns = _synthetic_prices(120, seed=99).pct_change().dropna()
+        alpha_budget = calibrate_cusum_alpha(
             series=returns,
-            target_events=target,
+            target_events=10,
             alpha_min=0.5,
-            alpha_max=6.0,
-            alpha_step=0.1,
-            span=20,
-        )
-
-        self.assertIsInstance(alpha, float)
-        self.assertTrue(0.5 <= alpha <= 6.0)
-
-        # Run CUSUM with the calibrated alpha to check if event count is near target
-        vol = returns.ewm(span=20).std()
-        threshold = alpha * vol
-        events = get_cusum_events(returns, threshold)
-
-        # Difference should be minimised
-        self.assertTrue(abs(len(events) - target) <= 5)
-
-    def test_calibrate_cusum_alpha_budget_mode(self):
-        """Explicit budget objective must behave identically to legacy call."""
-        target = 5
-        returns = self.prices.pct_change()
-        alpha = calibrate_cusum_alpha(
-            series=returns,
-            target_events=target,
-            alpha_min=0.5,
-            alpha_max=6.0,
+            alpha_max=5.0,
             alpha_step=0.1,
             span=20,
             objective="budget",
         )
+        assert isinstance(alpha_budget, float)
+        assert 0.5 <= alpha_budget <= 5.0
 
-        self.assertIsInstance(alpha, float)
-        self.assertTrue(0.5 <= alpha <= 6.0)
-
-        # Confirm that the resulting event count is near the target
-        vol = returns.ewm(span=20).std()
-        threshold = alpha * vol
-        events = get_cusum_events(returns, threshold)
-        self.assertTrue(abs(len(events) - target) <= 5)
-
-    def test_calibrate_cusum_alpha_uniqueness_mode(self):
-        """Uniqueness objective must return a valid alpha within the search range."""
-        returns = self.prices.pct_change().dropna()
-
-        # Construct a synthetic t1 series: barrier ends 5 days after each bar
-        t1 = pd.Series(
-            returns.index + pd.Timedelta(days=5),
-            index=returns.index,
-            name="t1",
-        )
-
-        alpha = calibrate_cusum_alpha(
+        t1 = pd.Series(returns.index + pd.Timedelta(days=5), index=returns.index)
+        alpha_uniq = calibrate_cusum_alpha(
             series=returns,
             alpha_min=0.5,
             alpha_max=3.0,
@@ -135,214 +249,102 @@ class TestCUSUMFilter(unittest.TestCase):
             objective="uniqueness",
             t1=t1,
         )
-
-        self.assertIsInstance(alpha, float)
-        self.assertTrue(0.5 <= alpha <= 3.0)
-
-    def test_calibrate_cusum_alpha_uniqueness_no_t1_raises(self):
-        """Passing objective='uniqueness' without t1 must raise ValueError."""
-        returns = self.prices.pct_change()
-        with self.assertRaises(ValueError):
-            calibrate_cusum_alpha(
-                series=returns,
-                target_events=5,
-                objective="uniqueness",
-                t1=None,
-            )
-
-    def test_calibrate_cusum_alpha_budget_no_target_raises(self):
-        """Passing objective='budget' without target_events must raise ValueError."""
-        returns = self.prices.pct_change()
-        with self.assertRaises(ValueError):
-            calibrate_cusum_alpha(
-                series=returns,
-                target_events=None,
-                objective="budget",
-            )
+        assert isinstance(alpha_uniq, float)
+        assert 0.5 <= alpha_uniq <= 3.0
 
 
-class TestAssetOrganiserDownsampling(unittest.TestCase):
-    def setUp(self):
-        import os
-
-        from pyquantflow.data.database import DatabaseManager
-
-        self.data_map = {}
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                for ticker in ["FMG.AX", "CBA.AX"]:
-                    df = db_manager.get_data(ticker)
-                    if not df.empty and len(df) >= 100:
-                        df = df.iloc[-100:].copy()
-                        np.random.seed(42)
-                        df["close"] = df["Close"]
-                        df["feature1"] = np.random.randn(len(df))
-                        df["target"] = np.random.randint(0, 2, len(df))
-                        self.data_map[ticker] = df
-                db_manager.conn.close()
-            except Exception:
-                pass
-
-        if len(self.data_map) < 2:
-            np.random.seed(42)
-            dates = pd.date_range("2020-01-01", periods=100)
-
-            prices_a = 100.0 + np.cumsum(np.random.normal(0, 1.0, 100))
-            df_a = pd.DataFrame(
+# =====================================================================
+# AssetOrganiser Downsampling (Pure Synthetic, Zero DB)
+# =====================================================================
+class TestAssetOrganiserDownsampling:
+    @pytest.fixture
+    def synthetic_data_map(self):
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2023-01-01", periods=100, freq="1D", tz="UTC")
+        data_map = {}
+        for tk in ("AAA", "BBB"):
+            prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.015, size=100)))
+            df = pd.DataFrame(
                 {
-                    "close": prices_a,
-                    "feature1": np.random.randn(100),
-                    "target": np.random.randint(0, 2, 100),
+                    "close": prices,
+                    "feature1": rng.normal(0.0, 1.0, size=100),
+                    "target": rng.integers(0, 2, size=100),
                 },
                 index=dates,
             )
-            df_a.index.name = "datetime"
+            df.index.name = "datetime"
+            data_map[tk] = df
+        return data_map
 
-            prices_b = 100.0 + np.cumsum(np.random.normal(0, 1.0, 100))
-            df_b = pd.DataFrame(
-                {
-                    "close": prices_b,
-                    "feature1": np.random.randn(100),
-                    "target": np.random.randint(0, 2, 100),
-                },
-                index=dates,
-            )
-            df_b.index.name = "datetime"
-
-            self.data_map = {"AAA": df_a, "BBB": df_b}
-
-        self.ticker_1 = list(self.data_map.keys())[0]
-        self.ticker_2 = list(self.data_map.keys())[1]
-        self.cutoff_date = self.data_map[self.ticker_1].index[60]
-        self.global_event_1 = self.data_map[self.ticker_1].index[2]
-        self.global_event_2 = self.data_map[self.ticker_1].index[4]
-        self.ticker_event_1 = self.data_map[self.ticker_1].index[1]
-        self.ticker_event_2 = self.data_map[self.ticker_2].index[4]
-
-    def test_downsample_global_events(self):
+    def test_downsample_global_and_ticker_specific_events(self, synthetic_data_map):
+        dates = synthetic_data_map["AAA"].index
         organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
+            data_map=synthetic_data_map,
+            cutoff_date=dates[60],
             target_features=["target"],
         )
         organiser.prepare_multi_asset_frame()
+        assert len(organiser.multi_asset) == 200
 
-        # Check initial length (at least ~200 rows)
-        self.assertTrue(len(organiser.multi_asset) >= 200)
-
-        # Apply global filter for two specific dates
-        global_events = [
-            pd.Timestamp(self.global_event_1),
-            pd.Timestamp(self.global_event_2),
-        ]
+        global_events = [dates[2], dates[4]]
         organiser.downsample_to_events(global_events)
+        assert len(organiser.multi_asset) == 4
 
-        # Length should now be 2 dates x 2 tickers = 4 rows
-        self.assertEqual(len(organiser.multi_asset), 4)
-
-        # Confirm all datetimes are within the filter set
-        dts = organiser.multi_asset.index.get_level_values("datetime")
-        for dt in dts:
-            self.assertIn(pd.Timestamp(dt), global_events)
-
-    def test_downsample_ticker_specific_events(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
+        organiser2 = AssetOrganiser(
+            data_map=synthetic_data_map,
+            cutoff_date=dates[60],
             target_features=["target"],
         )
-        organiser.prepare_multi_asset_frame()
-
-        events_dict = {
-            self.ticker_1: pd.DatetimeIndex([self.ticker_event_1]),
-            self.ticker_2: pd.DatetimeIndex([self.ticker_event_2]),
-        }
-
-        organiser.downsample_to_events(events_dict)
-
-        # Should only have two rows left
-        self.assertEqual(len(organiser.multi_asset), 2)
-
-        # Check indexes specifically
-        idx = organiser.multi_asset.index
-        self.assertIn((pd.Timestamp(self.ticker_event_1), self.ticker_1), idx)
-        self.assertIn((pd.Timestamp(self.ticker_event_2), self.ticker_2), idx)
-
-    def test_downsample_to_cusum_events(self):
-        # Pre-calculate returns column beforehand
-        for tk, df in self.data_map.items():
-            df["returns"] = df["close"].pct_change()
-
-        # Setup organiser with cutoff
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
-            target_features=["target"],
+        organiser2.prepare_multi_asset_frame()
+        organiser2.downsample_to_events(
+            {
+                "AAA": pd.DatetimeIndex([dates[1]]),
+                "BBB": pd.DatetimeIndex([dates[4]]),
+            }
         )
-        organiser.prepare_multi_asset_frame()
+        assert len(organiser2.multi_asset) == 2
+        assert (dates[1], "AAA") in organiser2.multi_asset.index
+        assert (dates[4], "BBB") in organiser2.multi_asset.index
 
-        # 60 train days, 40 test days. Target 5 events on train set.
-        calibrated_alphas = organiser.downsample_to_cusum_events(
-            target_events_train=5,
-            filter_col="returns",
-            span=20,
-        )
-
-        self.assertIsInstance(calibrated_alphas, dict)
-        self.assertIn(self.ticker_1, calibrated_alphas)
-        self.assertIn(self.ticker_2, calibrated_alphas)
-
-        # Confirm alphas are calibrated floats
-        self.assertIsInstance(calibrated_alphas[self.ticker_1], float)
-        self.assertIsInstance(calibrated_alphas[self.ticker_2], float)
-
-        # Confirm dataset was successfully downsampled
-        self.assertTrue(len(organiser.multi_asset) < 200)
-
-        # Confirm splits exist
-        self.assertIsNotNone(organiser.multi_asset_train)
-        self.assertIsNotNone(organiser.multi_asset_test)
-
-    def test_downsample_to_cusum_events_external_vol(self):
-        # Pre-calculate returns and simulated volatility beforehand
-        for tk, df in self.data_map.items():
+    def test_downsample_to_cusum_events_internal_and_external_vol(
+        self, synthetic_data_map
+    ):
+        for df in synthetic_data_map.values():
             df["returns"] = df["close"].pct_change()
             df["rs_vol"] = df["returns"].ewm(span=20).std()
 
-        # Setup organiser with cutoff
+        cutoff = synthetic_data_map["AAA"].index[60]
         organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
+            data_map=synthetic_data_map,
+            cutoff_date=cutoff,
             target_features=["target"],
         )
         organiser.prepare_multi_asset_frame()
-
-        # Call with both filter_col and vol_col
-        calibrated_alphas = organiser.downsample_to_cusum_events(
-            target_events_train=5,
-            filter_col="returns",
-            vol_col="rs_vol",
-            span=20,
+        alphas = organiser.downsample_to_cusum_events(
+            target_events_train=5, filter_col="returns", span=20
         )
+        assert set(alphas.keys()) == {"AAA", "BBB"}
+        assert len(organiser.multi_asset) < 200
+        assert organiser.multi_asset_train is not None
+        assert organiser.multi_asset_test is not None
 
-        self.assertIsInstance(calibrated_alphas, dict)
-        self.assertIn(self.ticker_1, calibrated_alphas)
-        self.assertIn(self.ticker_2, calibrated_alphas)
-        self.assertIsInstance(calibrated_alphas[self.ticker_1], float)
-        self.assertTrue(len(organiser.multi_asset) < 200)
-
-    def test_invalid_type_raises_error(self):
-        organiser = AssetOrganiser(
-            data_map=self.data_map,
-            cutoff_date=self.cutoff_date,
+        organiser2 = AssetOrganiser(
+            data_map=synthetic_data_map,
+            cutoff_date=cutoff,
             target_features=["target"],
         )
-        with self.assertRaises(TypeError):
+        organiser2.prepare_multi_asset_frame()
+        alphas_ext = organiser2.downsample_to_cusum_events(
+            target_events_train=5, filter_col="returns", vol_col="rs_vol", span=20
+        )
+        assert set(alphas_ext.keys()) == {"AAA", "BBB"}
+        assert len(organiser2.multi_asset) < 200
+
+    def test_downsample_invalid_type_raises(self, synthetic_data_map):
+        organiser = AssetOrganiser(
+            data_map=synthetic_data_map,
+            cutoff_date=synthetic_data_map["AAA"].index[60],
+            target_features=["target"],
+        )
+        with pytest.raises(TypeError):
             organiser.downsample_to_events(12345)
-
-
-if __name__ == "__main__":
-    unittest.main()

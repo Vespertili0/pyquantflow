@@ -49,10 +49,12 @@ class BatchBacktester:
         finalize_trades: bool,
         **strategy_params,
     ) -> dict[str, Any]:
-        """Validates Data and executes a single backtest."""
-        df = self._validate_data(df)
+        self._validate_data(df)
         if not isinstance(df.index, pd.DatetimeIndex):
             df.index = pd.to_datetime(df.index, utc=True)
+        elif df.index.tz is None:
+            df.index = df.index.tz_localize("UTC")
+        df = df.copy()
 
         # Adding margin to backtest instantiation allows size scaling and reduces margin errors natively if applicable
         # The margin argument requires a float in backtesting.py
@@ -271,10 +273,68 @@ class BatchBacktester:
         ]
 
         aggregated_values = {metric: [] for metric in metrics_to_average}
+        total_wins = 0.0
+        total_win_trades = 0
+        total_gross_profit = 0.0
+        total_gross_loss = 0.0
+        has_gross_profit_loss = False
+        trade_count_pfs: list[float] = []
+        trade_count_weights: list[int] = []
 
-        for sym, stats in results.items():
+        for stats in results.values():
             if "Error" in stats:
                 continue
+
+            # Track trade counts for pooled non-additive metrics
+            n_trades = stats.get("# Trades")
+            if n_trades is None:
+                n_trades = stats.get("Trades")
+            has_trades = n_trades is not None and not pd.isna(n_trades) and n_trades > 0
+
+            # Win Rate pooling: sum(Wins) / sum(Trades) to prevent Simpson's paradox
+            if (
+                has_trades
+                and "Win Rate [%]" in stats
+                and not pd.isna(stats["Win Rate [%]"])
+            ):
+                wins = float(n_trades) * (float(stats["Win Rate [%]"]) / 100.0)
+                total_wins += wins
+                total_win_trades += int(n_trades)
+
+            # Profit Factor pooling: sum(Gross Profit) / sum(|Gross Loss|)
+            gp = stats.get("Gross Profit")
+            gl = stats.get("Gross Loss")
+            if (
+                gp is not None
+                and gl is not None
+                and not pd.isna(gp)
+                and not pd.isna(gl)
+            ):
+                total_gross_profit += float(gp)
+                total_gross_loss += abs(float(gl))
+                has_gross_profit_loss = True
+            elif (
+                "_trades" in stats
+                and isinstance(stats["_trades"], pd.DataFrame)
+                and len(stats["_trades"]) > 0
+            ):
+                ret_col = (
+                    "ReturnPct" if "ReturnPct" in stats["_trades"].columns else "PnL"
+                )
+                if ret_col in stats["_trades"].columns:
+                    rets = stats["_trades"][ret_col]
+                    g_prof = float(rets[rets > 0].sum())
+                    g_loss = float(abs(rets[rets < 0].sum()))
+                    total_gross_profit += g_prof
+                    total_gross_loss += g_loss
+                    has_gross_profit_loss = True
+            elif (
+                has_trades
+                and "Profit Factor" in stats
+                and not pd.isna(stats["Profit Factor"])
+            ):
+                trade_count_pfs.append(float(stats["Profit Factor"]))
+                trade_count_weights.append(int(n_trades))
 
             for metric in metrics_to_average:
                 if metric in stats:
@@ -302,5 +362,23 @@ class BatchBacktester:
                     averages[metric] = avg
             else:
                 averages[metric] = np.nan
+
+        # Replace non-additive metrics with pooled calculations:
+        # 1. Pooled Win Rate = sum(Wins) / sum(Trades)
+        if total_win_trades > 0:
+            averages["Win Rate [%]"] = (total_wins / total_win_trades) * 100.0
+
+        # 2. Pooled Profit Factor = sum(Gross Profit) / sum(|Gross Loss|)
+        if has_gross_profit_loss:
+            if total_gross_loss > 0:
+                averages["Profit Factor"] = total_gross_profit / total_gross_loss
+            elif total_gross_profit > 0:
+                averages["Profit Factor"] = np.inf
+            else:
+                averages["Profit Factor"] = np.nan
+        elif trade_count_pfs and sum(trade_count_weights) > 0:
+            averages["Profit Factor"] = float(
+                np.average(trade_count_pfs, weights=trade_count_weights)
+            )
 
         return averages

@@ -2,6 +2,9 @@ import unittest
 
 import numpy as np
 import pandas as pd
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pyquantflow.data.features.fractional_differentiation import (
     _adf_p_value,
@@ -12,9 +15,19 @@ from pyquantflow.data.features.fractional_differentiation import (
 from pyquantflow.data.features.indicator import (
     EMA_RIBBON,
     FRACTIONAL_DIFF,
+    ICHIMOKU,
     ROGERSATCHELL,
     SADF_JAX,
 )
+from pyquantflow.data.features.sadf import get_sadf_jax
+from tests.oracles import (
+    oracle_c_high_below_low,
+    oracle_c_interior_nans,
+    oracle_c_short_t200_series,
+)
+from tests.strategies import multi_asset_panel, ohlcv_series
+
+pytestmark = pytest.mark.offline
 
 
 class TestADFScreenedFFD(unittest.TestCase):
@@ -145,6 +158,24 @@ class TestFRACTIONAL_DIFF(unittest.TestCase):
         self.assertEqual(len(result), len(series))
         self.assertEqual(result.index.names, ["datetime", "ticker"])
 
+    @settings(max_examples=15, deadline=None)
+    @given(
+        ohlcv=ohlcv_series(min_bars=40, max_bars=80),
+        d=st.sampled_from([0.5, 1.0]),
+    )
+    def test_hypothesis_fractional_diff_properties(self, ohlcv, d):
+        """
+        Property Test: FRACTIONAL_DIFF preserves array length, leading warm-up NaNs,
+        and for d=1.0 exactly reproduces first differencing across synthetic market regimes.
+        """
+        arr = ohlcv["Close"].values
+        result = FRACTIONAL_DIFF(arr, d=d)
+        self.assertIsInstance(result, np.ndarray)
+        self.assertEqual(len(result), len(arr))
+        self.assertTrue(np.isnan(result[0]))
+        if d == 1.0:
+            np.testing.assert_allclose(result[1:], np.diff(arr))
+
 
 class TestSADF_JAX(unittest.TestCase):
     """Tests for the SADF_JAX TA-Lib style indicator."""
@@ -245,6 +276,25 @@ class TestROGERSATCHELL(unittest.TestCase):
         self.assertTrue(np.all(np.isnan(vol)))
         self.assertEqual(len(vol), 20)
 
+    @settings(max_examples=15, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=40, max_bars=80))
+    def test_hypothesis_rogers_satchell_non_negative(self, ohlcv):
+        """
+        Property Test: Rogers-Satchell volatility estimator is strictly non-negative
+        across synthetic OHLCV regimes.
+        """
+        vol = ROGERSATCHELL(
+            ohlcv["High"].values,
+            ohlcv["Low"].values,
+            ohlcv["Open"].values,
+            ohlcv["Close"].values,
+            timeperiod=14,
+        )
+        self.assertEqual(len(vol), len(ohlcv))
+        valid_vol = vol[~np.isnan(vol)]
+        if len(valid_vol) > 0:
+            self.assertTrue(np.all(valid_vol >= 0.0))
+
 
 class TestEMA_RIBBON(unittest.TestCase):
     """Tests for the stationary Volatility-Scaled EMA Ribbon Engine."""
@@ -282,6 +332,259 @@ class TestEMA_RIBBON(unittest.TestCase):
         self.close[0] = -1.0
         with self.assertRaises(ValueError):
             EMA_RIBBON(self.open, self.high, self.low, self.close)
+
+    @settings(max_examples=15, deadline=None)
+    @given(ohlcv=ohlcv_series(min_bars=90, max_bars=150))
+    def test_hypothesis_ema_ribbon_rank_bounds_and_tie_neutrality(self, ohlcv):
+        """
+        Property Test: Cross-sectional Spearman rank correlation rho_t must remain
+        bounded in [-1.0, 1.0] across all generative price paths, and under zero cross-sectional
+        dispersion (flatline regimes), rho_t must strictly evaluate to 0.0.
+        """
+        periods = (5, 10, 15, 20, 25)
+        outputs = EMA_RIBBON(
+            ohlcv["Open"].values,
+            ohlcv["High"].values,
+            ohlcv["Low"].values,
+            ohlcv["Close"].values,
+            timeperiods=periods,
+        )
+        M = len(periods)
+        rho_t = outputs[M + 4]
+        valid_rho = rho_t[~np.isnan(rho_t)]
+        self.assertGreater(len(valid_rho), 0)
+        self.assertTrue(np.all(valid_rho >= -1.0 - 1e-5))
+        self.assertTrue(np.all(valid_rho <= 1.0 + 1e-5))
+
+        # Check flatline zero dispersion neutrality
+        if np.all(ohlcv["Close"].values == ohlcv["Close"].values[0]):
+            self.assertTrue(np.all(valid_rho == 0.0))
+
+    @settings(max_examples=10, deadline=None)
+    @given(
+        price=st.floats(min_value=10.0, max_value=200.0),
+        length=st.integers(min_value=350, max_value=450),
+    )
+    def test_hypothesis_ema_ribbon_exact_flatline_zero_dispersion(self, price, length):
+        """
+        Property Test: Strict verification that flatline pricing produces exactly rho_t = 0.0
+        and non-negative Rogers-Satchell volatility across default ribbon scales.
+        """
+        arr = np.full(length, price, dtype=np.float64)
+        outputs = EMA_RIBBON(arr, arr, arr, arr)
+        rho_t = outputs[14]
+        valid_rho = rho_t[~np.isnan(rho_t)]
+        self.assertGreater(len(valid_rho), 0)
+        np.testing.assert_array_equal(valid_rho, np.zeros_like(valid_rho))
+
+
+class TestWave1BIndicatorContracts:
+    """AGY-84 analytical Oracle C and MultiIndex isolation tests for indicators."""
+
+    def test_ema_ribbon_short_t200_raises_explicit_error(self):
+        """Series with len <= W_start must raise ValueError rather than silently returning all-NaN."""
+        df = oracle_c_short_t200_series(seed=42)
+        with pytest.raises(ValueError, match="W_start"):
+            EMA_RIBBON(df["Open"], df["High"], df["Low"], df["Close"])
+
+    def test_ema_ribbon_unsorted_timeperiods_matches_sorted(self):
+        df = oracle_c_short_t200_series(seed=42)
+        out_sorted = EMA_RIBBON(
+            df["Open"].values,
+            df["High"].values,
+            df["Low"].values,
+            df["Close"].values,
+            timeperiods=(5, 10, 20, 30),
+            rs_period=10,
+        )
+        out_unsorted = EMA_RIBBON(
+            df["Open"].values,
+            df["High"].values,
+            df["Low"].values,
+            df["Close"].values,
+            timeperiods=(30, 5, 20, 10),
+            rs_period=10,
+        )
+        for a, b in zip(out_sorted, out_unsorted, strict=True):
+            np.testing.assert_allclose(a, b, equal_nan=True)
+
+    def test_ema_ribbon_rejects_high_below_low(self):
+        df = oracle_c_high_below_low(n_bars=120)
+        with pytest.raises(ValueError, match="high"):
+            EMA_RIBBON(
+                df["Open"].values,
+                df["High"].values,
+                df["Low"].values,
+                df["Close"].values,
+                timeperiods=(5, 10, 15),
+                rs_period=5,
+            )
+
+    def test_ema_ribbon_preserves_post_warmup_interior_nans(self):
+        df = oracle_c_interior_nans(n_bars=120)
+        # Put an interior NaN strictly after W_start = max(15, 5)*3 = 45
+        # oracle_c_interior_nans already has NaN at index 50!
+        outputs = EMA_RIBBON(
+            df["Open"].values,
+            df["High"].values,
+            df["Low"].values,
+            df["Close"].values,
+            timeperiods=(5, 10, 15),
+            rs_period=5,
+        )
+        for arr in outputs:
+            assert np.isnan(arr[50]), "Post-W_start interior NaN must remain NaN."
+
+    def test_ema_ribbon_multiindex_isolation(self):
+        dates = pd.date_range("2023-01-01", periods=100, freq="1D", tz="UTC")
+        df_a = oracle_c_short_t200_series(seed=1).iloc[:100].copy()
+        df_b = oracle_c_short_t200_series(seed=2).iloc[:100].copy()
+        df_a.index = dates
+        df_b.index = dates
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
+
+        out_panel = EMA_RIBBON(
+            panel["Open"],
+            panel["High"],
+            panel["Low"],
+            panel["Close"],
+            timeperiods=(5, 10, 15),
+            rs_period=5,
+        )
+        out_b = EMA_RIBBON(
+            df_b["Open"],
+            df_b["High"],
+            df_b["Low"],
+            df_b["Close"],
+            timeperiods=(5, 10, 15),
+            rs_period=5,
+        )
+        b_mask = panel.index.get_level_values("ticker") == "BBB"
+        for arr_panel, arr_b in zip(out_panel, out_b, strict=True):
+            np.testing.assert_allclose(arr_panel[b_mask], arr_b, equal_nan=True)
+
+    def test_rogersatchell_strict_positive_and_high_ge_low(self):
+        df_bad = oracle_c_high_below_low(n_bars=40)
+        with pytest.raises(ValueError):
+            ROGERSATCHELL(
+                df_bad["High"].values,
+                df_bad["Low"].values,
+                df_bad["Open"].values,
+                df_bad["Close"].values,
+                timeperiod=10,
+            )
+
+        arr = np.full(40, 100.0)
+        arr[5] = 0.0
+        with pytest.raises(ValueError, match="positive"):
+            ROGERSATCHELL(arr, arr, arr, arr, timeperiod=10)
+
+    def test_rogersatchell_multiindex_isolation(self):
+        dates = pd.date_range("2023-01-01", periods=50, freq="1D", tz="UTC")
+        df_a = oracle_c_short_t200_series(seed=10).iloc[:50].copy()
+        df_b = oracle_c_short_t200_series(seed=20).iloc[:50].copy()
+        df_a.index = dates
+        df_b.index = dates
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
+
+        vol_panel = ROGERSATCHELL(
+            panel["High"], panel["Low"], panel["Open"], panel["Close"], timeperiod=10
+        )
+        vol_b = ROGERSATCHELL(
+            df_b["High"], df_b["Low"], df_b["Open"], df_b["Close"], timeperiod=10
+        )
+        b_mask = panel.index.get_level_values("ticker") == "BBB"
+        np.testing.assert_allclose(vol_panel[b_mask], vol_b, equal_nan=True)
+
+    def test_ichimoku_index_alignment_and_multiindex_isolation(self):
+        dates_a = pd.date_range("2023-01-01", periods=70, freq="1D", tz="UTC")
+        dates_b = pd.date_range("2023-01-02", periods=70, freq="1D", tz="UTC")
+        h = pd.Series(np.linspace(101, 170, 70), index=dates_a)
+        l = pd.Series(np.linspace(99, 168, 70), index=dates_b)
+
+        with pytest.raises(ValueError, match="indices"):
+            ICHIMOKU(h, l)
+
+        df_a = oracle_c_short_t200_series(seed=3).iloc[:70].copy()
+        df_b = oracle_c_short_t200_series(seed=4).iloc[:70].copy()
+        df_a.index = dates_a
+        df_b.index = dates_a
+        panel = pd.concat(
+            {"AAA": df_a, "BBB": df_b}, names=["ticker", "datetime"]
+        ).swaplevel()
+
+        out_panel = ICHIMOKU(panel["High"], panel["Low"])
+        out_b = ICHIMOKU(df_b["High"], df_b["Low"])
+        b_mask = panel.index.get_level_values("ticker") == "BBB"
+        for i in range(6):
+            np.testing.assert_allclose(out_panel[i][b_mask], out_b[i], equal_nan=True)
+        assert out_panel[6] is None
+
+    def test_fractional_diff_explicit_d_zero_naming_on_multiindex(self):
+        dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
+        idx = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        s = pd.Series(np.linspace(100.0, 180.0, len(idx)), index=idx)
+
+        res = FRACTIONAL_DIFF(s, d=0.0)
+        assert res.name == "frac_diff_0.0"
+
+    def test_sadf_jax_sm_poly_1_does_not_apply_log_and_validates_positive(self):
+        """
+        SADF_JAX with model='sm_poly_1' must NOT apply np.log() before delegating
+        to get_sadf_jax; models requiring log must reject non-positive prices.
+        """
+        df = oracle_c_short_t200_series(seed=5).iloc[:60]
+        close = df["Close"]
+
+        res_indicator = SADF_JAX(close, model="sm_poly_1", lags=1, min_length=15)
+        res_direct = get_sadf_jax(
+            close, model="sm_poly_1", lags=1, min_length=15
+        ).reindex(close.index)
+        np.testing.assert_allclose(
+            res_indicator.to_numpy(), res_direct.to_numpy(), equal_nan=True
+        )
+
+        # Non-positive prices must raise ValueError for log-transformed models
+        bad_prices = pd.Series(np.linspace(-10.0, 50.0, 60), index=close.index)
+        with pytest.raises(ValueError, match="positive"):
+            SADF_JAX(bad_prices, model="linear", lags=1, min_length=15)
+
+    @settings(max_examples=8, deadline=None)
+    @given(panel=multi_asset_panel(tickers=("AAA", "BBB"), min_bars=40, max_bars=60))
+    def test_hypothesis_rogersatchell_multiindex_non_negative(self, panel):
+        vol = ROGERSATCHELL(
+            panel["High"], panel["Low"], panel["Open"], panel["Close"], timeperiod=10
+        )
+        assert len(vol) == len(panel)
+        valid = vol[~np.isnan(vol)]
+        if len(valid) > 0:
+            assert np.all(valid >= 0.0)
+
+    def test_sadf_jax_no_trend_applies_log_and_validates_positive(self):
+        """
+        SADF_JAX with model='no_trend' must apply np.log() like 'linear'/'quadratic'
+        and reject non-positive price values.
+        """
+        df = oracle_c_short_t200_series(seed=5).iloc[:60]
+        close = df["Close"]
+
+        res_indicator = SADF_JAX(close, model="no_trend", lags=1, min_length=15)
+        res_direct = get_sadf_jax(
+            np.log(close), model="no_trend", lags=1, min_length=15
+        ).reindex(close.index)
+        np.testing.assert_allclose(
+            res_indicator.to_numpy(), res_direct.to_numpy(), equal_nan=True
+        )
+
+        bad_prices = pd.Series(np.linspace(-10.0, 50.0, 60), index=close.index)
+        with pytest.raises(ValueError, match="positive"):
+            SADF_JAX(bad_prices, model="no_trend", lags=1, min_length=15)
 
 
 if __name__ == "__main__":
