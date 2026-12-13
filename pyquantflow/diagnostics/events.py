@@ -11,13 +11,39 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.subplots
 
+from pyquantflow.core.panel import normalise_utc_index, normalise_utc_timestamps
+
 from ._renderer import PALETTE, DiagnosticResult, DiagnosticWarning, FigureFactory
+
+
+def _extract_events_utc(events: pd.DatetimeIndex | pd.Series) -> pd.DatetimeIndex:
+    """Normalises an events Series or DatetimeIndex into a UTC DatetimeIndex."""
+    if isinstance(events, pd.DatetimeIndex):
+        raw = events
+    elif isinstance(events, pd.Series) and pd.api.types.is_datetime64_any_dtype(events):
+        raw = pd.Index(events.values)
+    elif isinstance(events, pd.Series):
+        raw = events.index
+    else:
+        raw = pd.Index(events)
+    return pd.DatetimeIndex(normalise_utc_timestamps(raw))
+
+
+def _calendar_years_span(index: pd.Index) -> float:
+    """Computes exact fractional calendar years spanned by a sorted datetime index."""
+    if len(index) <= 1:
+        return 0.0
+    delta = index[-1] - index[0]
+    total_seconds = delta.total_seconds()
+    if total_seconds <= 0.0:
+        return 0.0
+    return float(total_seconds / (86400.0 * 365.25))
 
 
 def plot_cusum_events(
     df: pd.DataFrame,
     price_col: str = "Close",
-    events: pd.Series | None = None,
+    events: pd.Series | pd.DatetimeIndex | None = None,
     ticker: str = "unknown",
 ) -> DiagnosticResult:
     """
@@ -29,7 +55,7 @@ def plot_cusum_events(
         DataFrame containing price data. Uses OHLC columns if present, otherwise falls back to `price_col`.
     price_col : str, default="Close"
         Name of the price column to render if OHLC columns are missing.
-    events : Optional[pd.Series], default=None
+    events : Optional[pd.Series | pd.DatetimeIndex], default=None
         Series or DatetimeIndex of CUSUM event trigger timestamps.
     ticker : str, default="unknown"
         Symbol/name of the ticker for metadata logging.
@@ -41,6 +67,11 @@ def plot_cusum_events(
     """
     fig = FigureFactory.create()
 
+    is_dt_index = pd.api.types.is_datetime64_any_dtype(df.index)
+    if is_dt_index:
+        df = normalise_utc_index(df)
+    else:
+        df = df.copy()
     if not df.index.is_unique or not df.index.is_monotonic_increasing:
         df = df[~df.index.duplicated(keep="first")].sort_index()
 
@@ -67,33 +98,14 @@ def plot_cusum_events(
 
     if events is not None and len(events) > 0:
         n_events = len(events)
-        if len(df) > 1:
-            days = (df.index[-1] - df.index[0]).days
-            if days > 0:
-                event_density = n_events / (days / 365.25)
+        calendar_years = _calendar_years_span(df.index) if is_dt_index else 0.0
+        if calendar_years > 0.0:
+            event_density = n_events / calendar_years
 
-        if isinstance(events, pd.DatetimeIndex):
-            events_idx = events
-        else:
-            if isinstance(events, pd.Series) and pd.api.types.is_datetime64_any_dtype(
-                events
-            ):
-                events_idx = pd.DatetimeIndex(events.values)
-            elif isinstance(events, pd.Series):
-                events_idx = pd.DatetimeIndex(events.index)
-            else:
-                events_idx = pd.DatetimeIndex(events)
+        events_idx = _extract_events_utc(events) if is_dt_index else pd.Index(events)
 
-        if df.index.tz is None:
-            if getattr(events_idx, "tz", None) is not None:
-                events_idx = events_idx.tz_convert(None)
-        else:
-            if getattr(events_idx, "tz", None) is None:
-                events_idx = events_idx.tz_localize(df.index.tz)
-            elif events_idx.tz != df.index.tz:
-                events_idx = events_idx.tz_convert(df.index.tz)
-
-        y_vals = df[price_col].reindex(events_idx, method="nearest")
+        # Causal alignment (no lookahead to future bars)
+        y_vals = df[price_col].reindex(events_idx, method="ffill")
 
         fig.add_trace(
             go.Scatter(
@@ -130,7 +142,7 @@ def plot_multi_asset_events(
     multi_asset_df : pd.DataFrame
         MultiIndex DataFrame with levels ("datetime", "ticker").
     tickers : List[str]
-        List of ticker symbols to visualize.
+        List of ticker symbols to visualise.
     max_tickers : int, default=5
         Maximum number of subplots to render. Truncates and raises `DiagnosticWarning` if exceeded.
     events_map : Optional[Dict[str, pd.DatetimeIndex]], default=None
@@ -141,6 +153,13 @@ def plot_multi_asset_events(
     DiagnosticResult
         Contains the multi-subplot Plotly figure and metadata (`n_events`, `event_density`, `tickers`).
     """
+    if len(tickers) == 0:
+        fig = FigureFactory.create()
+        return DiagnosticResult(
+            figure=fig,
+            metadata={"n_events": 0, "event_density": 0.0, "tickers": []},
+        )
+
     if len(tickers) > max_tickers:
         warnings.warn(
             f"Number of tickers ({len(tickers)}) exceeds max_tickers ({max_tickers}). Truncating.",
@@ -163,6 +182,11 @@ def plot_multi_asset_events(
     for i, ticker in enumerate(tickers):
         row = i + 1
         df_tk = multi_asset_df.xs(ticker, level="ticker")
+        is_dt_index = pd.api.types.is_datetime64_any_dtype(df_tk.index)
+        if is_dt_index:
+            df_tk = normalise_utc_index(df_tk)
+        else:
+            df_tk = df_tk.copy()
         if not df_tk.index.is_unique or not df_tk.index.is_monotonic_increasing:
             df_tk = df_tk[~df_tk.index.duplicated(keep="first")].sort_index()
 
@@ -193,39 +217,21 @@ def plot_multi_asset_events(
                 col=1,
             )
 
-        if len(df_tk) > 1:
-            total_calendar_years += (df_tk.index[-1] - df_tk.index[0]).days / 365.25
-
         if events_map is not None and ticker in events_map:
             events = events_map[ticker]
             if events is not None and len(events) > 0:
                 n_events = len(events)
                 total_events += n_events
+                if is_dt_index:
+                    total_calendar_years += _calendar_years_span(df_tk.index)
 
                 price_col = "Close" if "Close" in df_tk.columns else df_tk.columns[0]
+                events_idx = (
+                    _extract_events_utc(events) if is_dt_index else pd.Index(events)
+                )
 
-                if isinstance(events, pd.DatetimeIndex):
-                    events_idx = events
-                else:
-                    if isinstance(
-                        events, pd.Series
-                    ) and pd.api.types.is_datetime64_any_dtype(events):
-                        events_idx = pd.DatetimeIndex(events.values)
-                    elif isinstance(events, pd.Series):
-                        events_idx = pd.DatetimeIndex(events.index)
-                    else:
-                        events_idx = pd.DatetimeIndex(events)
-
-                if df_tk.index.tz is None:
-                    if getattr(events_idx, "tz", None) is not None:
-                        events_idx = events_idx.tz_convert(None)
-                else:
-                    if getattr(events_idx, "tz", None) is None:
-                        events_idx = events_idx.tz_localize(df_tk.index.tz)
-                    elif events_idx.tz != df_tk.index.tz:
-                        events_idx = events_idx.tz_convert(df_tk.index.tz)
-
-                y_vals = df_tk[price_col].reindex(events_idx, method="nearest")
+                # Causal alignment (no lookahead to future bars)
+                y_vals = df_tk[price_col].reindex(events_idx, method="ffill")
 
                 fig.add_trace(
                     go.Scatter(

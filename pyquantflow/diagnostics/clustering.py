@@ -15,6 +15,74 @@ import scipy.spatial.distance as ssd
 from ._renderer import PALETTE, DiagnosticResult
 
 
+def _pooled_std(means: pd.Series, stds: pd.Series) -> float:
+    """Computes pooled standard deviation across regimes via Law of Total Variance."""
+    m = means.to_numpy(dtype=float)
+    s = stds.to_numpy(dtype=float)
+    valid = np.isfinite(m) & np.isfinite(s)
+    if not np.any(valid):
+        return 0.0
+    m = m[valid]
+    s = s[valid]
+    return float(np.sqrt(max(0.0, float(np.mean(s**2)) + float(np.var(m, ddof=0)))))
+
+
+def _aggregate_regimes(df_all: pd.DataFrame) -> pd.DataFrame:
+    """
+    Aggregates cluster importance across regimes without cross-regime cluster_id
+    label-switching corruption, using pooled dispersion for standard deviations.
+    """
+    if df_all.empty:
+        return pd.DataFrame(
+            columns=[
+                "cluster_id",
+                "features",
+                "sfi_mean",
+                "sfi_std",
+                "mda_mean",
+                "mda_std",
+            ]
+        )
+
+    work = df_all.copy()
+    if "features" not in work.columns:
+        work["features"] = work["cluster_id"].astype(str)
+
+    # Canonicalise feature membership so permuted cluster_ids across regimes align cleanly
+    work["_canonical_features"] = work["features"].apply(
+        lambda val: ", ".join(
+            sorted(f.strip() for f in str(val).split(",") if f.strip())
+        )
+    )
+
+    rows = []
+    used_ids: set[int] = set()
+    next_id = 1
+    for feat_key, grp in work.groupby("_canonical_features", sort=True):
+        candidate_ids = sorted(int(c) for c in grp["cluster_id"].dropna().unique())
+        if len(candidate_ids) == 1 and candidate_ids[0] not in used_ids:
+            cid = candidate_ids[0]
+        else:
+            while next_id in used_ids:
+                next_id += 1
+            cid = next_id
+            next_id += 1
+        used_ids.add(cid)
+
+        rows.append(
+            {
+                "cluster_id": cid,
+                "features": feat_key,
+                "sfi_mean": float(grp["sfi_mean"].mean()),
+                "sfi_std": _pooled_std(grp["sfi_mean"], grp["sfi_std"]),
+                "mda_mean": float(grp["mda_mean"].mean()),
+                "mda_std": _pooled_std(grp["mda_mean"], grp["mda_std"]),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
 def plot_feature_clusters(
     regime_results: dict[int, dict[str, pd.DataFrame]] | pd.DataFrame,
     correlation_matrix: pd.DataFrame,
@@ -37,7 +105,8 @@ def plot_feature_clusters(
     method : str, default="ward"
         Linkage method to use if computing linkage internally.
     regime_id : Optional[int], default=None
-        Specific regime ID to plot. If None, aggregates across all regimes.
+        Specific regime ID to plot. If None, aggregates across all regimes
+        by canonical feature membership with pooled dispersion.
 
     Returns
     -------
@@ -46,24 +115,16 @@ def plot_feature_clusters(
     """
     # 1. Prepare Data
     if isinstance(regime_results, pd.DataFrame):
-        # We received the consolidated DataFrame
         if regime_results.index.nlevels > 1:
             if regime_id is not None:
                 df = regime_results.loc[regime_id].copy().reset_index()
             else:
-                agg_dict = {
-                    "sfi_mean": "mean",
-                    "sfi_std": "mean",
-                    "mda_mean": "mean",
-                    "mda_std": "mean",
-                }
-                if "features" in regime_results.columns:
-                    agg_dict["features"] = "first"
-
-                df = regime_results.groupby(level=1).agg(agg_dict).reset_index()
-
-                if "features" not in df.columns:
-                    df["features"] = df.index.astype(str)
+                df_flat = regime_results.reset_index()
+                if "cluster_id" not in df_flat.columns:
+                    # Fallback to second index level name
+                    level_col = regime_results.index.names[1] or "level_1"
+                    df_flat = df_flat.rename(columns={level_col: "cluster_id"})
+                df = _aggregate_regimes(df_flat)
         else:
             df = regime_results.copy().reset_index()
             if "index" in df.columns:
@@ -71,7 +132,6 @@ def plot_feature_clusters(
             if "features" not in df.columns:
                 df["features"] = df.index.astype(str)
     else:
-        # We received the raw nested dict
         if regime_id is not None:
             if regime_id not in regime_results:
                 raise KeyError(f"Regime {regime_id} not found in regime_results")
@@ -80,42 +140,39 @@ def plot_feature_clusters(
             mda_df = regime_results[regime_id]["MDA"]
             df = sfi_df.join(mda_df[["mda_mean", "mda_std"]], how="outer").reset_index()
         else:
-            # Aggregate across regimes
             regime_dfs = []
-            for r_id, inner_dict in regime_results.items():
+            for inner_dict in regime_results.values():
                 sfi_df = inner_dict["SFI"]
                 mda_df = inner_dict["MDA"]
                 merged = sfi_df.join(mda_df[["mda_mean", "mda_std"]], how="outer")
                 regime_dfs.append(merged)
 
-            df_all = pd.concat(regime_dfs, axis=0).reset_index()
-            df = (
-                df_all.groupby("cluster_id")
-                .agg(
-                    {
-                        "features": "first",
-                        "sfi_mean": "mean",
-                        "sfi_std": "mean",
-                        "mda_mean": "mean",
-                        "mda_std": "mean",
-                    }
-                )
-                .reset_index()
+            df_all = (
+                pd.concat(regime_dfs, axis=0).reset_index()
+                if regime_dfs
+                else pd.DataFrame()
             )
+            df = _aggregate_regimes(df_all)
 
     # Build cluster assignments map
     cluster_assignments = {}
     for _, row in df.iterrows():
         c_id = int(row["cluster_id"])
         features_str = str(row["features"])
-        # Split features by comma and trim whitespace
         for feat in (f.strip() for f in features_str.split(",") if f.strip()):
             cluster_assignments[feat] = c_id
 
-    # 2. Linkage Computation
+    # 2. Linkage Computation (preserve 1.0 diagonal on constant features before distance)
     if linkage_matrix is None:
-        dist = np.sqrt(0.5 * (1 - correlation_matrix.fillna(0).clip(-1, 1)))
-        condensed = ssd.squareform(dist.values, checks=False)
+        corr_clean = (
+            correlation_matrix.fillna(0.0)
+            .clip(-1.0, 1.0)
+            .to_numpy(dtype=float, copy=True)
+        )
+        np.fill_diagonal(corr_clean, 1.0)
+        dist = np.sqrt(np.maximum(0.0, 0.5 * (1.0 - corr_clean)))
+        np.fill_diagonal(dist, 0.0)
+        condensed = ssd.squareform(dist, checks=False)
         linkage_matrix = sch.linkage(condensed, method=method)
 
     # Get dendrogram leaf ordering
@@ -149,7 +206,7 @@ def plot_feature_clusters(
             zmin=-1,
             zmax=1,
             showscale=True,
-            colorbar=dict(title="Correlation", x=0.5, thickness=15),
+            colorbar={"title": "Correlation", "x": 0.5, "thickness": 15},
         ),
         row=1,
         col=1,
@@ -174,7 +231,7 @@ def plot_feature_clusters(
                 name=f"{c_name} MDA",
                 x=[row["mda_mean"]],
                 y=[c_name],
-                error_x=dict(type="data", array=[row["mda_std"]], visible=True),
+                error_x={"type": "data", "array": [row["mda_std"]], "visible": True},
                 marker_color=c_colour,
                 orientation="h",
                 legendgroup=c_name,
@@ -189,7 +246,7 @@ def plot_feature_clusters(
                 name=f"{c_name} SFI",
                 x=[row["sfi_mean"]],
                 y=[c_name],
-                error_x=dict(type="data", array=[row["sfi_std"]], visible=True),
+                error_x={"type": "data", "array": [row["sfi_std"]], "visible": True},
                 marker_color=c_colour,
                 marker_pattern_shape="/",
                 orientation="h",
