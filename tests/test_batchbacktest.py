@@ -1,25 +1,35 @@
+import logging
+import sqlite3
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
-from pyquantflow.backtesting.batchbacktest import BatchBacktester
-from pyquantflow.data.assetorganiser import AssetOrganiser
+from pyquantflow.backtesting.batchbacktest import (
+    BatchBacktester,
+    aggregate_batch_statistics,
+)
+from pyquantflow.data.assetorganiser import AssetOrganiser, PipelineStage
 from pyquantflow.strategies.example_strategy import SmaCross
+from tests.strategies import ohlcv_series
 
 
 @pytest.fixture
 def sample_data():
     """Provides a valid sample DataFrame for backtesting."""
-    dates = pd.date_range(start="2023-01-01", periods=10, freq="D", tz="UTC")
+    rng = np.random.default_rng(42)
+    dates = pd.date_range(start="2023-01-01", periods=60, freq="D", tz="UTC")
+    close = 100.0 + np.cumsum(rng.normal(0.0, 1.0, size=60))
     df = pd.DataFrame(
         {
-            "Open": np.random.rand(10) * 10,
-            "High": np.random.rand(10) * 12,
-            "Low": np.random.rand(10) * 8,
-            "Close": np.random.rand(10) * 11,
-            "Volume": np.random.randint(100, 1000, 10),
+            "Open": close,
+            "High": close + 1.5,
+            "Low": close - 1.5,
+            "Close": close,
+            "Volume": rng.integers(100, 1000, size=60),
         },
         index=dates,
     )
@@ -29,15 +39,18 @@ def sample_data():
 @pytest.fixture
 def backtester():
     """Initialises a BatchBacktester with an in-memory database."""
-    return BatchBacktester(":memory:")
+    with BatchBacktester(":memory:") as bt:
+        yield bt
 
 
+@pytest.mark.offline
 def test_validate_data_valid(backtester, sample_data):
     """Test that a valid DataFrame passes validation unaltered."""
     validated = backtester._validate_data(sample_data)
     pd.testing.assert_frame_equal(validated, sample_data)
 
 
+@pytest.mark.offline
 def test_validate_data_missing_columns(backtester, sample_data):
     """Test that missing mandatory columns raise a ValueError."""
     df_missing = sample_data.drop(columns=["Close"])
@@ -45,44 +58,121 @@ def test_validate_data_missing_columns(backtester, sample_data):
         backtester._validate_data(df_missing)
 
 
-@patch("pyquantflow.backtesting.batchbacktest.Backtest")
-def test_run_single_backtest_success(mock_backtest, backtester, sample_data):
-    """Test the single backtest execution behaviour and timezone normalisation."""
-    mock_bt_instance = mock_backtest.return_value
-    mock_stats = MagicMock()
-    mock_stats.to_dict.return_value = {"Return [%]": 10.0, "Sharpe Ratio": 1.5}
-    mock_bt_instance.run.return_value = mock_stats
+@pytest.mark.offline
+def test_batch_backtester_context_manager_closes_db():
+    """Verify BatchBacktester closes its SQLite connection on context exit."""
+    with BatchBacktester(":memory:") as bt:
+        bt.results_db.conn.execute("SELECT 1")
 
-    # Use an object/string index (not a DatetimeIndex) to exercise the conversion
-    # branch. A tz-naive DatetimeIndex would pass the isinstance check and skip it.
-    df_str_index = sample_data.copy()
-    df_str_index.index = df_str_index.index.strftime("%Y-%m-%d")
-    assert not isinstance(df_str_index.index, pd.DatetimeIndex)
+    with pytest.raises(sqlite3.ProgrammingError):
+        bt.results_db.conn.execute("SELECT 1")
 
-    stats = backtester.run_single_backtest(
-        df=df_str_index,
+
+@pytest.mark.offline
+def test_run_single_backtest_does_not_mutate_caller_dataframe(backtester, sample_data):
+    """Caller DataFrame and its index must remain byte-for-byte untouched."""
+    # 1. String index
+    df_str = sample_data.copy()
+    df_str.index = df_str.index.strftime("%Y-%m-%d")
+    df_str_before = df_str.copy(deep=True)
+
+    backtester.run_single_backtest(
+        df=df_str,
         strategy_class=SmaCross,
-        cash=10000,
+        cash=10_000.0,
         commission=0.0,
+        spread=0.0,
         trade_on_close=False,
         finalize_trades=True,
-        margin=0.5,
-        custom_param=123,
     )
+    pd.testing.assert_frame_equal(df_str, df_str_before, check_exact=True)
+    assert not isinstance(df_str.index, pd.DatetimeIndex)
 
-    # After calling run_single_backtest the index should be a UTC DatetimeIndex
-    assert isinstance(df_str_index.index, pd.DatetimeIndex)
-    assert df_str_index.index.tz is not None
+    # 2. Timezone-naive DatetimeIndex
+    df_naive = sample_data.copy()
+    df_naive.index = df_naive.index.tz_localize(None)
+    df_naive_before = df_naive.copy(deep=True)
+
+    backtester.run_single_backtest(
+        df=df_naive,
+        strategy_class=SmaCross,
+        cash=10_000.0,
+        commission=0.0,
+        spread=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    pd.testing.assert_frame_equal(df_naive, df_naive_before, check_exact=True)
+    assert df_naive.index.tz is None
+
+    # 3. Non-UTC timezone-aware DatetimeIndex
+    df_syd = sample_data.copy()
+    df_syd.index = df_syd.index.tz_convert("Australia/Sydney")
+    df_syd_before = df_syd.copy(deep=True)
+
+    backtester.run_single_backtest(
+        df=df_syd,
+        strategy_class=SmaCross,
+        cash=10_000.0,
+        commission=0.0,
+        spread=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    pd.testing.assert_frame_equal(df_syd, df_syd_before, check_exact=True)
+    assert str(df_syd.index.tz) == "Australia/Sydney"
+
+
+@pytest.mark.offline
+@patch("pyquantflow.backtesting.batchbacktest.Backtest")
+def test_run_single_backtest_forwards_spread_and_commission(
+    mock_backtest, backtester, sample_data
+):
+    """Verify spread, commission, margin, and strategy params are forwarded cleanly."""
+    mock_bt_instance = mock_backtest.return_value
+    mock_stats = MagicMock()
+    mock_stats.to_dict.return_value = {"Return [%]": 10.0}
+    mock_bt_instance.run.return_value = mock_stats
+
+    stats = backtester.run_single_backtest(
+        df=sample_data,
+        strategy_class=SmaCross,
+        cash=25_000.0,
+        commission=0.001,
+        spread=0.0005,
+        trade_on_close=True,
+        finalize_trades=True,
+        margin=0.5,
+        n1=5,
+    )
 
     mock_backtest.assert_called_once()
     kwargs = mock_backtest.call_args[1]
+    assert kwargs["cash"] == 25_000.0
+    assert kwargs["commission"] == 0.001
+    assert kwargs["spread"] == 0.0005
     assert kwargs["margin"] == 0.5
-    assert kwargs["cash"] == 10000
+    assert kwargs["trade_on_close"] is True
+    mock_bt_instance.run.assert_called_once_with(n1=5)
+    assert stats == {"Return [%]": 10.0}
 
-    mock_bt_instance.run.assert_called_once_with(custom_param=123)
-    assert stats == {"Return [%]": 10.0, "Sharpe Ratio": 1.5}
+
+@pytest.mark.offline
+def test_run_batch_backtest_default_commission_is_zero(sample_data):
+    """Default commission must be explicit 0.0 (not arbitrary (3.0, 0.0))."""
+    with (
+        BatchBacktester(":memory:") as bt,
+        patch.object(
+            bt, "run_single_backtest", return_value={"Return [%]": 1.0}
+        ) as mock_run,
+    ):
+        bt.run_batch_backtest(SmaCross, data=sample_data)
+        kwargs = mock_run.call_args.kwargs
+        assert kwargs["commission"] == 0.0
+        assert kwargs["spread"] == 0.0
 
 
+@pytest.mark.offline
 def test_run_batch_backtest_conflict(backtester, sample_data):
     """Test that providing both data and asset_organiser raises an error."""
     organiser = MagicMock(spec=AssetOrganiser)
@@ -94,15 +184,24 @@ def test_run_batch_backtest_conflict(backtester, sample_data):
         )
 
 
-def test_run_batch_backtest_no_data(backtester):
-    """Test behaviour when neither data nor asset_organiser is provided."""
-    results = backtester.run_batch_backtest(SmaCross)
-    expected = {"individual_results": {}, "average_metrics": {}}
-    assert backtester.results == expected
-    # The no-data branch returns self.results directly (not just average_metrics)
-    assert results == expected
+@pytest.mark.offline
+def test_run_batch_backtest_empty_return_schema_consistent(backtester):
+    """Empty and missing-test-data runs must return flat average_metrics dict `{}`."""
+    res_no_data = backtester.run_batch_backtest(SmaCross)
+    assert res_no_data == {}
+    assert backtester.results == {"individual_results": {}, "average_metrics": {}}
+
+    organiser = MagicMock(spec=AssetOrganiser)
+    organiser.multi_asset_test = None
+    organiser._is_downsampled = False
+    organiser.stage = PipelineStage.UNPREPARED
+    organiser.cusum_events_map = None
+    res_no_test = backtester.run_batch_backtest(SmaCross, asset_organiser=organiser)
+    assert res_no_test == {}
+    assert backtester.results == {"individual_results": {}, "average_metrics": {}}
 
 
+@pytest.mark.offline
 def test_run_batch_backtest_invalid_data(backtester):
     """Test behaviour when data is not a DataFrame or dictionary."""
     with pytest.raises(
@@ -111,152 +210,338 @@ def test_run_batch_backtest_invalid_data(backtester):
         backtester.run_batch_backtest(SmaCross, data=[1, 2, 3])
 
 
-@patch.object(BatchBacktester, "run_single_backtest")
-def test_run_batch_backtest_single_df(mock_run_single, backtester, sample_data):
-    """Test execution with a single DataFrame."""
-    mock_run_single.return_value = {"Return [%]": 5.0}
-
-    # symbols="all" should default to "asset"
-    avg = backtester.run_batch_backtest(SmaCross, data=sample_data)
-    assert "asset" in backtester.results["individual_results"]
-    assert avg["Return [%]"] == 5.0
-
-    # symbols=["CUSTOM"]
-    backtester.run_batch_backtest(SmaCross, data=sample_data, symbols=["CUSTOM"])
-    assert "CUSTOM" in backtester.results["individual_results"]
-
-
-@patch.object(BatchBacktester, "run_single_backtest")
-def test_run_batch_backtest_dict(mock_run_single, backtester, sample_data):
-    """Test execution with a dictionary of DataFrames."""
-    mock_run_single.side_effect = [{"Return [%]": 2.0}, {"Return [%]": 4.0}]
-    data_map = {"SYM1": sample_data, "SYM2": sample_data}
-
-    avg = backtester.run_batch_backtest(SmaCross, data=data_map)
+@pytest.mark.offline
+def test_run_batch_backtest_dict_respects_symbols_filter(backtester, sample_data):
+    """Dict input must respect the symbols filter and never alias caller's dict."""
+    data_map = {"SYM1": sample_data, "SYM2": sample_data, "SYM3": sample_data}
+    backtester.run_batch_backtest(SmaCross, data=data_map, symbols=["SYM1", "SYM3"])
     ind_res = backtester.results["individual_results"]
-    assert "SYM1" in ind_res
-    assert "SYM2" in ind_res
-    assert avg["Return [%]"] == 3.0
+    assert set(ind_res.keys()) == {"SYM1", "SYM3"}
+    assert "SYM2" not in ind_res
 
 
-@patch.object(BatchBacktester, "run_single_backtest")
-def test_run_batch_backtest_organiser(mock_run_single, backtester, sample_data):
-    """Test execution integrated with AssetOrganiser."""
-    mock_run_single.return_value = {"Return [%]": 10.0}
-
-    organiser = MagicMock()
-    mock_df = MagicMock(spec=pd.DataFrame)
-    mock_df.index.get_level_values.return_value.unique.return_value = ["SYM1", "SYM2"]
-    mock_df.xs.return_value = sample_data
-    organiser.multi_asset_test = mock_df
-
-    # Test "all"
-    backtester.run_batch_backtest(SmaCross, asset_organiser=organiser, symbols="all")
-    assert "SYM1" in backtester.results["individual_results"]
-    assert "SYM2" in backtester.results["individual_results"]
-
-    # Test unknown symbol warning (should just log and ignore without crashing)
-    backtester.run_batch_backtest(
-        SmaCross, asset_organiser=organiser, symbols=["NONEXISTENT"]
-    )
-    assert "NONEXISTENT" not in backtester.results["individual_results"]
-
-
-@patch.object(BatchBacktester, "run_single_backtest")
-def test_run_batch_backtest_exception_handling(
-    mock_run_single, backtester, sample_data
+@pytest.mark.offline
+def test_run_batch_backtest_logs_traceback_and_skips_error_db_persistence(
+    backtester, sample_data, caplog
 ):
-    """Test that a single asset failure is caught and recorded without terminating the batch."""
+    """Exceptions must log full tracebacks and must NOT be persisted to SQLite."""
+    bad_df = sample_data.drop(columns=["Close"])
+    data_map = {"BAD": bad_df, "GOOD": sample_data}
 
-    # Simulate an error for SYM1 and success for SYM2
-    def side_effect(df, **kwargs):
-        if len(mock_run_single.call_args_list) == 1:
-            raise ValueError("Test error")
-        return {"Return [%]": 10.0}
+    with caplog.at_level(logging.ERROR):
+        backtester.run_batch_backtest(SmaCross, data=data_map)
 
-    mock_run_single.side_effect = side_effect
-    data_map = {"SYM1": sample_data, "SYM2": sample_data}
-
-    avg = backtester.run_batch_backtest(SmaCross, data=data_map)
-    ind_res = backtester.results["individual_results"]
-
-    assert ind_res["SYM1"] == {"Error": "ValueError"}
-    assert ind_res["SYM2"] == {"Return [%]": 10.0}
-    assert avg["Return [%]"] == 10.0
-
-
-def test_calculate_averages_empty(backtester):
-    """Test calculating averages on empty results."""
-    avg = backtester._calculate_averages({})
-    assert pd.isna(avg["Return [%]"])
-
-
-def test_calculate_averages_with_errors_and_nans(backtester):
-    """
-    Test averaging logic with errors, NaNs, and Timedelta values.
-
-    Mathematically reconciled:
-    Non-additive portfolio metrics such as Win Rate and Profit Factor must not
-    be averaged arithmetically across assets. Win Rate must be pooled:
-        Win Rate_pool = sum(Wins) / sum(Trades)
-    to prevent Simpson's paradox when trade counts differ across symbols.
-    """
-    results = {
-        "SYM1": {"Error": "Exception"},
-        "SYM2": {
-            "Return [%]": 5.0,
-            "Sharpe Ratio": np.nan,
-            "Duration": pd.Timedelta(days=1),
-        },
-    }
-    avg = backtester._calculate_averages(results)
-    assert avg["Return [%]"] == 5.0
-    assert pd.isna(avg["Sharpe Ratio"])
-    assert avg["Duration"] == pd.Timedelta(days=1)
-
-    # Verify pooled trade-count weighting prevents Simpson's paradox
-    results_pooled = {
-        "SYM1": {
-            "# Trades": 10,
-            "Win Rate [%]": 80.0,
-            "Gross Profit": 800.0,
-            "Gross Loss": 200.0,
-        },
-        "SYM2": {
-            "# Trades": 90,
-            "Win Rate [%]": 20.0,
-            "Gross Profit": 200.0,
-            "Gross Loss": 800.0,
-        },
-    }
-    avg_pooled = backtester._calculate_averages(results_pooled)
-    # Expected pooled Win Rate is (10*80 + 90*20) / (10 + 90) = 26.0% (not (80+20)/2 = 50.0%)
-    assert abs(avg_pooled["Win Rate [%]"] - 26.0) < 1e-4
-    # Expected pooled Profit Factor is sum(Gross Profit) / sum(Gross Loss) = 1000 / 1000 = 1.0
-    assert abs(avg_pooled["Profit Factor"] - 1.0) < 1e-4
-
-
-@patch("pyquantflow.backtesting.batchbacktest.BacktestDatabaseManager")
-def test_save_batch_results_no_results(mock_db, backtester):
-    """Test saving results when none exist."""
-    backtester.results = None
-    assert backtester.save_batch_results() is None
-
-
-def test_save_batch_results_success(backtester):
-    """Test successful serialisation and storage of batch results."""
-
-    backtester.results = {"individual_results": {"SYM1": {"Return [%]": 10.0}}}
-    backtester.strategy_class = SmaCross
-
-    # Mock the database manager
-    mock_db = MagicMock()
-    backtester.results_db = mock_db
+    assert "Error" in backtester.results["individual_results"]["BAD"]
+    assert "Return [%]" in backtester.results["individual_results"]["GOOD"]
+    # Traceback must be captured on the error log record
+    error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(r.exc_info is not None for r in error_records)
 
     batch_name = backtester.save_batch_results()
-
     assert batch_name is not None
-    assert batch_name.endswith(f"_{SmaCross.__name__}")
-    mock_db.save_result.assert_called_once_with(
-        "SYM1", {"Return [%]": 10.0}, batch_name
+    rows = backtester.results_db.load_results(batch_run_name=batch_name)
+    saved_tickers = [r["ticker"] for r in rows]
+    assert saved_tickers == ["GOOD"]
+    assert "BAD" not in saved_tickers
+
+
+@pytest.mark.offline
+def test_save_batch_results_unique_run_names_and_metadata(backtester, sample_data):
+    """Back-to-back saves must generate distinct batch_run_names and persist execution metadata."""
+    backtester.run_batch_backtest(
+        SmaCross,
+        data={"SYM1": sample_data},
+        cash=15_000.0,
+        commission=0.002,
+        spread=0.0005,
+        trade_on_close=True,
     )
+    name_1 = backtester.save_batch_results()
+    name_2 = backtester.save_batch_results()
+    assert name_1 is not None and name_2 is not None
+    assert name_1 != name_2
+
+    rows = backtester.results_db.load_results(batch_run_name=name_1)
+    assert len(rows) == 1
+    meta = rows[0]["metadata"]
+    assert meta["cash"] == 15_000.0
+    assert meta["commission"] == 0.002
+    assert meta["spread"] == 0.0005
+    assert meta["trade_on_close"] is True
+
+
+# ---------------------------------------------------------------------------
+# Oracle E & Statistical Aggregation Tests (aggregate_batch_statistics)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.offline
+def test_oracle_e_simpsons_paradox_profit_factor(oracle_e_simpsons_pf):
+    """Oracle E: pooled PF must equal 110/901 and pooled WR must equal (11/102)*100."""
+    agg = aggregate_batch_statistics(oracle_e_simpsons_pf.individual_stats)
+
+    assert np.isclose(
+        agg["Profit Factor"],
+        oracle_e_simpsons_pf.expected_pooled_profit_factor,
+        rtol=1e-9,
+    )
+    assert np.isclose(
+        agg["Win Rate [%]"],
+        oracle_e_simpsons_pf.expected_pooled_win_rate_pct,
+        rtol=1e-9,
+    )
+    # Must NOT match naive unweighted averages
+    assert not np.isclose(
+        agg["Profit Factor"], oracle_e_simpsons_pf.naive_mean_profit_factor, rtol=1e-2
+    )
+    assert not np.isclose(
+        agg["Win Rate [%]"], oracle_e_simpsons_pf.naive_mean_win_rate_pct, rtol=1e-2
+    )
+
+
+@pytest.mark.offline
+def test_aggregate_pools_currency_pnl_never_return_pct():
+    """Profit Factor must pool strictly from currency PnL, never ReturnPct."""
+    individual = {
+        "SMALL_NOTIONAL": {
+            "# Trades": 2,
+            "Win Rate [%]": 50.0,
+            "_trades": pd.DataFrame(
+                {
+                    "PnL": [10.0, -5.0],
+                    "ReturnPct": [0.50, -0.25],  # +50% / -25% on $20 notional
+                }
+            ),
+        },
+        "LARGE_NOTIONAL": {
+            "# Trades": 2,
+            "Win Rate [%]": 50.0,
+            "_trades": pd.DataFrame(
+                {
+                    "PnL": [100.0, -200.0],
+                    "ReturnPct": [0.01, -0.02],  # +1% / -2% on $10,000 notional
+                }
+            ),
+        },
+    }
+    agg = aggregate_batch_statistics(individual)
+    expected_pf = (10.0 + 100.0) / (5.0 + 200.0)
+    assert np.isclose(agg["Profit Factor"], expected_pf, rtol=1e-9)
+
+
+@pytest.mark.offline
+def test_aggregate_excludes_inf_profit_factor_in_fallback():
+    """A single zero-loss asset with Profit Factor = np.inf must not poison fallback PF."""
+    individual = {
+        "ZERO_LOSS": {
+            "# Trades": 2,
+            "Win Rate [%]": 100.0,
+            "Profit Factor": np.inf,
+        },
+        "NORMAL": {
+            "# Trades": 10,
+            "Win Rate [%]": 60.0,
+            "Profit Factor": 1.5,
+        },
+    }
+    agg = aggregate_batch_statistics(individual)
+    assert np.isfinite(agg["Profit Factor"])
+    assert np.isclose(agg["Profit Factor"], 1.5, rtol=1e-9)
+
+
+@pytest.mark.offline
+def test_aggregate_omits_unweighted_non_additive_ratios_without_equity_curve():
+    """Non-additive ratios must NOT be computed as unweighted arithmetic means."""
+    individual = {
+        "A": {
+            "# Trades": 5,
+            "Win Rate [%]": 60.0,
+            "Return [%]": 10.0,
+            "Sharpe Ratio": 2.0,
+            "Sortino Ratio": 3.0,
+            "Calmar Ratio": 1.5,
+            "CAGR [%]": 12.0,
+            "Max. Drawdown [%]": -5.0,
+            "Expectancy [%]": 2.0,
+            "Kelly Criterion": 0.4,
+        },
+        "B": {
+            "# Trades": 50,
+            "Win Rate [%]": 40.0,
+            "Return [%]": -20.0,
+            "Sharpe Ratio": -1.0,
+            "Sortino Ratio": -1.5,
+            "Calmar Ratio": -0.5,
+            "CAGR [%]": -18.0,
+            "Max. Drawdown [%]": -30.0,
+            "Expectancy [%]": -0.4,
+            "Kelly Criterion": -0.2,
+        },
+    }
+    agg = aggregate_batch_statistics(individual)
+    for forbidden in (
+        "Sharpe Ratio",
+        "Sortino Ratio",
+        "Calmar Ratio",
+        "CAGR [%]",
+        "Max. Drawdown [%]",
+        "Expectancy [%]",
+        "Kelly Criterion",
+    ):
+        assert forbidden not in agg, (
+            f"Non-additive metric '{forbidden}' must not be arithmetically averaged."
+        )
+
+
+@pytest.mark.offline
+def test_aggregate_empty_and_errors_only():
+    """Empty or all-error results return empty dict."""
+    assert aggregate_batch_statistics({}) == {}
+    assert aggregate_batch_statistics({"A": {"Error": "ValueError"}}) == {}
+
+
+@pytest.mark.offline
+def test_calculate_averages_delegates_to_aggregate_batch_statistics(
+    backtester, oracle_e_simpsons_pf
+):
+    """BatchBacktester._calculate_averages must delegate to aggregate_batch_statistics."""
+    direct = aggregate_batch_statistics(oracle_e_simpsons_pf.individual_stats)
+    via_method = backtester._calculate_averages(oracle_e_simpsons_pf.individual_stats)
+    assert direct == via_method
+
+
+# ---------------------------------------------------------------------------
+# CUSUM Cadence Guard Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.offline
+def test_cusum_cadence_guard_warns_on_downsampled_organiser(backtester, sample_data):
+    """Detect both PipelineStage.DOWNSAMPLED and post-CUSUM PipelineStage.WEIGHTED."""
+    multi_idx = pd.MultiIndex.from_product(
+        [sample_data.index, ["SYM1"]], names=["datetime", "ticker"]
+    )
+    panel = pd.DataFrame(
+        sample_data.values, index=multi_idx, columns=sample_data.columns
+    )
+
+    for stage in (PipelineStage.DOWNSAMPLED, PipelineStage.WEIGHTED):
+        organiser = MagicMock(spec=AssetOrganiser)
+        organiser.multi_asset_test = panel
+        organiser.stage = stage
+        organiser._is_downsampled = True
+        organiser.cusum_events_map = {"SYM1": sample_data.index[::5]}
+
+        with pytest.warns(UserWarning, match="(?i)cusum|downsampled|irregular"):
+            backtester.run_batch_backtest(SmaCross, asset_organiser=organiser)
+
+
+@pytest.mark.offline
+def test_cusum_cadence_guard_strict_mode_raises(backtester, sample_data):
+    """strict_cadence=True must raise ValueError on downsampled AssetOrganiser."""
+    multi_idx = pd.MultiIndex.from_product(
+        [sample_data.index, ["SYM1"]], names=["datetime", "ticker"]
+    )
+    panel = pd.DataFrame(
+        sample_data.values, index=multi_idx, columns=sample_data.columns
+    )
+
+    organiser = MagicMock(spec=AssetOrganiser)
+    organiser.multi_asset_test = panel
+    organiser.stage = PipelineStage.WEIGHTED
+    organiser._is_downsampled = True
+    organiser.cusum_events_map = {"SYM1": sample_data.index[::5]}
+
+    with pytest.raises(ValueError, match="(?i)cusum|downsampled|irregular"):
+        backtester.run_batch_backtest(
+            SmaCross, asset_organiser=organiser, strict_cadence=True
+        )
+
+
+@pytest.mark.offline
+def test_cusum_cadence_guard_warns_on_irregular_timestamp_gaps(backtester, sample_data):
+    """Direct DataFrame with highly irregular CUSUM-like timestamp gaps must emit warning."""
+    # Construct irregular gaps: 1d, 1d, 15d, 1d, 22d, 1d, ...
+    offsets = np.cumsum([0, 1, 1, 15, 1, 22, 1, 1, 18, 1] * 6)[: len(sample_data)]
+    irregular_dates = pd.Timestamp("2023-01-01", tz="UTC") + pd.to_timedelta(
+        offsets, unit="D"
+    )
+    irregular_df = sample_data.copy()
+    irregular_df.index = irregular_dates
+
+    with pytest.warns(UserWarning, match="(?i)irregular|cadence"):
+        backtester.run_batch_backtest(SmaCross, data={"IRREG": irregular_df})
+
+
+# ---------------------------------------------------------------------------
+# Hypothesis Property Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.offline
+@settings(max_examples=25, deadline=None)
+@given(
+    ledgers=st.lists(
+        st.lists(
+            st.floats(
+                min_value=-1_000.0,
+                max_value=1_000.0,
+                allow_nan=False,
+                allow_infinity=False,
+            ).filter(lambda x: abs(x) > 1e-6),
+            min_size=1,
+            max_size=20,
+        ),
+        min_size=1,
+        max_size=6,
+    )
+)
+def test_property_pooled_profit_factor_conservation(ledgers):
+    """Pooled Profit Factor must equal sum(GrossProfit_i) / |sum(GrossLoss_i)|."""
+    individual = {}
+    total_gp = 0.0
+    total_gl = 0.0
+    for idx, pnls in enumerate(ledgers):
+        arr = np.asarray(pnls, dtype=float)
+        gp = float(arr[arr > 0].sum())
+        gl = float(abs(arr[arr < 0].sum()))
+        total_gp += gp
+        total_gl += gl
+        wins = int((arr > 0).sum())
+        individual[f"ASSET_{idx}"] = {
+            "# Trades": len(pnls),
+            "Win Rate [%]": (wins / len(pnls)) * 100.0,
+            "_trades": pd.DataFrame({"PnL": arr}),
+        }
+
+    agg = aggregate_batch_statistics(individual)
+    if total_gl > 0:
+        expected = total_gp / total_gl
+        assert np.isclose(agg["Profit Factor"], expected, rtol=1e-9, atol=1e-12)
+    elif total_gp > 0:
+        assert np.isinf(agg["Profit Factor"])
+    else:
+        assert np.isnan(agg["Profit Factor"])
+
+
+@pytest.mark.offline
+@settings(max_examples=15, deadline=None)
+@given(df=ohlcv_series(min_bars=35, max_bars=60))
+def test_property_run_single_backtest_caller_immutability(df):
+    """Caller DataFrame must never be mutated across arbitrary OHLCV series."""
+    df_naive = df.copy()
+    df_naive.index = df_naive.index.tz_localize(None)
+    snapshot = df_naive.copy(deep=True)
+
+    with BatchBacktester(":memory:") as bt:
+        bt.run_single_backtest(
+            df=df_naive,
+            strategy_class=SmaCross,
+            cash=10_000.0,
+            commission=0.0,
+            spread=0.0,
+            trade_on_close=False,
+            finalize_trades=True,
+        )
+
+    pd.testing.assert_frame_equal(df_naive, snapshot, check_exact=True)
