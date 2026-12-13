@@ -17,6 +17,70 @@ from scipy.stats import rankdata
 from ._renderer import PALETTE, DiagnosticResult
 
 
+def _safe_sharpe_1d(values: np.ndarray, annualisation_factor: float = 1.0) -> float:
+    """
+    Compute a scale-invariant, zero-variance-safe Sharpe ratio for a 1D return array.
+
+    Returns ``np.nan`` if no finite observations exist, and ``0.0`` if fewer than
+    two finite observations exist or the sample variance is zero (including
+    floating-point rounding noise on constant return streams).
+    """
+    arr = np.asarray(values, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return float("nan")
+    if finite.size < 2:
+        return 0.0
+    if float(np.max(finite)) == float(np.min(finite)):
+        return 0.0
+
+    max_abs = float(np.max(np.abs(finite)))
+    if max_abs == 0.0:
+        return 0.0
+
+    scaled = finite / max_abs
+    mu = float(np.mean(scaled))
+    std = float(np.std(scaled, ddof=1))
+    if not np.isfinite(std) or std <= 0.0 or (abs(mu) > 0.0 and std <= 1e-12 * abs(mu)):
+        return 0.0
+
+    sr = (mu / std) * float(np.sqrt(annualisation_factor))
+    return sr if np.isfinite(sr) else 0.0
+
+
+def _safe_sharpe_matrix(
+    returns: np.ndarray, annualisation_factor: float = 1.0
+) -> np.ndarray:
+    """Compute column-wise zero-variance-safe Sharpe ratios for a 2D return matrix."""
+    n_cols = returns.shape[1]
+    return np.array(
+        [
+            _safe_sharpe_1d(returns[:, j], annualisation_factor=annualisation_factor)
+            for j in range(n_cols)
+        ],
+        dtype=float,
+    )
+
+
+def _has_sufficient_overlap(returns_matrix: np.ndarray) -> bool:
+    """Return True if at least 2 rows contain >= 2 finite strategy observations."""
+    finite_mask = np.isfinite(returns_matrix)
+    overlapping_rows = int(np.sum(finite_mask.sum(axis=1) >= 2))
+    return overlapping_rows >= 2
+
+
+def _is_single_strategy_skfolio_population(population: Any) -> bool:
+    """
+    Detect whether ``population`` is a single-strategy ``skfolio.Population``
+    of recombined CPCV paths rather than multiple competing strategies.
+    """
+    cls = type(population)
+    if cls.__name__ == "Population" and "skfolio" in cls.__module__:
+        tags = {getattr(p, "tag", None) for p in population}
+        return len(tags) <= 1
+    return False
+
+
 def compute_pbo(
     returns_matrix: np.ndarray,
     n_splits: int = 8,
@@ -28,23 +92,55 @@ def compute_pbo(
     Parameters
     ----------
     returns_matrix : np.ndarray
-        2D array of shape (T, N) containing returns for N candidate strategies
-        over T observations.
+        2D array of shape (T, N) containing aligned returns for N >= 2 candidate
+        strategies over T >= 2 observations.
     n_splits : int, default=8
-        Number of equal temporal sub-matrices S. Must be even and >= 2.
+        Number of equal temporal sub-matrices S. Must be >= 2 (adjusted down to
+        an even integer <= T when necessary).
 
     Returns
     -------
     tuple[float, np.ndarray, np.ndarray, np.ndarray]
-        - pbo_estimate: Probability that in-sample optimal strategy underperforms
-          median out-of-sample performance (proportion of relative rank percentiles <= 0.5).
+        - pbo_estimate: Probability that the in-sample optimal strategy strictly
+          underperforms median out-of-sample performance (proportion of relative
+          rank percentiles w_bar < 0.5, i.e. lambda_c < 0).
         - rank_distribution: Array of relative out-of-sample rank percentiles w_bar in (0, 1).
-        - pbo_matrix: Array of shape (C, N) containing OOS performance metrics for all combinations.
-        - logits: Array of log-odds lambda_c = ln(w_bar / (1 - w_bar)).
+        - pbo_matrix: Array of shape (C, N) containing OOS performance metrics for all valid combinations.
+        - logits: Array of finite log-odds lambda_c = ln(w_bar / (1 - w_bar)).
+
+    Raises
+    ------
+    ValueError
+        If ``returns_matrix`` is not 2D, is empty, has ``N < 2`` or ``T < 2``,
+        has ``n_splits < 2``, or contains disjoint / non-overlapping single-strategy
+        fold observations.
     """
-    T, N = returns_matrix.shape
-    if N < 2 or T < 2:
-        return 0.0, np.array([0.5]), np.zeros((1, max(N, 1))), np.array([0.0])
+    mat = np.asarray(returns_matrix, dtype=float)
+    if mat.ndim != 2:
+        raise ValueError(
+            f"returns_matrix must be a 2D array of shape (T, N); got {mat.ndim}D."
+        )
+
+    T, N = mat.shape
+    if T == 0 or N == 0:
+        raise ValueError("returns_matrix must not be empty.")
+    if N < 2:
+        raise ValueError(
+            f"compute_pbo requires at least N >= 2 candidate strategies; got N={N}."
+        )
+    if T < 2:
+        raise ValueError(
+            f"compute_pbo requires at least T >= 2 observations; got T={T}."
+        )
+    if n_splits < 2:
+        raise ValueError(f"n_splits must be at least 2; got {n_splits}.")
+
+    if not _has_sufficient_overlap(mat):
+        raise ValueError(
+            "returns_matrix contains disjoint or non-overlapping strategy observations; "
+            "compute_pbo requires an aligned multi-trial (T, N) matrix with overlapping "
+            "observations across strategies."
+        )
 
     # S must be even and <= T
     S = min(n_splits, T)
@@ -59,112 +155,118 @@ def compute_pbo(
     k = S // 2
     combos = list(itertools.combinations(range(S), k))
 
-    rank_dist = []
-    pbo_matrix = []
-    logits = []
+    rank_dist: list[float] = []
+    pbo_matrix: list[np.ndarray] = []
+    logits: list[float] = []
+    eps = 1e-8
 
     for is_blocks in combos:
         oos_blocks = [b for b in range(S) if b not in is_blocks]
         is_idx = np.concatenate([blocks[b] for b in is_blocks])
         oos_idx = np.concatenate([blocks[b] for b in oos_blocks])
 
-        is_ret = returns_matrix[is_idx, :]
-        oos_ret = returns_matrix[oos_idx, :]
+        is_ret = mat[is_idx, :]
+        oos_ret = mat[oos_idx, :]
 
-        # Performance metric (Sharpe ratio) per strategy
-        def _calc_perf(ret: np.ndarray) -> np.ndarray:
-            mu = np.mean(ret, axis=0)
-            std = (
-                np.std(ret, axis=0, ddof=1) if len(ret) > 1 else np.zeros(ret.shape[1])
-            )
-            std = np.where(std == 0, 1e-8, std)
-            return mu / std
+        is_perf = _safe_sharpe_matrix(is_ret)
+        oos_perf = _safe_sharpe_matrix(oos_ret)
 
-        is_perf = _calc_perf(is_ret)
-        oos_perf = _calc_perf(oos_ret)
+        valid_both = np.isfinite(is_perf) & np.isfinite(oos_perf)
+        n_valid = int(np.sum(valid_both))
+        if n_valid < 2:
+            continue
 
+        valid_indices = np.flatnonzero(valid_both)
         pbo_matrix.append(oos_perf)
 
-        # In-sample optimal strategy selection
-        best_is = int(np.argmax(is_perf))
+        # NaN-safe in-sample optimal strategy selection over finite strategies
+        best_pos = int(np.argmax(is_perf[valid_indices]))
 
-        # Rank of IS-optimal strategy out-of-sample (1 = worst, N = best)
-        oos_ranks = rankdata(oos_perf, method="average")
-        w_bar = float(oos_ranks[best_is] / (N + 1.0))
+        # Rank of IS-optimal strategy out-of-sample (1 = worst, n_valid = best)
+        oos_ranks = rankdata(oos_perf[valid_indices], method="average")
+        w_bar = float(oos_ranks[best_pos] / (n_valid + 1.0))
         rank_dist.append(w_bar)
 
-        eps = 1e-8
-        w_bar_clipped = np.clip(w_bar, eps, 1.0 - eps)
+        w_bar_clipped = float(np.clip(w_bar, eps, 1.0 - eps))
         logits.append(float(np.log(w_bar_clipped / (1.0 - w_bar_clipped))))
 
-    rank_dist_arr = np.array(rank_dist)
-    pbo_estimate = float(np.mean(rank_dist_arr <= 0.5))
-    return pbo_estimate, rank_dist_arr, np.array(pbo_matrix), np.array(logits)
+    if not rank_dist:
+        raise ValueError(
+            "No valid CSCV combinations contained at least 2 overlapping finite "
+            "strategies; cannot compute multi-trial PBO."
+        )
+
+    rank_dist_arr = np.asarray(rank_dist, dtype=float)
+    pbo_estimate = float(np.mean(rank_dist_arr < 0.5))
+    return (
+        pbo_estimate,
+        rank_dist_arr,
+        np.asarray(pbo_matrix, dtype=float),
+        np.asarray(logits, dtype=float),
+    )
 
 
 def plot_cpcv_paths(
-    population: Any,  # skfolio.Population
+    population: Any,  # skfolio.Population, pd.DataFrame, np.ndarray, or sequence of paths
     benchmark_sharpe: float = 0.0,
     annualisation_factor: float = 252.0,
 ) -> DiagnosticResult:
     """
     Renders an equity fan chart of CPCV paths and a Sharpe Ratio histogram for PBO.
 
+    Multi-trial CSCV PBO (Bailey et al., 2015) is evaluated only when ``population``
+    forms a genuinely aligned multi-trial matrix of ``N >= 2`` competing strategies.
+    Single-strategy recombined CPCV populations or disjoint OOS fold paths are
+    visualised without artificial zero-padding and without conflating them into
+    competing strategies for ``compute_pbo``.
+
     Parameters
     ----------
-    population : skfolio.Population
-        The population of portfolios from StrategyLab.evaluate_robustness_combinatorial().
+    population : skfolio.Population | pd.DataFrame | np.ndarray | Sequence
+        Aligned multi-trial return matrix (T, N) or collection of CPCV paths.
     benchmark_sharpe : float, default=0.0
-        The target Sharpe Ratio below which a strategy is considered overfit.
+        The target annualised Sharpe Ratio reference threshold plotted on the
+        histogram and reported in ``metadata["pct_below_benchmark"]``.
     annualisation_factor : float, default=252.0
-        Periods per year used in the backtest (unused mathematically here since
-        the skfolio.Population handles annualisation natively, provided for API parity).
+        Periods per year used to annualise Sharpe ratios when not pre-computed on
+        the path objects.
 
     Returns
     -------
     DiagnosticResult
         Dual-panel figure with equity paths fan chart and Sharpe distribution.
     """
-    n_paths = (
-        len(population)
-        if not isinstance(population, np.ndarray)
-        else population.shape[1]
-    )
-    if n_paths == 0:
-        raise ValueError("Population is empty. Cannot compute PBO.")
-
-    # Extract data from population / DataFrame / ndarray
+    # Validate and determine column / path count
     if isinstance(population, pd.DataFrame):
+        n_paths = population.shape[1]
+        if n_paths == 0 or population.shape[0] == 0:
+            raise ValueError("Population is empty. Cannot compute PBO.")
         paths = [population[col] for col in population.columns]
-        sharpes = np.array(
-            [
-                float(
-                    np.mean(population[col])
-                    / (np.std(population[col], ddof=1) or 1e-8)
-                    * np.sqrt(annualisation_factor)
-                )
-                for col in population.columns
-            ]
+        returns_matrix = population.to_numpy(dtype=float)
+        sharpes = _safe_sharpe_matrix(
+            returns_matrix, annualisation_factor=annualisation_factor
         )
-        cum_paths = [(1 + s).cumprod() for s in paths]
-        aligned_df = pd.concat(cum_paths, axis=1).ffill()
-        returns_matrix = population.values
+        cum_paths = [(1.0 + s).cumprod() for s in paths]
+        aligned_df = pd.concat(cum_paths, axis=1)
     elif isinstance(population, np.ndarray):
-        returns_matrix = population
-        paths = [pd.Series(population[:, i]) for i in range(population.shape[1])]
-        sharpes = np.array(
-            [
-                float(
-                    np.mean(population[:, i])
-                    / (np.std(population[:, i], ddof=1) or 1e-8)
-                    * np.sqrt(annualisation_factor)
-                )
-                for i in range(population.shape[1])
-            ]
+        if population.ndim != 2:
+            raise ValueError(
+                f"Expected a 2D array of shape (T, N); got {population.ndim}D."
+            )
+        n_paths = population.shape[1]
+        if n_paths == 0 or population.shape[0] == 0:
+            raise ValueError("Population is empty. Cannot compute PBO.")
+        returns_matrix = np.asarray(population, dtype=float)
+        paths = [pd.Series(returns_matrix[:, i]) for i in range(n_paths)]
+        sharpes = _safe_sharpe_matrix(
+            returns_matrix, annualisation_factor=annualisation_factor
         )
-        cum_paths = [(1 + s).cumprod() for s in paths]
-        aligned_df = pd.concat(cum_paths, axis=1).ffill()
+        cum_paths = [(1.0 + s).cumprod() for s in paths]
+        aligned_df = pd.concat(cum_paths, axis=1)
     else:
+        n_paths = len(population)
+        if n_paths == 0:
+            raise ValueError("Population is empty. Cannot compute PBO.")
         paths = [
             p.returns if hasattr(p, "returns") else pd.Series(p) for p in population
         ]
@@ -172,23 +274,22 @@ def plot_cpcv_paths(
             [
                 float(p.annualized_sharpe_ratio)
                 if hasattr(p, "annualized_sharpe_ratio")
-                else float(
-                    np.mean(s)
-                    / (np.std(s, ddof=1) or 1e-8)
-                    * np.sqrt(annualisation_factor)
+                else _safe_sharpe_1d(
+                    s.to_numpy(dtype=float), annualisation_factor=annualisation_factor
                 )
                 for p, s in zip(population, paths)
-            ]
+            ],
+            dtype=float,
         )
-        cum_paths = [(1 + s).cumprod() for s in paths]
-        aligned_df = pd.concat(cum_paths, axis=1).ffill()
-        returns_df = pd.concat(paths, axis=1).fillna(0.0)
-        returns_matrix = returns_df.values
+        cum_paths = [(1.0 + s).cumprod() for s in paths]
+        aligned_df = pd.concat(cum_paths, axis=1)
+        returns_df = pd.concat(paths, axis=1)
+        returns_matrix = returns_df.to_numpy(dtype=float)
 
     common_index = aligned_df.index
-    path_matrix = aligned_df.values
+    path_matrix = aligned_df.to_numpy(dtype=float)
 
-    # Compute percentiles
+    # Compute equity fan percentiles safely across NaNs
     with np.errstate(invalid="ignore"):
         median_path = np.nanmedian(path_matrix, axis=1)
         p5 = np.nanpercentile(path_matrix, 5, axis=1)
@@ -205,8 +306,7 @@ def plot_cpcv_paths(
         ),
     )
 
-    # Top panel: Fan chart
-    # Band first (layer below)
+    # Top panel: Fan chart (band first, layer below)
     fig.add_trace(
         go.Scatter(
             x=common_index,
@@ -235,16 +335,14 @@ def plot_cpcv_paths(
         col=1,
     )
 
-    # Plot all individual paths very faintly
-    # Subsampling might be necessary if n_paths is huge (e.g. thousands),
-    # but Plotly handles hundreds fine.
+    # Individual paths plotted faintly without artificial zero-padding
     for i in range(n_paths):
         fig.add_trace(
             go.Scatter(
                 x=common_index,
                 y=path_matrix[:, i],
                 mode="lines",
-                line=dict(color="rgba(200, 200, 200, 0.15)", width=0.8),
+                line={"color": "rgba(200, 200, 200, 0.15)", "width": 0.8},
                 showlegend=False,
                 name=f"Path {i}",
                 hoverinfo="skip",
@@ -259,7 +357,7 @@ def plot_cpcv_paths(
             x=common_index,
             y=median_path,
             mode="lines",
-            line=dict(color=PALETTE["accent_1"], width=2.5),
+            line={"color": PALETTE["accent_1"], "width": 2.5},
             name="Median Path",
         ),
         row=1,
@@ -267,9 +365,10 @@ def plot_cpcv_paths(
     )
 
     # Bottom panel: Sharpe Histogram
+    finite_sharpes = sharpes[np.isfinite(sharpes)]
     fig.add_trace(
         go.Histogram(
-            x=sharpes,
+            x=finite_sharpes,
             marker_color=PALETTE["accent_2"],
             name="OOS Sharpe",
             nbinsx=30,
@@ -278,41 +377,83 @@ def plot_cpcv_paths(
         col=1,
     )
 
-    median_oos_sharpe = float(np.median(sharpes))
-    pct5_oos_sharpe = float(np.percentile(sharpes, 5))
-    pct95_oos_sharpe = float(np.percentile(sharpes, 95))
+    if finite_sharpes.size > 0:
+        median_oos_sharpe = float(np.nanmedian(finite_sharpes))
+        pct5_oos_sharpe = float(np.nanpercentile(finite_sharpes, 5))
+        pct95_oos_sharpe = float(np.nanpercentile(finite_sharpes, 95))
+        pct_below_benchmark = float(np.mean(finite_sharpes < benchmark_sharpe))
+    else:
+        median_oos_sharpe = float("nan")
+        pct5_oos_sharpe = float("nan")
+        pct95_oos_sharpe = float("nan")
+        pct_below_benchmark = float("nan")
 
+    if np.isfinite(median_oos_sharpe):
+        fig.add_vline(
+            x=median_oos_sharpe,
+            row=2,
+            col=1,
+            line_dash="dash",
+            line_color=PALETTE["accent_1"],
+            annotation_text=f"Median={median_oos_sharpe:.2f}",
+            annotation_position="top left",
+        )
+
+    if np.isfinite(pct5_oos_sharpe):
+        fig.add_vline(
+            x=pct5_oos_sharpe,
+            row=2,
+            col=1,
+            line_dash="dot",
+            line_color=PALETTE["warning"],
+            annotation_text=f"5th Pct={pct5_oos_sharpe:.2f}",
+            annotation_position="top left",
+        )
+
+    # Consistently render benchmark_sharpe reference line across all path counts
     fig.add_vline(
-        x=median_oos_sharpe,
+        x=float(benchmark_sharpe),
         row=2,
         col=1,
-        line_dash="dash",
-        line_color=PALETTE["accent_1"],
-        annotation_text=f"Median={median_oos_sharpe:.2f}",
-        annotation_position="top left",
-    )
-
-    fig.add_vline(
-        x=pct5_oos_sharpe,
-        row=2,
-        col=1,
-        line_dash="dot",
-        line_color=PALETTE["warning"],
-        annotation_text=f"5th Pct={pct5_oos_sharpe:.2f}",
-        annotation_position="top left",
+        line_dash="dashdot",
+        line_color=PALETTE["timeout"],
+        annotation_text=f"Benchmark={benchmark_sharpe:.2f}",
+        annotation_position="top right",
     )
 
     # Multi-trial combinatorial PBO evaluation (Bailey & López de Prado, 2015)
-    if n_paths >= 2 and returns_matrix.shape[0] >= 2:
-        pbo_estimate, rank_dist, pbo_mat, logits = compute_pbo(returns_matrix)
-    else:
-        pbo_estimate = float((sharpes < benchmark_sharpe).mean())
-        rank_dist = np.array([0.5])
-        pbo_mat = np.array([sharpes])
-        logits = np.array([0.0])
+    # Only run on genuinely aligned multi-trial matrices (not single-strategy CPCV or disjoint folds).
+    is_single_strategy = _is_single_strategy_skfolio_population(population)
+    pbo_applicable = False
+    if (
+        not is_single_strategy
+        and n_paths >= 2
+        and returns_matrix.shape[0] >= 2
+        and _has_sufficient_overlap(returns_matrix)
+    ):
+        try:
+            pbo_estimate, rank_dist, pbo_mat, logits = compute_pbo(returns_matrix)
+            pbo_applicable = True
+        except ValueError:
+            pbo_applicable = False
+
+    if not pbo_applicable:
+        pbo_estimate = float("nan")
+        rank_dist = np.array([], dtype=float)
+        pbo_mat = np.empty((0, n_paths), dtype=float)
+        logits = np.array([], dtype=float)
+
+    bench_str = (
+        f"{pct_below_benchmark:.1%}" if np.isfinite(pct_below_benchmark) else "N/A"
+    )
+    annotation_text = (
+        f"PBO = {pbo_estimate:.1%} | < Benchmark = {bench_str}"
+        if pbo_applicable
+        else f"PBO = N/A (single-strategy / disjoint) | < Benchmark = {bench_str}"
+    )
 
     fig.add_annotation(
-        text=f"PBO = {pbo_estimate:.1%}",
+        text=annotation_text,
         xref="paper",
         yref="paper",
         x=0.95,
@@ -320,7 +461,7 @@ def plot_cpcv_paths(
         row=2,
         col=1,
         showarrow=False,
-        font=dict(size=14, color=PALETTE["warning"]),
+        font={"size": 14, "color": PALETTE["warning"]},
         bgcolor="rgba(15, 15, 19, 0.8)",
     )
 
@@ -334,14 +475,14 @@ def plot_cpcv_paths(
         yaxis2_title="Count",
     )
 
-    # Use logarithmic y-axis if equity grows significantly (optional, leaving linear as default)
-    # fig.update_yaxes(type="log", row=1, col=1)
-
     metadata = {
         "pbo_estimate": pbo_estimate,
+        "pbo_applicable": pbo_applicable,
         "median_oos_sharpe": median_oos_sharpe,
         "pct5_oos_sharpe": pct5_oos_sharpe,
         "pct95_oos_sharpe": pct95_oos_sharpe,
+        "benchmark_sharpe": float(benchmark_sharpe),
+        "pct_below_benchmark": pct_below_benchmark,
         "n_paths": n_paths,
         "pbo_matrix": pbo_mat,
         "rank_distribution": rank_dist,
