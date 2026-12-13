@@ -75,7 +75,7 @@ class FigureFactory:
         return fig
 
     @staticmethod
-    def show(result: DiagnosticResult) -> None:
+    def show(result: DiagnosticResult) -> Any:
         """
         Dispatches figure rendering for marimo, Jupyter/IPython, or standard browser environments.
 
@@ -83,13 +83,17 @@ class FigureFactory:
         ----------
         result : DiagnosticResult
             The diagnostic result containing the target figure.
+
+        Returns
+        -------
+        Any
+            The rendered HTML object in marimo environments, or ``None`` otherwise.
         """
         fig = result.figure
         if "marimo" in sys.modules:
             mo = sys.modules["marimo"]
             if hasattr(mo, "as_html"):
-                mo.as_html(fig)
-                return
+                return mo.as_html(fig)
 
         try:
             from IPython import get_ipython

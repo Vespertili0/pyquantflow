@@ -10,6 +10,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.subplots
 
+from pyquantflow.core.panel import normalise_utc_index, normalise_utc_timestamps
+
 from ._renderer import PALETTE, DiagnosticResult
 
 
@@ -41,28 +43,18 @@ def plot_sadf_regimes(
     DiagnosticResult
         Dual-panel figure displaying price with bubble regions and the SADF statistic.
     """
-    fig = plotly.subplots.make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.65, 0.35],
-        vertical_spacing=0.05,
-    )
+    # Normalise mixed timezones, deduplicate, and sort BEFORE plotting
+    is_price_dt = pd.api.types.is_datetime64_any_dtype(price_series.index)
+    is_sadf_dt = pd.api.types.is_datetime64_any_dtype(sadf_series.index)
+    if is_price_dt:
+        price_series = normalise_utc_index(price_series)
+    else:
+        price_series = price_series.copy()
+    if is_sadf_dt:
+        sadf_series = normalise_utc_index(sadf_series)
+    else:
+        sadf_series = sadf_series.copy()
 
-    # Top panel: Price
-    fig.add_trace(
-        go.Scatter(
-            x=price_series.index,
-            y=price_series.values,
-            mode="lines",
-            name="Price",
-            line=dict(color=PALETTE["accent_1"]),
-        ),
-        row=1,
-        col=1,
-    )
-
-    # Deduplicate and sort input series to prevent 'cannot reindex from a duplicate axis'
     if (
         not price_series.index.is_unique
         or not price_series.index.is_monotonic_increasing
@@ -75,20 +67,35 @@ def plot_sadf_regimes(
             ~sadf_series.index.duplicated(keep="first")
         ].sort_index()
 
+    fig = plotly.subplots.make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.65, 0.35],
+        vertical_spacing=0.05,
+    )
+
+    # Top panel: Price (already deduplicated and sorted chronologically)
+    fig.add_trace(
+        go.Scatter(
+            x=price_series.index,
+            y=price_series.values,
+            mode="lines",
+            name="Price",
+            line={"color": PALETTE["accent_1"]},
+        ),
+        row=1,
+        col=1,
+    )
+
     # Explosive vrects detection
     mask = sadf_series > critical_value
     if mask.any():
-        # Estimate bar size for padding single-bar regimes
         if len(sadf_series) > 1:
             bar_size = sadf_series.index[1] - sadf_series.index[0]
         else:
-            bar_size = (
-                pd.Timedelta(days=1)
-                if pd.api.types.is_datetime64_any_dtype(sadf_series.index)
-                else 1
-            )
+            bar_size = pd.Timedelta(days=1) if is_sadf_dt else 1
 
-        # Find contiguous blocks where mask is True
         changes = mask.ne(mask.shift()).cumsum()
         for _, grp in sadf_series[mask].groupby(changes[mask]):
             x0 = grp.index[0]
@@ -103,35 +110,35 @@ def plot_sadf_regimes(
                 opacity=0.2,
                 layer="below",
                 line_width=0,
-                row="all",  # PRD says both share x-axis, usually helpful on both panels
+                row="all",
                 col=1,
             )
 
-    pct_explosive_regime = float(mask.mean())
+    # Exclude warm-up NaNs from the explosive regime denominator
+    valid_sadf = sadf_series.dropna()
+    pct_explosive_regime = (
+        float((valid_sadf > critical_value).mean()) if len(valid_sadf) > 0 else 0.0
+    )
 
     n_events_in_explosive = 0
     pct_events_in_explosive = 0.0
 
-    # Event overlays
+    # Event overlays (UTC-normalised, causal ffill alignment — no lookahead)
     if events is not None:
         if isinstance(events, pd.Series):
             if pd.api.types.is_datetime64_any_dtype(events):
-                events_ts = pd.DatetimeIndex(events.values)
+                raw_events = pd.Index(events.values)
             else:
-                events_ts = pd.DatetimeIndex(events.index)
+                raw_events = events.index
         else:
-            events_ts = pd.DatetimeIndex(events)
+            raw_events = pd.Index(events)
 
-        p_idx = price_series.index
-        if getattr(p_idx, "tz", None) is not None:
-            if getattr(events_ts, "tz", None) is None:
-                events_ts = events_ts.tz_localize(p_idx.tz)
+        if len(raw_events) > 0 and (is_price_dt or is_sadf_dt):
+            events_ts = pd.DatetimeIndex(normalise_utc_timestamps(raw_events))
         else:
-            if getattr(events_ts, "tz", None) is not None:
-                events_ts = events_ts.tz_convert(None)
+            events_ts = pd.DatetimeIndex(raw_events)
 
-        # Align events to closest price bars for y-values
-        price_at_events = price_series.reindex(events_ts, method="nearest")
+        price_at_events = price_series.reindex(events_ts, method="ffill")
 
         fig.add_trace(
             go.Scatter(
@@ -147,8 +154,7 @@ def plot_sadf_regimes(
             col=1,
         )
 
-        # Check how many events fall into explosive regimes
-        sadf_at_events = sadf_series.reindex(events_ts, method="nearest")
+        sadf_at_events = sadf_series.reindex(events_ts, method="ffill")
         events_in_bubbles = sadf_at_events > critical_value
         n_events_in_explosive = int(events_in_bubbles.sum())
 
@@ -162,7 +168,7 @@ def plot_sadf_regimes(
             y=sadf_series.values,
             mode="lines",
             name="GSADF",
-            line=dict(color=PALETTE["accent_2"]),
+            line={"color": PALETTE["accent_2"]},
         ),
         row=2,
         col=1,
@@ -188,7 +194,6 @@ def plot_sadf_regimes(
         title=plot_title,
     )
 
-    # Remove rangeslider
     fig.update_xaxes(rangeslider_visible=False)
 
     metadata = {
