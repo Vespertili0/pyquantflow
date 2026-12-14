@@ -1083,9 +1083,9 @@ class TestWave3JUniquenessParity(unittest.TestCase):
 
     def test_half_open_concurrency_and_inverted_t1_parity_with_sample_weights(self):
         bars = pd.date_range("2023-01-02", periods=6, freq="1D", tz="UTC")
-        # Adjacent non-overlapping intervals [t0, t1] and [t1, t2] + instantaneous t4 == t4
-        t0 = pd.DatetimeIndex([bars[0], bars[2], bars[4]])
-        t1 = pd.Series([bars[2], bars[4], bars[4]], index=t0)
+        # Adjacent non-overlapping intervals (t0, t1] and (t1, t2] + disjoint instantaneous t5 == t5
+        t0 = pd.DatetimeIndex([bars[0], bars[2], bars[5]])
+        t1 = pd.Series([bars[2], bars[4], bars[5]], index=t0)
 
         res = plot_sample_concurrency(t1, bar_index=bars)
         sw = get_sample_weights(t1, bar_index=bars)
@@ -1422,8 +1422,8 @@ class TestWave3JFeaturesParity(unittest.TestCase):
         mi = pd.MultiIndex.from_product(
             [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
         )
-        raw_mi = pd.Series(np.tile(raw.values, 2), index=mi)
-        ffd_mi = pd.Series(np.tile(ffd.values, 2), index=mi)
+        raw_mi = pd.Series(np.repeat(raw.values, 2), index=mi)
+        ffd_mi = pd.Series(np.repeat(ffd.values, 2), index=mi)
         res_mi = plot_stationarity_profile(raw_mi, ffd_mi, d_order=0.4, max_lags=5)
         self.assertAlmostEqual(res_mi.metadata["adf_stat"], expected_adf, places=8)
 
