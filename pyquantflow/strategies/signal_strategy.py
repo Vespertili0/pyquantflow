@@ -79,9 +79,7 @@ def project_signals_to_bars(
         else None
     )
     normalised_event_t1 = (
-        normalise_utc_timestamps(events_df[t1_col]).dt.as_unit("ns")
-        if has_t1
-        else None
+        normalise_utc_timestamps(events_df[t1_col]).dt.as_unit("ns") if has_t1 else None
     )
 
     has_tp = tp_col is not None and tp_col in events_df.columns

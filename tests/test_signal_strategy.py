@@ -296,7 +296,9 @@ def test_project_signals_to_bars_mixed_datetime_resolutions():
     ohlcv = _make_trending_ohlcv(20)
     ohlcv.index = ohlcv.index.as_unit("us")
     event_ts = pd.DatetimeIndex([ohlcv.index[5] + pd.Timedelta(hours=6)]).as_unit("ns")
-    events = pd.DataFrame({"final_decision": [1], "secondary_proba": [0.8]}, index=event_ts)
+    events = pd.DataFrame(
+        {"final_decision": [1], "secondary_proba": [0.8]}, index=event_ts
+    )
 
     projected = project_signals_to_bars(
         ohlcv,
