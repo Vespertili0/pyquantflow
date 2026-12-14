@@ -1,5 +1,6 @@
 import logging
 import sqlite3
+import warnings
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -385,12 +386,154 @@ def test_aggregate_omits_unweighted_non_additive_ratios_without_equity_curve():
         "Calmar Ratio",
         "CAGR [%]",
         "Max. Drawdown [%]",
+        "Return [%]",
+        "Avg. Trade [%]",
         "Expectancy [%]",
         "Kelly Criterion",
     ):
         assert forbidden not in agg, (
             f"Non-additive metric '{forbidden}' must not be arithmetically averaged."
         )
+
+
+@pytest.mark.offline
+def test_aggregate_omits_avg_trade_pct_even_with_equity_curves():
+    """Avg. Trade [%] must never be arithmetically averaged across unequal trade counts."""
+    dates = pd.date_range("2023-01-01", periods=5, freq="D", tz="UTC")
+    individual = {
+        "A": {
+            "# Trades": 2,
+            "Win Rate [%]": 50.0,
+            "Avg. Trade [%]": 10.0,
+            "_equity_curve": pd.DataFrame(
+                {"Equity": [100.0, 105.0, 110.0, 110.0, 120.0]}, index=dates
+            ),
+        },
+        "B": {
+            "# Trades": 50,
+            "Win Rate [%]": 50.0,
+            "Avg. Trade [%]": -1.0,
+            "_equity_curve": pd.DataFrame(
+                {"Equity": [100.0, 99.0, 98.0, 97.0, 96.0]}, index=dates
+            ),
+        },
+    }
+    agg = aggregate_batch_statistics(individual)
+    assert "Avg. Trade [%]" not in agg
+    assert "Return [%]" in agg
+
+
+@pytest.mark.offline
+def test_pooled_equity_metrics_intraday_annualisation_and_override():
+    """1h equity curves infer intraday annualisation unless periods_per_year is overridden."""
+    dates = pd.date_range("2023-01-01", periods=100, freq="1h", tz="UTC")
+    rets = np.where(np.arange(99) % 2 == 0, 0.01, -0.005)
+    equity = 100.0 * np.concatenate([[1.0], np.cumprod(1.0 + rets)])
+    individual = {
+        "H1": {
+            "# Trades": 10,
+            "Win Rate [%]": 50.0,
+            "_equity_curve": pd.DataFrame({"Equity": equity}, index=dates),
+        }
+    }
+    agg_inferred = aggregate_batch_statistics(individual)
+    agg_daily_override = aggregate_batch_statistics(individual, periods_per_year=252.0)
+
+    years = (dates[-1] - dates[0]).total_seconds() / (365.25 * 86_400.0)
+    expected_inferred_factor = 99 / years
+    expected_ratio = np.sqrt(expected_inferred_factor / 252.0)
+
+    assert np.isclose(
+        agg_inferred["Sharpe Ratio"] / agg_daily_override["Sharpe Ratio"],
+        expected_ratio,
+        rtol=1e-9,
+    )
+    assert np.isclose(
+        agg_inferred["Sortino Ratio"] / agg_daily_override["Sortino Ratio"],
+        expected_ratio,
+        rtol=1e-9,
+    )
+
+
+@pytest.mark.offline
+def test_pooled_sortino_rms_downside_constant_and_single_negative():
+    """Sortino uses RMS downside semi-deviation from zero so constant or single losses stay defined."""
+    dates = pd.date_range("2023-01-01", periods=5, freq="D", tz="UTC")
+    # Constant negative returns (-0.01 twice, +0.02 twice) -> downside.std() == 0.0
+    rets_const = np.array([0.02, -0.01, 0.02, -0.01])
+    eq_const = 100.0 * np.concatenate([[1.0], np.cumprod(1.0 + rets_const)])
+    agg_const = aggregate_batch_statistics(
+        {
+            "CONST": {
+                "# Trades": 4,
+                "Win Rate [%]": 50.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_const}, index=dates),
+            }
+        },
+        periods_per_year=252.0,
+    )
+    expected_rms_const = np.sqrt(np.mean(np.minimum(rets_const, 0.0) ** 2))
+    expected_sortino_const = (np.mean(rets_const) / expected_rms_const) * np.sqrt(252.0)
+    assert "Sortino Ratio" in agg_const
+    assert np.isclose(agg_const["Sortino Ratio"], expected_sortino_const, rtol=1e-9)
+
+    # Single negative return bar -> still defined under RMS semi-deviation
+    rets_single = np.array([0.02, 0.03, -0.01, 0.01])
+    eq_single = 100.0 * np.concatenate([[1.0], np.cumprod(1.0 + rets_single)])
+    agg_single = aggregate_batch_statistics(
+        {
+            "SINGLE": {
+                "# Trades": 4,
+                "Win Rate [%]": 75.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_single}, index=dates),
+            }
+        },
+        periods_per_year=252.0,
+    )
+    expected_rms_single = np.sqrt(np.mean(np.minimum(rets_single, 0.0) ** 2))
+    expected_sortino_single = (np.mean(rets_single) / expected_rms_single) * np.sqrt(
+        252.0
+    )
+    assert np.isclose(agg_single["Sortino Ratio"], expected_sortino_single, rtol=1e-9)
+
+
+@pytest.mark.offline
+def test_pooled_equity_metrics_staggered_starts_no_bfill_and_wipeout_guard():
+    """Late-starting assets must not backfill onto pre-inception bars; wipeout steps stay finite."""
+    dates = pd.date_range("2023-01-01", periods=5, freq="D", tz="UTC")
+    eq_a = pd.Series([100.0, 110.0, 110.0, 121.0, 121.0], index=dates)
+    eq_b = pd.Series([100.0, 110.0, 110.0], index=dates[2:])
+
+    agg = aggregate_batch_statistics(
+        {
+            "A": {
+                "# Trades": 2,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_a}),
+            },
+            "B": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_b}),
+            },
+        }
+    )
+    # Day 0->1: +10%, Day 1->2: 0%, Day 2->3: (11+10)/(110+100)=+10%, Day 3->4: 0% => 21%
+    assert np.isclose(agg["Return [%]"], 21.0, rtol=1e-9)
+
+    # Full-equity wipeout followed by flat zero equity must not inject NaN/Inf
+    eq_wipeout = pd.Series([100.0, 0.0, 0.0, 0.0, 0.0], index=dates)
+    agg_wipe = aggregate_batch_statistics(
+        {
+            "WIPE": {
+                "# Trades": 1,
+                "Win Rate [%]": 0.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_wipeout}),
+            }
+        }
+    )
+    assert np.isfinite(agg_wipe["Return [%]"])
+    assert np.isclose(agg_wipe["Return [%]"], -100.0, rtol=1e-9)
 
 
 @pytest.mark.offline
@@ -471,6 +614,34 @@ def test_cusum_cadence_guard_warns_on_irregular_timestamp_gaps(backtester, sampl
 
     with pytest.warns(UserWarning, match="(?i)irregular|cadence"):
         backtester.run_batch_backtest(SmaCross, data={"IRREG": irregular_df})
+
+
+@pytest.mark.offline
+def test_cusum_cadence_guard_ignores_stale_cusum_events_map_when_prepared(
+    backtester, sample_data
+):
+    """Prepared continuous AssetOrganiser with stale cusum_events_map must not emit cadence warning."""
+    multi_idx = pd.MultiIndex.from_product(
+        [sample_data.index, ["SYM1"]], names=["datetime", "ticker"]
+    )
+    panel = pd.DataFrame(
+        sample_data.values, index=multi_idx, columns=sample_data.columns
+    )
+
+    organiser = MagicMock(spec=AssetOrganiser)
+    organiser.multi_asset_test = panel
+    organiser.stage = PipelineStage.PREPARED
+    organiser._is_downsampled = False
+    organiser.cusum_events_map = {"SYM1": sample_data.index[::5]}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        backtester.run_batch_backtest(SmaCross, asset_organiser=organiser)
+
+    cadence_warnings = [
+        w for w in caught if "non-uniform cadence" in str(w.message).lower()
+    ]
+    assert cadence_warnings == []
 
 
 # ---------------------------------------------------------------------------

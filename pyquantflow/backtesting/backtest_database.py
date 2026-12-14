@@ -14,6 +14,18 @@ logger = logging.getLogger(__name__)
 
 def _serialise_value(value: Any) -> Any:
     """Convert Python, NumPy, and pandas scalar/container types for lossless JSON round-trip."""
+    if value is None or value is pd.NaT or value is pd.NA:
+        return None
+    if isinstance(value, np.timedelta64):
+        if pd.isna(value):
+            return None
+        td = pd.Timedelta(value)
+        return {"__type__": "timedelta", "total_seconds": float(td.total_seconds())}
+    if isinstance(value, np.datetime64):
+        if pd.isna(value):
+            return None
+        ts = pd.Timestamp(value)
+        return {"__type__": "timestamp", "iso": ts.isoformat()}
     if isinstance(value, pd.Timedelta):
         if pd.isna(value):
             return None
@@ -25,6 +37,8 @@ def _serialise_value(value: Any) -> Any:
             return None
         return {"__type__": "timestamp", "iso": value.isoformat()}
     if isinstance(value, dt.datetime):
+        if pd.isna(value):
+            return None
         return {"__type__": "timestamp", "iso": value.isoformat()}
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -88,6 +102,34 @@ class BacktestDatabaseManager:
         if "metadata" not in existing_columns:
             cursor.execute("ALTER TABLE backtest_results ADD COLUMN metadata JSON")
 
+        # Ensure legacy tables lacking UNIQUE(batch_run_name, ticker) enforce uniqueness
+        cursor.execute("PRAGMA index_list(backtest_results)")
+        has_unique_run_ticker = False
+        for idx_row in cursor.fetchall():
+            if idx_row[2] != 1:
+                continue
+            idx_name = str(idx_row[1])
+            idx_quoted = idx_name.replace('"', '""')
+            cursor.execute(f'PRAGMA index_info("{idx_quoted}")')
+            idx_cols = {info_row[2] for info_row in cursor.fetchall()}
+            if idx_cols == {"batch_run_name", "ticker"}:
+                has_unique_run_ticker = True
+                break
+
+        if not has_unique_run_ticker:
+            try:
+                cursor.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_backtest_results_run_ticker
+                    ON backtest_results (batch_run_name, ticker)
+                    """
+                )
+            except sqlite3.IntegrityError:
+                logger.warning(
+                    "Could not create UNIQUE index on backtest_results(batch_run_name, ticker) "
+                    "because duplicate legacy rows already exist."
+                )
+
         self.conn.commit()
 
     def close(self) -> None:
@@ -125,14 +167,15 @@ class BacktestDatabaseManager:
         """
         cursor = self.conn.cursor()
 
-        clean_dict = {
-            k: _serialise_value(v)
-            for k, v in result_dict.items()
-            if not str(k).startswith("_")
-        }
-        clean_metadata = _serialise_value(metadata) if metadata is not None else None
-
         try:
+            clean_dict = {
+                k: _serialise_value(v)
+                for k, v in result_dict.items()
+                if not str(k).startswith("_")
+            }
+            clean_metadata = (
+                _serialise_value(metadata) if metadata is not None else None
+            )
             metrics_json = json.dumps(clean_dict, default=str, allow_nan=False)
             metadata_json = (
                 json.dumps(clean_metadata, default=str, allow_nan=False)
@@ -143,7 +186,7 @@ class BacktestDatabaseManager:
             logger.exception(
                 f"Error serialising results for {ticker}: {type(exc).__name__}"
             )
-            return
+            raise
 
         cursor.execute(
             """

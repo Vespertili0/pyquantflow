@@ -26,6 +26,8 @@ NON_ADDITIVE_METRICS: frozenset[str] = frozenset(
         "Avg. Drawdown [%]",
         "Expectancy [%]",
         "Kelly Criterion",
+        "Return [%]",
+        "Avg. Trade [%]",
         "Return (Ann.) [%]",
         "Volatility (Ann.) [%]",
         "Alpha [%]",
@@ -39,9 +41,7 @@ _ADDITIVE_MEAN_METRICS: tuple[str, ...] = (
     "Exposure Time [%]",
     "Equity Final [$]",
     "Equity Peak [$]",
-    "Return [%]",
     "Buy & Hold Return [%]",
-    "Avg. Trade [%]",
     "Avg. Trade Duration",
     "Avg. Drawdown Duration",
 )
@@ -84,58 +84,110 @@ def _has_irregular_bar_cadence(df: pd.DataFrame) -> bool:
 
 def _compute_pooled_equity_metrics(
     equity_curves: list[pd.Series],
+    periods_per_year: float | None = None,
 ) -> dict[str, float]:
-    """Compute genuine pooled portfolio metrics from aligned per-asset equity curves."""
+    """Compute genuine pooled portfolio metrics from aligned per-asset equity curves.
+
+    Uses forward-fill only (never backfilling pre-inception dates) and computes
+    capital-weighted active-asset step returns across overlapping timestamps.
+
+    Args:
+        equity_curves: Per-asset equity curve series.
+        periods_per_year: Optional explicit annualisation factor for Sharpe and Sortino
+            ratios. When ``None``, inferred empirically as ``len(returns) / years`` over
+            the active NAV timestamp span (falling back to ``252.0`` for non-datetime
+            or zero-span indices). Note that empirical inference can over-annualise very
+            short intraday or intra-week windows (for example, a 1-day ``1h`` slice or a
+            5-day Mon-Fri slice); pass ``periods_per_year`` explicitly in those cases.
+    """
+    if periods_per_year is not None and (
+        not np.isfinite(periods_per_year) or periods_per_year <= 0.0
+    ):
+        raise ValueError(
+            f"periods_per_year must be finite and strictly positive, got {periods_per_year!r}."
+        )
     if not equity_curves:
         return {}
 
-    aligned = pd.concat(equity_curves, axis=1).sort_index().ffill().bfill()
-    pooled_equity = aligned.sum(axis=1).dropna()
-    if len(pooled_equity) < 2 or float(pooled_equity.iloc[0]) <= 0:
+    aligned = pd.concat(equity_curves, axis=1).sort_index().ffill()
+    if len(aligned) < 2:
         return {}
 
-    start_eq = float(pooled_equity.iloc[0])
-    end_eq = float(pooled_equity.iloc[-1])
-    total_return_pct = (end_eq / start_eq - 1.0) * 100.0
+    prev_eq = aligned.shift(1)
+    active = aligned.notna() & prev_eq.notna() & (prev_eq > 0.0)
+    step_pnl = (aligned - prev_eq).where(active, 0.0).sum(axis=1)
+    step_cap = prev_eq.where(active, 0.0).sum(axis=1)
+    valid_step = (
+        active.any(axis=1)
+        & (step_cap > 0.0)
+        & np.isfinite(step_cap)
+        & np.isfinite(step_pnl)
+    )
+    valid_positions = np.flatnonzero(valid_step.to_numpy())
+    if len(valid_positions) == 0:
+        return {}
 
-    running_max = pooled_equity.cummax()
-    drawdowns = (pooled_equity / running_max) - 1.0
-    max_drawdown_pct = float(drawdowns.min()) * 100.0
+    returns_arr = step_pnl.iloc[valid_positions].to_numpy(dtype=float) / step_cap.iloc[
+        valid_positions
+    ].to_numpy(dtype=float)
+    finite_mask = np.isfinite(returns_arr)
+    valid_positions = valid_positions[finite_mask]
+    returns_arr = returns_arr[finite_mask]
+    if len(returns_arr) == 0:
+        return {}
+
+    nav_vals = np.concatenate([[1.0], np.cumprod(1.0 + returns_arr)])
+    end_nav = float(nav_vals[-1])
+    total_return_pct = (end_nav - 1.0) * 100.0
+
+    running_max = np.maximum.accumulate(nav_vals)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        drawdowns = np.where(running_max > 0.0, (nav_vals / running_max) - 1.0, 0.0)
+    max_drawdown_pct = float(np.min(drawdowns)) * 100.0
 
     result: dict[str, float] = {
         "Return [%]": total_return_pct,
         "Max. Drawdown [%]": max_drawdown_pct,
     }
 
-    returns = pooled_equity.pct_change().dropna()
-    if len(returns) >= 2:
-        std_ret = float(returns.std(ddof=1))
-        mean_ret = float(returns.mean())
-        if std_ret > 0 and np.isfinite(std_ret):
-            result["Sharpe Ratio"] = (mean_ret / std_ret) * np.sqrt(252.0)
-
-        downside = returns[returns < 0]
-        if len(downside) >= 2:
-            downside_std = float(downside.std(ddof=1))
-            if downside_std > 0 and np.isfinite(downside_std):
-                result["Sortino Ratio"] = (mean_ret / downside_std) * np.sqrt(252.0)
-
-    if isinstance(pooled_equity.index, pd.DatetimeIndex):
-        total_seconds = (
-            pooled_equity.index[-1] - pooled_equity.index[0]
-        ).total_seconds()
+    years = 0.0
+    is_dt_index = isinstance(aligned.index, pd.DatetimeIndex)
+    if is_dt_index:
+        nav_start_ts = aligned.index[max(0, int(valid_positions[0]) - 1)]
+        nav_end_ts = aligned.index[int(valid_positions[-1])]
+        total_seconds = (nav_end_ts - nav_start_ts).total_seconds()
         years = total_seconds / (365.25 * 86_400.0)
-        if years > 0 and end_eq > 0:
-            cagr = ((end_eq / start_eq) ** (1.0 / years) - 1.0) * 100.0
-            result["CAGR [%]"] = float(cagr)
-            if max_drawdown_pct < 0:
-                result["Calmar Ratio"] = float(cagr / abs(max_drawdown_pct))
+
+    if periods_per_year is not None:
+        ann_factor = float(periods_per_year)
+    elif is_dt_index and years > 0.0:
+        ann_factor = len(returns_arr) / years
+    else:
+        ann_factor = 252.0
+
+    if len(returns_arr) >= 2:
+        std_ret = float(np.std(returns_arr, ddof=1))
+        mean_ret = float(np.mean(returns_arr))
+        if std_ret > 0.0 and np.isfinite(std_ret):
+            result["Sharpe Ratio"] = (mean_ret / std_ret) * np.sqrt(ann_factor)
+
+        downside_diff = np.minimum(returns_arr, 0.0)
+        downside_rms = float(np.sqrt(np.mean(downside_diff**2)))
+        if downside_rms > 0.0 and np.isfinite(downside_rms):
+            result["Sortino Ratio"] = (mean_ret / downside_rms) * np.sqrt(ann_factor)
+
+    if is_dt_index and years > 0.0 and end_nav > 0.0:
+        cagr = (end_nav ** (1.0 / years) - 1.0) * 100.0
+        result["CAGR [%]"] = float(cagr)
+        if max_drawdown_pct < 0.0:
+            result["Calmar Ratio"] = float(cagr / abs(max_drawdown_pct))
 
     return result
 
 
 def aggregate_batch_statistics(
     individual_results: dict[str, dict[str, Any]],
+    periods_per_year: float | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-asset backtest results using mathematically sound pooled statistics.
 
@@ -147,13 +199,18 @@ def aggregate_batch_statistics(
     2. **Pooled Win Rate** uses consistent floating-point trade counts
        (``sum(wins) / sum(trades)``) without ``int(n_trades)`` truncation bias.
     3. **Non-additive ratios** (``Sharpe Ratio``, ``Sortino Ratio``, ``Calmar Ratio``,
-       ``CAGR [%]``, ``Max. Drawdown [%]``, ``Expectancy [%]``, ``Kelly Criterion``,
-       etc.) are never summarised via unweighted arithmetic means. Pooled equity-curve
-       ratios are computed only when valid ``_equity_curve`` series are available for
-       every valid asset; otherwise non-additive fields are omitted.
+       ``CAGR [%]``, ``Max. Drawdown [%]``, ``Return [%]``, ``Avg. Trade [%]``,
+       ``Expectancy [%]``, ``Kelly Criterion``, etc.) are never summarised via
+       unweighted arithmetic means. Pooled equity-curve metrics are computed only when
+       valid ``_equity_curve`` series are available for every valid asset; otherwise
+       non-additive fields are omitted.
 
     Args:
         individual_results: Mapping from ticker symbol to per-asset stats dictionary.
+        periods_per_year: Optional explicit annualisation factor forwarded to pooled
+            Sharpe and Sortino calculations. When ``None``, inferred empirically from
+            the active NAV timestamp span (note that very short intraday or intra-week
+            windows may over-annualise; pass an explicit value when needed).
 
     Returns:
         Dictionary of pooled and valid aggregate batch statistics, or ``{}`` when no
@@ -325,7 +382,9 @@ def aggregate_batch_statistics(
         )
 
     if all_have_equity_curve and equity_curves:
-        pooled_eq_metrics = _compute_pooled_equity_metrics(equity_curves)
+        pooled_eq_metrics = _compute_pooled_equity_metrics(
+            equity_curves, periods_per_year=periods_per_year
+        )
         summary.update(pooled_eq_metrics)
 
     return summary
@@ -388,7 +447,6 @@ class BatchBacktester:
             organiser_downsampled = bool(
                 getattr(asset_organiser, "_is_downsampled", False)
                 or getattr(asset_organiser, "stage", None) == PipelineStage.DOWNSAMPLED
-                or getattr(asset_organiser, "cusum_events_map", None) is not None
             )
 
         irregular_symbols = [

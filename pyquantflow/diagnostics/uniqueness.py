@@ -10,9 +10,23 @@ import pandas as pd
 import plotly.graph_objects as go
 import plotly.subplots
 
-from pyquantflow.core.panel import normalise_utc_timestamps
+from pyquantflow.core.panel import normalise_utc_index, normalise_utc_timestamps
 
 from ._renderer import PALETTE, DiagnosticResult
+
+
+def _normalise_multiindex_utc_ns(midx: pd.MultiIndex) -> pd.MultiIndex:
+    """Normalise a MultiIndex datetime level to UTC nanosecond resolution."""
+    dt_level: str | int = "datetime" if "datetime" in midx.names else -1
+    dt_pos = (
+        midx.names.index(dt_level)
+        if isinstance(dt_level, str)
+        else (midx.nlevels + dt_level)
+    )
+    norm_mi = normalise_utc_index(midx, datetime_level=dt_pos)
+    arrays = [norm_mi.get_level_values(i) for i in range(norm_mi.nlevels)]
+    arrays[dt_pos] = pd.DatetimeIndex(arrays[dt_pos]).as_unit("ns")
+    return pd.MultiIndex.from_arrays(arrays, names=list(norm_mi.names))
 
 
 def _extract_datetime_index(index: pd.Index) -> pd.DatetimeIndex:
@@ -60,7 +74,10 @@ def _infer_bar_grid(
     )
     if len(date_range) == 0:
         combined = pd.DatetimeIndex(
-            np.unique(np.concatenate([t0_utc.asi8, t1_utc.asi8])), tz="UTC"
+            np.unique(
+                np.concatenate([t0_utc.as_unit("ns").asi8, t1_utc.as_unit("ns").asi8])
+            ),
+            tz="UTC",
         )
         return combined
     return date_range
@@ -104,13 +121,27 @@ def plot_sample_concurrency(
         raise ValueError("t1_series is empty or contains only NaTs")
 
     date_range = _infer_bar_grid(t0_utc, t1_utc, bar_index=bar_index)
-    bars_i8 = date_range.asi8
-    t0_i8 = t0_utc.asi8
-    t1_i8 = t1_utc.asi8
+    bars_i8 = date_range.as_unit("ns").asi8
+    t0_i8 = t0_utc.as_unit("ns").asi8
+    t1_i8 = t1_utc.as_unit("ns").asi8
 
-    # Difference-array concurrency over UTC nanosecond grid
-    start_idx = np.searchsorted(bars_i8, t0_i8, side="left")
+    if np.any(t1_i8 < t0_i8):
+        raise ValueError(
+            "t1 contains resolution timestamps strictly earlier than start timestamps (t1 < t0)."
+        )
+
+    # Difference-array concurrency over half-open (t0, t1] intervals on UTC nanosecond grid
+    start_idx = np.searchsorted(bars_i8, t0_i8, side="right")
     end_idx = np.searchsorted(bars_i8, t1_i8, side="right")
+
+    # Ensure instantaneous single-bar events (t0 == t1) or sub-bar intervals
+    # retain a non-zero 1-bar lifespan [s, s+1) on the discrete bar timeline
+    instantaneous_mask = end_idx <= start_idx
+    if np.any(instantaneous_mask):
+        start_idx = np.where(
+            instantaneous_mask, np.maximum(0, start_idx - 1), start_idx
+        )
+        end_idx = np.where(instantaneous_mask, start_idx + 1, end_idx)
 
     diff = np.zeros(len(bars_i8) + 1)
     for s, e in zip(start_idx, end_idx):
@@ -121,13 +152,15 @@ def plot_sample_concurrency(
     # Point uniqueness and per-event average uniqueness (u_i)
     point_u = np.divide(1.0, c_t, out=np.zeros_like(c_t, dtype=float), where=c_t > 0)
     cum_u = np.insert(np.cumsum(point_u), 0, 0.0)
-    u_i = np.array(
-        [
-            (cum_u[min(e, len(bars_i8))] - cum_u[s]) / max(min(e, len(bars_i8)) - s, 1)
-            for s, e in zip(start_idx, end_idx)
-        ],
-        dtype=float,
-    )
+    u_i = np.zeros(len(t0_i8), dtype=float)
+    for i, (s, e) in enumerate(zip(start_idx, end_idx)):
+        e_clipped = min(e, len(bars_i8))
+        count = max(1, e_clipped - s)
+        if e_clipped > s:
+            u_i[i] = (cum_u[e_clipped] - cum_u[s]) / count
+        else:
+            idx = min(s, len(point_u) - 1)
+            u_i[i] = point_u[idx] if idx >= 0 else 1.0
 
     fig = plotly.subplots.make_subplots(
         rows=2,
@@ -191,19 +224,36 @@ def plot_sample_concurrency(
 
     aligned_weights: pd.Series | None = None
     if weight_series is not None:
-        w_utc_idx = _extract_datetime_index(weight_series.index)
-        aligned_weights = pd.Series(
-            weight_series.to_numpy(dtype=float), index=w_utc_idx
-        )
-        aligned_weights = aligned_weights[
-            ~aligned_weights.index.duplicated(keep="first")
-        ].sort_index()
-        aligned_weights = aligned_weights.dropna()
+        if (
+            isinstance(valid_s.index, pd.MultiIndex)
+            and isinstance(weight_series.index, pd.MultiIndex)
+            and set(valid_s.index.names) == set(weight_series.index.names)
+        ):
+            valid_mi = _normalise_multiindex_utc_ns(valid_s.index)
+            w_mi = _normalise_multiindex_utc_ns(weight_series.index)
+            if w_mi.names != valid_mi.names:
+                w_mi = w_mi.reorder_levels(list(valid_mi.names))
+            w_s = pd.Series(weight_series.to_numpy(dtype=float), index=w_mi)
+            w_s = w_s[~w_s.index.duplicated(keep="first")]
+            aligned_weights = w_s.reindex(valid_mi).dropna()
+
+            w_plot_x = _extract_datetime_index(aligned_weights.index).as_unit("ns")
+            order = np.argsort(w_plot_x.asi8, kind="mergesort")
+            plot_x = w_plot_x[order]
+            plot_y = aligned_weights.to_numpy(dtype=float)[order]
+        else:
+            t0_ns_idx = t0_utc.as_unit("ns")
+            w_utc_idx = _extract_datetime_index(weight_series.index).as_unit("ns")
+            w_s = pd.Series(weight_series.to_numpy(dtype=float), index=w_utc_idx)
+            w_s = w_s[~w_s.index.duplicated(keep="first")]
+            aligned_weights = w_s.reindex(t0_ns_idx).dropna().sort_index()
+            plot_x = aligned_weights.index
+            plot_y = aligned_weights.to_numpy(dtype=float)
 
         fig.add_trace(
             go.Scatter(
-                x=aligned_weights.index,
-                y=aligned_weights.values,
+                x=plot_x,
+                y=plot_y,
                 mode="lines",
                 name="Sample Weight",
                 line_color="rgba(255, 255, 255, 0.5)",

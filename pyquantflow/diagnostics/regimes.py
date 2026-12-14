@@ -19,7 +19,7 @@ def plot_sadf_regimes(
     price_series: pd.Series,
     sadf_series: pd.Series,
     critical_value: float = 1.4,
-    events: pd.DatetimeIndex | pd.Series | None = None,
+    events: pd.Index | pd.DatetimeIndex | pd.Series | None = None,
     title: str | None = None,
 ) -> DiagnosticResult:
     """
@@ -134,9 +134,11 @@ def plot_sadf_regimes(
             raw_events = pd.Index(events)
 
         if len(raw_events) > 0 and (is_price_dt or is_sadf_dt):
-            events_ts = pd.DatetimeIndex(normalise_utc_timestamps(raw_events))
+            events_ts: pd.Index = pd.DatetimeIndex(normalise_utc_timestamps(raw_events))
+        elif is_price_dt or is_sadf_dt:
+            events_ts = pd.DatetimeIndex([], tz="UTC")
         else:
-            events_ts = pd.DatetimeIndex(raw_events)
+            events_ts = pd.Index(raw_events)
 
         price_at_events = price_series.reindex(events_ts, method="ffill")
 

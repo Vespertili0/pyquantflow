@@ -311,11 +311,9 @@ def plot_stationarity_profile(
     # Annotations & Layout (preserve NaN ADF stats instead of coercing to 0.0)
     def _calc_adf(series: pd.Series) -> float:
         if isinstance(series.index, pd.MultiIndex) and "ticker" in series.index.names:
-            stats = series.groupby(level="ticker").apply(
-                lambda x: _adf_test_stat(x.dropna())
-            )
+            stats = series.groupby(level="ticker").apply(_adf_test_stat)
             return float(stats.mean())
-        return float(_adf_test_stat(series.dropna()))
+        return float(_adf_test_stat(series))
 
     adf_stat = _calc_adf(ffd_series)
     adf_text = f"{adf_stat:.3f}" if np.isfinite(adf_stat) else "N/A"

@@ -8,7 +8,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
-from pyquantflow.data.features.fractional_differentiation import frac_diff_ffd
+from pyquantflow.data.features.fractional_differentiation import (
+    _adf_test_stat,
+    frac_diff_ffd,
+)
+from pyquantflow.data.labels.sample_weights import get_sample_weights
 from pyquantflow.data.sk_transformers import GSADFTransformer
 from pyquantflow.diagnostics import (
     DiagnosticResult,
@@ -1011,6 +1015,82 @@ class TestWave3JUniquenessParity(unittest.TestCase):
         weight_trace = res.figure.data[2]
         self.assertTrue(pd.DatetimeIndex(weight_trace.x).is_monotonic_increasing)
 
+    def test_mixed_datetime_resolutions_match_ns(self):
+        bars_ns = pd.date_range("2023-01-02", periods=10, freq="1D", tz="UTC").as_unit(
+            "ns"
+        )
+        t1_ns = pd.Series(bars_ns[2:6], index=bars_ns[0:4])
+        res_ns = plot_sample_concurrency(t1_ns, bar_index=bars_ns)
+
+        bars_s = bars_ns.as_unit("s")
+        t1_us = pd.Series(bars_ns[2:6].as_unit("us"), index=bars_ns[0:4].as_unit("us"))
+        res_mixed = plot_sample_concurrency(t1_us, bar_index=bars_s)
+
+        self.assertEqual(
+            res_mixed.metadata["peak_concurrency"], res_ns.metadata["peak_concurrency"]
+        )
+        self.assertAlmostEqual(
+            res_mixed.metadata["mean_uniqueness"],
+            res_ns.metadata["mean_uniqueness"],
+            places=8,
+        )
+        self.assertAlmostEqual(
+            res_mixed.metadata["effective_sample_size"],
+            res_ns.metadata["effective_sample_size"],
+            places=8,
+        )
+
+    def test_half_open_concurrency_and_inverted_t1_parity_with_sample_weights(self):
+        bars = pd.date_range("2023-01-02", periods=6, freq="1D", tz="UTC")
+        # Adjacent non-overlapping intervals [t0, t1] and [t1, t2] + instantaneous t4 == t4
+        t0 = pd.DatetimeIndex([bars[0], bars[2], bars[4]])
+        t1 = pd.Series([bars[2], bars[4], bars[4]], index=t0)
+
+        res = plot_sample_concurrency(t1, bar_index=bars)
+        sw = get_sample_weights(t1, bar_index=bars)
+
+        self.assertEqual(res.metadata["peak_concurrency"], 1)
+        self.assertAlmostEqual(
+            res.metadata["mean_uniqueness"], float(sw.mean()), places=8
+        )
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"], float(sw.sum()), places=8
+        )
+
+        # Inverted t1 < t0 must raise ValueError just like get_sample_weights
+        bad_t1 = pd.Series([bars[0]], index=pd.DatetimeIndex([bars[2]]))
+        with self.assertRaises(ValueError):
+            plot_sample_concurrency(bad_t1, bar_index=bars)
+
+    def test_weight_series_subset_alignment_and_multiindex_plotly_xaxis(self):
+        bars = pd.date_range("2023-01-02", periods=30, freq="1D", tz="UTC")
+        # Downsampled 6 events out of 30 continuous bars
+        event_idx = bars[::5]
+        t1 = pd.Series(bars[np.minimum(np.arange(0, 30, 5) + 2, 29)], index=event_idx)
+        full_weights = pd.Series(np.linspace(1.0, 10.0, 30), index=bars)
+
+        res = plot_sample_concurrency(t1, weight_series=full_weights, bar_index=bars)
+        event_w = full_weights.reindex(event_idx)
+        expected_ess = float((event_w.sum() ** 2) / ((event_w**2).sum()))
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"], expected_ess, places=6
+        )
+
+        # MultiIndex (datetime, ticker) alignment keeps tuple values for ESS and datetime x-axis for Plotly
+        mi = pd.MultiIndex.from_arrays(
+            [bars[:4].repeat(2), ["AAA", "BBB"] * 4], names=["datetime", "ticker"]
+        )
+        t1_mi = pd.Series(bars[1:5].repeat(2).values, index=mi)
+        w_mi = pd.Series([1.0, 2.0, 1.5, 2.5, 1.0, 3.0, 2.0, 4.0], index=mi)
+        res_mi = plot_sample_concurrency(t1_mi, weight_series=w_mi, bar_index=bars[:6])
+        expected_mi_ess = float((w_mi.sum() ** 2) / ((w_mi**2).sum()))
+        self.assertAlmostEqual(
+            res_mi.metadata["effective_sample_size"], expected_mi_ess, places=6
+        )
+        weight_trace = res_mi.figure.data[2]
+        self.assertIsInstance(pd.DatetimeIndex(weight_trace.x), pd.DatetimeIndex)
+        self.assertTrue(pd.DatetimeIndex(weight_trace.x).is_monotonic_increasing)
+
 
 class TestWave3JMetaLabelParity(unittest.TestCase):
     def test_signed_ternary_schema_and_pass_vs_filter_rate(self):
@@ -1276,6 +1356,36 @@ class TestWave3JFeaturesParity(unittest.TestCase):
         res_mi = plot_stationarity_profile(raw_mi, ffd_mi, d_order=0.3, max_lags=5)
         self.assertIsInstance(res_mi, DiagnosticResult)
 
+    def test_stationarity_profile_adf_matches_gap_safe_adf_test_stat(self):
+        dates = pd.date_range("2022-01-03", periods=45, freq="B")
+        raw = pd.Series(np.linspace(100.0, 120.0, 45), index=dates)
+        # Interior NaN gaps separating shifted segments so .dropna() alters diffs/levels
+        vals = np.concatenate(
+            [
+                np.linspace(1.0, 0.2, 14),
+                [np.nan],
+                np.linspace(5.0, 4.2, 14),
+                [np.nan],
+                np.linspace(-3.0, -3.8, 15),
+            ]
+        )
+        ffd = pd.Series(vals, index=dates)
+        expected_adf = float(_adf_test_stat(ffd))
+        collapsed_adf = float(_adf_test_stat(ffd.dropna()))
+        self.assertNotAlmostEqual(expected_adf, collapsed_adf, places=3)
+
+        res = plot_stationarity_profile(raw, ffd, d_order=0.4, max_lags=5)
+        self.assertAlmostEqual(res.metadata["adf_stat"], expected_adf, places=8)
+
+        # MultiIndex parity check
+        mi = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        raw_mi = pd.Series(np.tile(raw.values, 2), index=mi)
+        ffd_mi = pd.Series(np.tile(ffd.values, 2), index=mi)
+        res_mi = plot_stationarity_profile(raw_mi, ffd_mi, d_order=0.4, max_lags=5)
+        self.assertAlmostEqual(res_mi.metadata["adf_stat"], expected_adf, places=8)
+
 
 class TestWave3JEventsAndRegimesParity(unittest.TestCase):
     def test_intraday_event_density_and_causal_ffill(self):
@@ -1346,6 +1456,23 @@ class TestWave3JEventsAndRegimesParity(unittest.TestCase):
         self.assertAlmostEqual(res.metadata["pct_explosive_regime"], 0.4, places=6)
         # Causal ffill maps event to bar 6 (sadf=0.8 <= 1.4), NOT future bar 7 (sadf=2.0)
         self.assertEqual(res.metadata["n_events_in_explosive"], 0)
+
+    def test_sadf_regimes_integer_index_preserves_native_index(self):
+        idx = pd.Index(range(100))
+        price = pd.Series(np.linspace(100.0, 150.0, 100), index=idx)
+        sadf = pd.Series(np.full(100, 0.5), index=idx)
+        sadf.iloc[50:60] = 2.0
+        events = pd.Index([10, 52])
+
+        res = plot_sadf_regimes(price, sadf, critical_value=1.4, events=events)
+        self.assertEqual(res.metadata["n_events_in_explosive"], 1)
+        self.assertAlmostEqual(res.metadata["pct_events_in_explosive"], 0.5, places=6)
+        event_trace = next(
+            t
+            for t in res.figure.data
+            if isinstance(t, go.Scatter) and t.name == "Events"
+        )
+        self.assertEqual(list(event_trace.x), [10, 52])
 
 
 class TestWave3JRendererAndExports(unittest.TestCase):

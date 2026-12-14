@@ -25,6 +25,10 @@ def test_create_tables_schema_and_unique_constraint():
             columns
         )
 
+        cursor.execute("PRAGMA index_list(backtest_results)")
+        index_names = {row[1] for row in cursor.fetchall()}
+        assert "idx_backtest_results_run_ticker" not in index_names
+
 
 @pytest.mark.offline
 def test_unique_batch_run_name_and_ticker_enforced():
@@ -82,14 +86,37 @@ def test_save_and_load_roundtrip_types_and_metadata():
 
 
 @pytest.mark.offline
+def test_save_and_load_nat_values_zero_trade_backtest():
+    """pd.NaT and NumPy NaT values in zero-trade/zero-drawdown backtests must serialise cleanly as None."""
+    with BacktestDatabaseManager(":memory:") as db:
+        result_dict = {
+            "# Trades": 0,
+            "Avg. Trade Duration": pd.NaT,
+            "Max. Trade Duration": pd.NaT,
+            "Avg. Drawdown Duration": np.timedelta64("NaT"),
+            "Last Trade Time": np.datetime64("NaT"),
+        }
+        db.save_result("ZERO_TRADES", result_dict, "run_nat")
+        rows = db.load_results(batch_run_name="run_nat")
+        assert len(rows) == 1
+        metrics = rows[0]["metrics"]
+        assert metrics["# Trades"] == 0
+        assert metrics["Avg. Trade Duration"] is None
+        assert metrics["Max. Trade Duration"] is None
+        assert metrics["Avg. Drawdown Duration"] is None
+        assert metrics["Last Trade Time"] is None
+
+
+@pytest.mark.offline
 @patch("pyquantflow.backtesting.backtest_database.json.dumps")
 @patch("pyquantflow.backtesting.backtest_database.logger")
 def test_save_result_serialization_error(mock_logger, mock_dumps):
-    """Serialisation errors are logged and do not insert partial rows."""
+    """Serialisation errors are logged, re-raised, and do not insert partial rows."""
     mock_dumps.side_effect = TypeError("Object of type XXX is not JSON serializable")
 
     with BacktestDatabaseManager(":memory:") as db:
-        db.save_result("AAPL", {"unserializable": {1, 2, 3}}, "test_run_01")
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            db.save_result("AAPL", {"unserializable": {1, 2, 3}}, "test_run_01")
 
         mock_logger.exception.assert_called_once()
         assert "AAPL" in mock_logger.exception.call_args[0][0]
@@ -147,3 +174,41 @@ def test_file_backed_persistence_and_legacy_migration(tmp_path):
         assert by_ticker["LEGACY"]["metadata"] is None
         assert by_ticker["NEW"]["metrics"]["Duration"] == pd.Timedelta(days=3)
         assert by_ticker["NEW"]["metadata"] == {"cash": 10_000.0}
+
+        # Clean migrated legacy tables must now enforce UNIQUE(batch_run_name, ticker)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.save_result("NEW", {"Return [%]": 9.0}, "new_run")
+
+
+def test_legacy_migration_with_existing_duplicates_warns_without_crashing(
+    tmp_path, caplog
+):
+    """Legacy DBs with pre-existing duplicates open cleanly and log a warning."""
+    db_file = tmp_path / "legacy_dups.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE backtest_results (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticker TEXT NOT NULL,
+            batch_run_name TEXT NOT NULL,
+            metrics JSON
+        )
+        """
+    )
+    conn.executemany(
+        "INSERT INTO backtest_results (ticker, batch_run_name, metrics) VALUES (?, ?, ?)",
+        [
+            ("DUP", "old_run", json.dumps({"Return [%]": 1.0})),
+            ("DUP", "old_run", json.dumps({"Return [%]": 2.0})),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    with caplog.at_level("WARNING"):
+        with BacktestDatabaseManager(str(db_file)) as db:
+            rows = db.load_results(batch_run_name="old_run")
+            assert len(rows) == 2
+
+    assert any("duplicate legacy rows" in rec.message for rec in caplog.records)
