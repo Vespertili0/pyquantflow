@@ -503,11 +503,11 @@ class TestWave1BIndicatorContracts:
     def test_ichimoku_index_alignment_and_multiindex_isolation(self):
         dates_a = pd.date_range("2023-01-01", periods=70, freq="1D", tz="UTC")
         dates_b = pd.date_range("2023-01-02", periods=70, freq="1D", tz="UTC")
-        h = pd.Series(np.linspace(101, 170, 70), index=dates_a)
-        l = pd.Series(np.linspace(99, 168, 70), index=dates_b)
+        high = pd.Series(np.linspace(101, 170, 70), index=dates_a)
+        low = pd.Series(np.linspace(99, 168, 70), index=dates_b)
 
         with pytest.raises(ValueError, match="indices"):
-            ICHIMOKU(h, l)
+            ICHIMOKU(high, low)
 
         df_a = oracle_c_short_t200_series(seed=3).iloc[:70].copy()
         df_b = oracle_c_short_t200_series(seed=4).iloc[:70].copy()

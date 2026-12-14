@@ -6,11 +6,19 @@ sampled price trajectories, exit type distributions, and holding period histogra
 """
 
 import warnings
+from typing import Literal
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.subplots
+
+from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
+from pyquantflow.core.panel import (
+    normalise_utc_index,
+    normalise_utc_timestamp,
+    normalise_utc_timestamps,
+)
 
 from ._renderer import PALETTE, DiagnosticResult, DiagnosticWarning
 
@@ -25,6 +33,7 @@ def plot_barrier_trajectories(
     price_col: str = "Close",
     vol_col: str = "atr",
     seed: int = 42,
+    vol_unit: Literal["auto", "return", "price"] = "auto",
 ) -> DiagnosticResult:
     """
     Renders price trajectory paths for sampled event entries alongside TP/SL barriers and exit summary panels.
@@ -32,7 +41,7 @@ def plot_barrier_trajectories(
     Parameters
     ----------
     df : pd.DataFrame
-        DataFrame containing price data, `label`, `t1`, and volatility column (`vol_col`).
+        DataFrame containing price data, ``label``, ``t1``, and volatility column (``vol_col``).
     event_timestamps : pd.DatetimeIndex
         Timestamps of event entry points to audit.
     pt_mult : float
@@ -46,15 +55,27 @@ def plot_barrier_trajectories(
     price_col : str, default="Close"
         Name of the price column.
     vol_col : str, default="atr"
-        Name of the volatility/ATR column used to scale barrier width. Fallback to EWMA(20) if missing.
+        Name of the volatility/ATR column used to scale barrier width. Falls back to
+        EWMA(span=DEFAULT_VOLATILITY_SPAN=100) fractional-return volatility if missing.
     seed : int, default=42
         Random seed for reproducible event sampling.
+    vol_unit : {"auto", "return", "price"}, default="auto"
+        Unit convention of ``vol_col``:
+        - ``"price"``: price/dollar units (e.g. ATR); barriers are ``p_entry +/- mult * sigma``.
+        - ``"return"``: fractional return units (e.g. EWMA std of ``pct_change()``);
+          barriers are ``p_entry * (1 +/- mult * sigma)``.
+        - ``"auto"``: infers ``"price"`` when ``"atr"`` appears in ``vol_col.lower()``
+          (and ``vol_col`` is present in ``df``), otherwise ``"return"``.
 
     Returns
     -------
     DiagnosticResult
-        Contains the 3-panel Plotly figure and metadata (`pct_tp`, `pct_sl`, `pct_timeout`, `median_holding_bars`, `n_sampled`).
+        Contains the 3-panel Plotly figure and metadata (`pct_tp`, `pct_sl`, `pct_timeout`,
+        `median_holding_bars`, `n_sampled`).
     """
+    if vol_unit not in ("auto", "return", "price"):
+        raise ValueError("vol_unit must be 'auto', 'return', or 'price'")
+
     fig = plotly.subplots.make_subplots(
         rows=2,
         cols=2,
@@ -68,27 +89,32 @@ def plot_barrier_trajectories(
         ],
     )
 
+    df = df.copy()
+    is_dt_index = pd.api.types.is_datetime64_any_dtype(df.index)
+    if is_dt_index:
+        df = normalise_utc_index(df)
     if not df.index.is_unique or not df.index.is_monotonic_increasing:
         df = df[~df.index.duplicated(keep="first")].sort_index()
 
     if vol_col not in df.columns:
         warnings.warn(
-            f"Column '{vol_col}' not found in df. Falling back to EWMA(span=20) volatility.",
+            f"Column '{vol_col}' not found in df. Falling back to "
+            f"EWMA(span={DEFAULT_VOLATILITY_SPAN}) volatility.",
             DiagnosticWarning,
             stacklevel=2,
         )
-        sigma = df[price_col].pct_change().ewm(span=20).std()
+        sigma = df[price_col].pct_change().ewm(span=DEFAULT_VOLATILITY_SPAN).std()
+        resolved_vol_unit = "return"
     else:
         sigma = df[vol_col]
+        if vol_unit == "auto":
+            resolved_vol_unit = "price" if "atr" in vol_col.lower() else "return"
+        else:
+            resolved_vol_unit = vol_unit
 
-    # Normalize timezones for event_timestamps vs df.index comparison
     df_idx = df.index
-    if getattr(df_idx, "tz", None) is not None:
-        if getattr(event_timestamps, "tz", None) is None:
-            event_timestamps = event_timestamps.tz_localize(df_idx.tz)
-    else:
-        if getattr(event_timestamps, "tz", None) is not None:
-            event_timestamps = event_timestamps.tz_convert(None)
+    if is_dt_index:
+        event_timestamps = pd.DatetimeIndex(normalise_utc_timestamps(event_timestamps))
 
     valid_events = event_timestamps.intersection(df_idx)
     n_sampled = min(n_events, len(valid_events))
@@ -110,13 +136,7 @@ def plot_barrier_trajectories(
             if pd.isna(t1_val):
                 continue
 
-            t1_dt = pd.to_datetime(t1_val)
-            if getattr(df_idx, "tz", None) is not None:
-                if getattr(t1_dt, "tz", None) is None:
-                    t1_dt = t1_dt.tz_localize(df_idx.tz)
-            else:
-                if getattr(t1_dt, "tz", None) is not None:
-                    t1_dt = t1_dt.tz_convert(None)
+            t1_dt = normalise_utc_timestamp(t1_val) if is_dt_index else t1_val
 
             colour = (
                 PALETTE["tp"]
@@ -151,15 +171,24 @@ def plot_barrier_trajectories(
             p_entry = df.loc[ts, price_col]
             if hasattr(p_entry, "iloc"):
                 p_entry = p_entry.iloc[0]
+            p_entry = float(p_entry)
 
             sig = sigma.loc[ts]
             if hasattr(sig, "iloc"):
                 sig = sig.iloc[0]
+            sig = float(sig)
+
+            if resolved_vol_unit == "price":
+                tp_level = p_entry + pt_mult * sig
+                sl_level = p_entry - sl_mult * sig
+            else:
+                tp_level = p_entry * (1.0 + pt_mult * sig)
+                sl_level = p_entry * (1.0 - sl_mult * sig)
 
             fig.add_trace(
                 go.Scatter(
                     x=[ts, end_ts],
-                    y=[p_entry * (1 + pt_mult * sig), p_entry * (1 + pt_mult * sig)],
+                    y=[tp_level, tp_level],
                     mode="lines",
                     line={"color": PALETTE["tp"], "dash": "dash"},
                     showlegend=False,
@@ -171,7 +200,7 @@ def plot_barrier_trajectories(
             fig.add_trace(
                 go.Scatter(
                     x=[ts, end_ts],
-                    y=[p_entry * (1 - sl_mult * sig), p_entry * (1 - sl_mult * sig)],
+                    y=[sl_level, sl_level],
                     mode="lines",
                     line={"color": PALETTE["sl"], "dash": "dash"},
                     showlegend=False,
@@ -219,10 +248,11 @@ def plot_barrier_trajectories(
     )
 
     valid_mask = df.index.isin(valid_events)
-    labels_full = df.loc[valid_mask, "label"]
-    pct_tp = (labels_full == 2).mean() if len(labels_full) > 0 else 0.0
-    pct_sl = (labels_full == 0).mean() if len(labels_full) > 0 else 0.0
-    pct_timeout = (labels_full == 1).mean() if len(labels_full) > 0 else 0.0
+    # Exclude NaN labels so exit proportions sum to 1.0 over labelled events
+    labels_full = df.loc[valid_mask, "label"].dropna()
+    pct_tp = float((labels_full == 2).mean()) if len(labels_full) > 0 else 0.0
+    pct_sl = float((labels_full == 0).mean()) if len(labels_full) > 0 else 0.0
+    pct_timeout = float((labels_full == 1).mean()) if len(labels_full) > 0 else 0.0
 
     fig.add_trace(
         go.Bar(
@@ -266,18 +296,14 @@ def plot_barrier_trajectories(
     t1_full = df.loc[valid_mask, "t1"].dropna()
     holding_bars = []
     for ts, t1 in t1_full.items():
-        t1_dt = pd.to_datetime(t1)
-        if getattr(df_idx, "tz", None) is not None:
-            if getattr(t1_dt, "tz", None) is None:
-                t1_dt = t1_dt.tz_localize(df_idx.tz)
-        else:
-            if getattr(t1_dt, "tz", None) is not None:
-                t1_dt = t1_dt.tz_convert(None)
-
-        idx_t1 = df_idx.get_indexer([t1_dt])[0]
-        idx_ts = df_idx.get_indexer([ts])[0]
-        if idx_t1 != -1 and idx_ts != -1:
-            holding_bars.append(int(idx_t1) - int(idx_ts))
+        t1_dt = normalise_utc_timestamp(t1) if is_dt_index else t1
+        idx_ts = int(df_idx.get_indexer([ts])[0])
+        if idx_ts == -1:
+            continue
+        # Causal index lookup handles both exact and non-exact t1 timestamps safely
+        idx_t1 = int(df_idx.searchsorted(t1_dt, side="right")) - 1
+        if idx_t1 >= idx_ts:
+            holding_bars.append(idx_t1 - idx_ts)
 
     if holding_bars:
         fig.add_trace(
@@ -303,9 +329,9 @@ def plot_barrier_trajectories(
     )
 
     metadata = {
-        "pct_tp": float(pct_tp),
-        "pct_sl": float(pct_sl),
-        "pct_timeout": float(pct_timeout),
+        "pct_tp": pct_tp,
+        "pct_sl": pct_sl,
+        "pct_timeout": pct_timeout,
         "median_holding_bars": median_holding_bars,
         "n_sampled": n_sampled,
     }

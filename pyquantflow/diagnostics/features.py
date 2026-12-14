@@ -27,6 +27,7 @@ def plot_downsampling_shift(
     feature_cols: list[str],
     n_bins: int = 50,
     divergence_metric: str = "kl",
+    flag_threshold: float | None = None,
 ) -> DiagnosticResult:
     """
     Audits how event-based downsampling reshapes feature distributions.
@@ -42,25 +43,31 @@ def plot_downsampling_shift(
     n_bins : int, default=50
         Number of points to evaluate the KDE over.
     divergence_metric : str, default="kl"
-        Metric to compute divergence. Either "kl" (Kullback-Leibler) or "wasserstein".
+        Metric to compute divergence. One of ``"kl"`` (Kullback-Leibler),
+        ``"js"`` (Jensen-Shannon), or ``"wasserstein"``.
+    flag_threshold : Optional[float], default=None
+        Absolute divergence threshold above which a feature is flagged.
+        Defaults to ``0.1`` nats for ``"kl"``, ``0.05`` nats for ``"js"``,
+        and ``0.1 * std(raw)`` for ``"wasserstein"``.
 
     Returns
     -------
     DiagnosticResult
         Multi-subplot figure with KDE overlays and divergence scores.
     """
-    if divergence_metric not in ["kl", "wasserstein", "js"]:
-        raise ValueError("divergence_metric must be 'kl' or 'wasserstein'")
+    if divergence_metric not in ("kl", "js", "wasserstein"):
+        raise ValueError("divergence_metric must be 'kl', 'js', or 'wasserstein'")
 
     fig = plotly.subplots.make_subplots(
         rows=1,
-        cols=len(feature_cols),
+        cols=max(len(feature_cols), 1),
         subplot_titles=feature_cols,
         horizontal_spacing=0.05,
     )
 
-    divergence_scores = {}
-    flagged_features = []
+    divergence_scores: dict[str, float] = {}
+    feature_thresholds: dict[str, float] = {}
+    flagged_features: list[str] = []
 
     for i, col in enumerate(feature_cols):
         raw_vals = raw_df[col].dropna()
@@ -74,8 +81,12 @@ def plot_downsampling_shift(
             divergence_scores[col] = np.nan
             continue
 
-        raw_kde = gaussian_kde(raw_vals)
-        event_kde = gaussian_kde(event_vals)
+        try:
+            raw_kde = gaussian_kde(raw_vals)
+            event_kde = gaussian_kde(event_vals)
+        except (np.linalg.LinAlgError, ValueError):
+            divergence_scores[col] = np.nan
+            continue
 
         # Shared evaluation grid
         min_val = min(raw_vals.min(), event_vals.min())
@@ -91,7 +102,7 @@ def plot_downsampling_shift(
                 y=raw_pdf,
                 mode="lines",
                 name="Raw",
-                line=dict(color=PALETTE["accent_1"]),
+                line={"color": PALETTE["accent_1"]},
                 showlegend=(i == 0),
             ),
             row=1,
@@ -104,16 +115,14 @@ def plot_downsampling_shift(
                 y=event_pdf,
                 mode="lines",
                 name="Event",
-                line=dict(color=PALETTE["accent_2"]),
+                line={"color": PALETTE["accent_2"]},
                 showlegend=(i == 0),
             ),
             row=1,
             col=i + 1,
         )
 
-        if divergence_metric in ["kl", "js"]:
-            # Evaluate continuous probability density functions over extended domain
-            # to prevent truncation of tail probability mass
+        if divergence_metric in ("kl", "js"):
             sigma = max(float(raw_vals.std()), float(event_vals.std()), 1e-6)
             support_min = (
                 min(float(raw_vals.min()), float(event_vals.min())) - 3.5 * sigma
@@ -133,33 +142,39 @@ def plot_downsampling_shift(
             q_cont = dens_raw / (int_raw if int_raw > 0 else 1.0)
 
             eps = 1e-12
-            p_safe = np.maximum(p_cont, eps)
-            q_safe = np.maximum(q_cont, eps)
+            p_clipped = np.maximum(p_cont, eps)
+            q_clipped = np.maximum(q_cont, eps)
+            # Renormalise clipped densities so \int p_safe dx = \int q_safe dx = 1
+            p_safe = p_clipped / trapezoid(p_clipped, eval_grid)
+            q_safe = q_clipped / trapezoid(q_clipped, eval_grid)
 
             if divergence_metric == "kl":
-                # Continuous Kullback-Leibler divergence: \int p(x) * ln(p(x)/q(x)) dx
                 integrand = p_safe * np.log(p_safe / q_safe)
                 score = max(0.0, float(trapezoid(integrand, eval_grid)))
+                default_thresh = 0.1
             else:
-                # Jensen-Shannon divergence: 0.5 * KL(P || M) + 0.5 * KL(Q || M) where M = 0.5 * (P + Q)
                 m_safe = 0.5 * (p_safe + q_safe)
                 integrand = 0.5 * p_safe * np.log(
                     p_safe / m_safe
                 ) + 0.5 * q_safe * np.log(q_safe / m_safe)
                 score = max(0.0, float(trapezoid(integrand, eval_grid)))
+                default_thresh = 0.05
         else:
             score = float(wasserstein_distance(event_vals, raw_vals))
+            raw_std = float(raw_vals.std())
+            default_thresh = 0.1 * raw_std if raw_std > 0 else 0.1
 
         divergence_scores[col] = float(score)
+        feature_thresholds[col] = (
+            float(flag_threshold) if flag_threshold is not None else default_thresh
+        )
 
-    valid_scores = [s for s in divergence_scores.values() if not np.isnan(s)]
-    if valid_scores:
-        threshold = np.percentile(valid_scores, 75)
-        for i, col in enumerate(feature_cols):
-            score = divergence_scores.get(col, np.nan)
-            if score > threshold:
-                flagged_features.append(col)
-                # Update subplot title with warning
+    for i, col in enumerate(feature_cols):
+        score = divergence_scores.get(col, np.nan)
+        thresh = feature_thresholds.get(col, np.inf)
+        if np.isfinite(score) and score > thresh:
+            flagged_features.append(col)
+            if i < len(fig.layout.annotations):
                 fig.layout.annotations[i].text = f"{col} ⚠"
 
     fig.update_layout(
@@ -173,10 +188,20 @@ def plot_downsampling_shift(
     metadata = {
         "divergence_scores": divergence_scores,
         "n_features_flagged": len(flagged_features),
+        "flagged_features": flagged_features,
         "divergence_metric": divergence_metric,
     }
 
     return DiagnosticResult(figure=fig, metadata=metadata)
+
+
+def _extract_plot_x(index: pd.Index) -> pd.Index:
+    """Extracts a 1D x-axis index suitable for Plotly traces from single or MultiIndex."""
+    if isinstance(index, pd.MultiIndex):
+        if "datetime" in index.names:
+            return index.get_level_values("datetime")
+        return index.get_level_values(0)
+    return index
 
 
 def plot_stationarity_profile(
@@ -217,14 +242,14 @@ def plot_stationarity_profile(
         subplot_titles=("Series Overlay", "Autocorrelation Function (ACF)"),
     )
 
-    # Top panel: Series Overlay
+    # Top panel: Series Overlay (MultiIndex-safe x-axis)
     fig.add_trace(
         go.Scatter(
-            x=raw_series.index,
+            x=_extract_plot_x(raw_series.index),
             y=raw_series.values,
             mode="lines",
             name="Raw",
-            line=dict(color=PALETTE["accent_1"]),
+            line={"color": PALETTE["accent_1"]},
         ),
         row=1,
         col=1,
@@ -233,30 +258,29 @@ def plot_stationarity_profile(
 
     fig.add_trace(
         go.Scatter(
-            x=ffd_series.index,
+            x=_extract_plot_x(ffd_series.index),
             y=ffd_series.values,
             mode="lines",
             name=f"FFD (d={d_order:.2f})",
-            line=dict(color=PALETTE["accent_2"]),
+            line={"color": PALETTE["accent_2"]},
         ),
         row=1,
         col=1,
         secondary_y=True,
     )
 
-    # Bottom panel: ACF
+    # Bottom panel: Gap-safe ACF (do NOT collapse internal NaNs via .dropna())
     lags = list(range(max_lags + 1))
 
-    # Calculate ACF manually avoiding statsmodels dependency
-    def _calc_acf(series, k):
+    def _calc_acf(series: pd.Series, k: int) -> float:
         if isinstance(series.index, pd.MultiIndex) and "ticker" in series.index.names:
-            return (
+            return float(
                 series.groupby(level="ticker").apply(lambda x: x.autocorr(lag=k)).mean()
             )
-        return series.autocorr(lag=k)
+        return float(series.autocorr(lag=k))
 
     raw_acf = [_calc_acf(raw_series, k) for k in lags]
-    ffd_acf = [_calc_acf(ffd_series.dropna(), k) for k in lags]
+    ffd_acf = [_calc_acf(ffd_series, k) for k in lags]
 
     fig.add_trace(
         go.Bar(
@@ -284,21 +308,18 @@ def plot_stationarity_profile(
         col=1,
     )
 
-    # Annotations & Layout
-    def _calc_adf(series):
+    # Annotations & Layout (preserve NaN ADF stats instead of coercing to 0.0)
+    def _calc_adf(series: pd.Series) -> float:
         if isinstance(series.index, pd.MultiIndex) and "ticker" in series.index.names:
-            stats = series.groupby(level="ticker").apply(
-                lambda x: _adf_test_stat(x.dropna())
-            )
-            return stats.mean()
-        return _adf_test_stat(series.dropna())
+            stats = series.groupby(level="ticker").apply(_adf_test_stat)
+            return float(stats.mean())
+        return float(_adf_test_stat(series))
 
     adf_stat = _calc_adf(ffd_series)
-    if np.isnan(adf_stat):
-        adf_stat = 0.0
+    adf_text = f"{adf_stat:.3f}" if np.isfinite(adf_stat) else "N/A"
 
     fig.add_annotation(
-        text=f"ADF t={adf_stat:.3f} | d*={d_order:.2f}",
+        text=f"ADF t={adf_text} | d*={d_order:.2f}",
         xref="x domain",
         yref="y domain",
         x=0.98,
@@ -306,7 +327,7 @@ def plot_stationarity_profile(
         row=2,
         col=1,
         showarrow=False,
-        font=dict(size=13),
+        font={"size": 13},
         bgcolor="rgba(15, 15, 19, 0.8)",
         bordercolor=PALETTE["accent_2"],
         borderwidth=1,
@@ -322,7 +343,6 @@ def plot_stationarity_profile(
         bargroupgap=0.1,
     )
 
-    # Ensure integer ticks for ACF lags
     fig.update_xaxes(tickmode="linear", dtick=5, row=2, col=1)
 
     metadata = {

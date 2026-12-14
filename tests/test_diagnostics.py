@@ -8,7 +8,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from pyquantflow.data.assetorganiser import AssetOrganiser
-from pyquantflow.data.features.fractional_differentiation import frac_diff_ffd
+from pyquantflow.data.features.fractional_differentiation import (
+    _adf_test_stat,
+    frac_diff_ffd,
+)
+from pyquantflow.data.labels.sample_weights import get_sample_weights
 from pyquantflow.data.sk_transformers import GSADFTransformer
 from pyquantflow.diagnostics import (
     DiagnosticResult,
@@ -268,11 +272,11 @@ class TestCUSUMEvents(unittest.TestCase):
     def test_marker_timestamps_match_events(self):
         df, events = make_cusum_events()
         res = plot_cusum_events(df, events=events)
-        marker_trace = [
+        marker_trace = next(
             t
             for t in res.figure.data
             if isinstance(t, go.Scatter) and t.mode == "markers"
-        ][0]
+        )
         self.assertEqual(list(marker_trace.x), list(events.index))
 
     def test_n_events_metadata(self):
@@ -501,7 +505,7 @@ class TestCVSplits(unittest.TestCase):
 
 class TestCVFeatureDrift(unittest.TestCase):
     def test_feature_drift(self):
-        cv_clean, _, X, y = make_cv_fixtures(n_splits=4)
+        cv_clean, _, X, _y = make_cv_fixtures(n_splits=4)
         res = plot_fold_feature_drift(X, cv_clean, "f1")
 
         self.assertIsInstance(res, DiagnosticResult)
@@ -616,78 +620,6 @@ class TestPBOPaths(unittest.TestCase):
         self.assertIn("rank_distribution", res.metadata)
         self.assertEqual(len(res.figure.data), 14)
         self.assertTrue(0.0 <= res.metadata["pbo_estimate"] <= 1.0)
-
-
-_ACCESSOR_TARGETS = (
-    (AssetOrganiser, ("diagnostics", "plot_cusum_events", "plot_sample_concurrency")),
-    (StationaryTransformer, ("diagnostics", "plot_stationarity_profile")),
-    (FeatureEvaluator, ("diagnostics", "plot_feature_clusters")),
-    (PurgedKFoldCV, ("diagnostics", "plot_splits")),
-    (CombinatorialPurgedKFold, ("diagnostics", "plot_splits")),
-    (PrimarySecondaryClassifier, ("diagnostics", "plot_meta_diagnostics")),
-    (GSADFTransformer, ("diagnostics", "plot_sadf_regimes")),
-)
-
-
-def _bind_legacy_accessors() -> None:
-    import importlib
-    import sys
-
-    module_name = "pyquantflow.diagnostics._accessors"
-    if module_name in sys.modules:
-        importlib.reload(sys.modules[module_name])
-    else:
-        importlib.import_module(module_name)
-
-
-def _unbind_legacy_accessors() -> None:
-    import sys
-
-    for cls, attrs in _ACCESSOR_TARGETS:
-        for attr in attrs:
-            if attr in cls.__dict__:
-                delattr(cls, attr)
-    sys.modules.pop("pyquantflow.diagnostics._accessors", None)
-
-
-class TestAccessors(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        _bind_legacy_accessors()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        _unbind_legacy_accessors()
-
-    def test_asset_organiser_accessors_bound(self):
-        self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_cusum_events"))
-        self.assertTrue(hasattr(AssetOrganiser.diagnostics, "plot_sample_concurrency"))
-
-    def test_phase2_accessors_bound(self):
-        self.assertTrue(
-            hasattr(StationaryTransformer.diagnostics, "plot_stationarity_profile")
-        )
-        self.assertTrue(hasattr(FeatureEvaluator.diagnostics, "plot_feature_clusters"))
-        self.assertTrue(hasattr(PurgedKFoldCV.diagnostics, "plot_splits"))
-        self.assertTrue(hasattr(CombinatorialPurgedKFold.diagnostics, "plot_splits"))
-        self.assertTrue(
-            hasattr(PrimarySecondaryClassifier.diagnostics, "plot_meta_diagnostics")
-        )
-        self.assertTrue(hasattr(GSADFTransformer.diagnostics, "plot_sadf_regimes"))
-
-    def test_accessors_import_does_not_raise(self):
-        """
-        Reloading pyquantflow.diagnostics._accessors must not raise
-        ImportError or AttributeError, verifying idempotent lazy imports.
-        """
-        import importlib
-
-        import pyquantflow.diagnostics._accessors as acc_module
-
-        try:
-            importlib.reload(acc_module)
-        except (ImportError, AttributeError) as exc:
-            self.fail(f"Reloading _accessors raised {type(exc).__name__}: {exc}")
 
 
 class TestClusteringCoverage(unittest.TestCase):
@@ -839,7 +771,7 @@ class TestFeaturesCoverage(unittest.TestCase):
         raw_df = pd.DataFrame()
         event_df = pd.DataFrame()
         with self.assertRaisesRegex(
-            ValueError, "divergence_metric must be 'kl' or 'wasserstein'"
+            ValueError, "divergence_metric must be 'kl', 'js', or 'wasserstein'"
         ):
             plot_downsampling_shift(
                 raw_df, event_df, ["feat_0"], divergence_metric="invalid"
@@ -883,120 +815,6 @@ class TestRegimesCoverage(unittest.TestCase):
         self.assertTrue(np.isnan(res.metadata["max_sadf_stat"]))
 
 
-class TestAccessorsCoverage(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        _bind_legacy_accessors()
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        _unbind_legacy_accessors()
-
-    def test_ao_cusum_events(self):
-        df, events = make_cusum_events()
-        multi_asset = df.reset_index().set_index(["index"])
-        multi_asset["ticker"] = "ABC"
-        multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
-        multi_asset.index.names = ["datetime", "ticker"]
-        ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
-        )
-        ao.cusum_events_map = {"ABC": events}
-        res = ao.plot_cusum_events()
-        self.assertIsNotNone(res)
-
-    def test_ao_cusum_events_error(self):
-        df, _ = make_cusum_events()
-        multi_asset = df.reset_index().set_index(["index"])
-        multi_asset["ticker"] = "ABC"
-        multi_asset = multi_asset.reset_index().set_index(["index", "ticker"])
-        multi_asset.index.names = ["datetime", "ticker"]
-        ao = AssetOrganiser(
-            multi_asset=multi_asset, cutoff_date="2020-06-01", target_features=["Close"]
-        )
-        with self.assertRaisesRegex(AttributeError, "cusum_events_map is None"):
-            ao.plot_cusum_events()
-
-    def test_ao_sample_concurrency(self):
-        barrier_df = make_barrier_labels()
-        barrier_df = barrier_df.reset_index().rename(columns={"index": "datetime"})
-        barrier_df["ticker"] = "ABC"
-        barrier_df = barrier_df.set_index(["datetime", "ticker"])
-        ao = AssetOrganiser(
-            multi_asset=barrier_df, cutoff_date="2020-04-01", target_features=["Close"]
-        )
-        ao.weight_col = "sample_weight"
-        res = ao.plot_sample_concurrency()
-        self.assertIsNotNone(res)
-
-    def test_ao_sample_concurrency_error(self):
-        df = pd.DataFrame(
-            {"close": [1, 2, 3]}, index=pd.date_range("2020-01-01", periods=3)
-        )
-        df = df.reset_index().rename(columns={"index": "datetime"})
-        df["ticker"] = "ABC"
-        df = df.set_index(["datetime", "ticker"])
-        ao = AssetOrganiser(
-            multi_asset=df, cutoff_date="2020-01-02", target_features=["Close"]
-        )
-        with self.assertRaises(KeyError):
-            ao.plot_sample_concurrency()
-
-    @patch("pyquantflow.diagnostics.features.plot_stationarity_profile")
-    @patch("pyquantflow.data.features.fractional_differentiation.adf_screened_ffd")
-    def test_st_stationarity_profile(self, mock_ffd, mock_plot):
-        mock_ffd.return_value = (pd.Series([1, 2]), pd.Series([1, 2]))
-        st = StationaryTransformer()
-        st.optimal_d_ = {"ABC": 0.5}
-        st.ffd_thres = 1e-5
-        st.plot_stationarity_profile(pd.Series([1, 2, 3]), "ABC")
-        mock_plot.assert_called_once()
-
-    @patch("pyquantflow.diagnostics.clustering.plot_feature_clusters")
-    def test_fe_feature_clusters(self, mock_plot):
-        fe = FeatureEvaluator(features=["f1"])
-        fe.raw_features = ["f2"]
-        fe.importance_df = pd.DataFrame()
-        df = pd.DataFrame({"f1": [1, 2], "f2": [2, 3]})
-        fe.plot_feature_clusters(df)
-        mock_plot.assert_called_once()
-
-    @patch("pyquantflow.diagnostics.clustering.plot_feature_clusters")
-    def test_fe_feature_clusters_no_importance(self, mock_plot):
-        fe = FeatureEvaluator(features=["f1"])
-        fe.raw_features = ["f2"]
-        fe.importance_df = None
-        df = pd.DataFrame({"f1": [1, 2], "f2": [2, 3]})
-
-        with self.assertRaisesRegex(ValueError, "importance_df is None"):
-            fe.plot_feature_clusters(df)
-
-    @patch("pyquantflow.diagnostics.cv.plot_cv_splits")
-    def test_cv_splits_accessors(self, mock_plot):
-        pkf = PurgedKFoldCV(n_splits=2)
-        cpcv = CombinatorialPurgedKFold(n_splits=3, n_test_splits=1)
-        X = pd.DataFrame()
-        y = pd.Series()
-        pkf.plot_splits(X, y)
-        cpcv.plot_splits(X, y)
-        self.assertEqual(mock_plot.call_count, 2)
-
-    @patch("pyquantflow.diagnostics.metalabel.plot_meta_label_entropy")
-    def test_psc_meta_diagnostics(self, mock_plot):
-        psc = PrimarySecondaryClassifier(
-            MagicMock(), MagicMock(), primary_features=["a"], secondary_features=["a"]
-        )
-        psc.transform = MagicMock(return_value=pd.DataFrame({"a": [1]}))
-        psc.plot_meta_diagnostics(pd.DataFrame({"a": [1]}), pd.Series([1]))
-        mock_plot.assert_called_once()
-
-    @patch("pyquantflow.diagnostics.regimes.plot_sadf_regimes")
-    def test_gsadf_sadf_regimes(self, mock_plot):
-        gt = GSADFTransformer()
-        gt.plot_sadf_regimes(pd.Series([1]), pd.Series([1]))
-        mock_plot.assert_called_once()
-
-
 class TestDiagnosticsProperties(unittest.TestCase):
     """Property-based verification of diagnostic event scaling and calendar consistency."""
 
@@ -1007,8 +825,8 @@ class TestDiagnosticsProperties(unittest.TestCase):
     )
     def test_property_cusum_event_density_calendar_scaling(self, df, sample_frac):
         """
-        Verify that plot_cusum_events calculates event_density using exact calendar year
-        scaling: n_events / ((df.index[-1] - df.index[0]).days / 365.25).
+        Verify that plot_cusum_events calculates event_density using exact fractional
+        calendar year scaling: n_events / ((df.index[-1] - df.index[0]).total_seconds() / (86400 * 365.25)).
         """
         n_events = max(1, int(len(df) * sample_frac))
         step = max(1, len(df) // n_events)
@@ -1017,7 +835,7 @@ class TestDiagnosticsProperties(unittest.TestCase):
         res = plot_cusum_events(df, events=events)
         self.assertEqual(res.metadata["n_events"], len(events))
 
-        calendar_days = (df.index[-1] - df.index[0]).days
+        calendar_days = (df.index[-1] - df.index[0]).total_seconds() / 86400.0
         if calendar_days > 0:
             expected_density = len(events) / (calendar_days / 365.25)
             self.assertAlmostEqual(
@@ -1033,7 +851,7 @@ class TestDiagnosticsProperties(unittest.TestCase):
     def test_property_multi_asset_event_density_calendar_scaling(self, panel):
         """
         Verify that plot_multi_asset_events calculates multi-asset event density using
-        aggregated calendar year duration (days / 365.25) across tickers.
+        aggregated exact calendar year duration across tickers present in events_map.
         """
         tickers = ["AAA", "BBB"]
         events_map = {}
@@ -1046,7 +864,9 @@ class TestDiagnosticsProperties(unittest.TestCase):
             events_map[tk] = sub_events
             total_events += len(sub_events)
             if len(df_tk) > 1:
-                total_calendar_years += (df_tk.index[-1] - df_tk.index[0]).days / 365.25
+                total_calendar_years += (
+                    df_tk.index[-1] - df_tk.index[0]
+                ).total_seconds() / (86400.0 * 365.25)
 
         res = plot_multi_asset_events(panel, tickers=tickers, events_map=events_map)
         self.assertEqual(res.metadata["n_events"], total_events)
@@ -1058,6 +878,683 @@ class TestDiagnosticsProperties(unittest.TestCase):
             )
         else:
             self.assertEqual(res.metadata["event_density"], 0.0)
+
+
+# ==============================================================================
+# Wave 3J Analytical Parity & Accessor Removal Tests
+# ==============================================================================
+
+
+class TestWave3JCVParity(unittest.TestCase):
+    def test_cpcv_detects_t1_leakage_via_align_t1(self):
+        dates = pd.date_range("2022-01-03", periods=80, freq="B", tz="UTC")
+        X = pd.DataFrame({"f1": np.arange(80, dtype=float)}, index=dates)
+        y = pd.Series(np.zeros(80, dtype=int), index=dates)
+        # Long t1 horizon that leaks across folds if splitter fails to purge
+        t1_leaking = pd.Series(dates[np.minimum(np.arange(80) + 25, 79)], index=dates)
+        cpcv = CombinatorialPurgedKFold(n_splits=4, n_test_splits=2, t1=t1_leaking)
+
+        def unpurged_split(X_in, y_in=None):
+            # Non-contiguous test blocks (blocks 0 and 2) without purging
+            test_idx = np.concatenate([np.arange(0, 20), np.arange(40, 60)])
+            train_idx = np.concatenate([np.arange(20, 40), np.arange(60, 80)])
+            yield train_idx, test_idx
+
+        cpcv.split = unpurged_split
+        with self.assertWarns(UserWarning):
+            res = plot_cv_splits(cpcv, X, y)
+        self.assertTrue(res.metadata["has_leakage"])
+        self.assertEqual(res.metadata["leaking_fold_indices"], [0])
+
+    def test_post_test_and_embargo_leakage_detected(self):
+        dates = pd.date_range("2022-01-03", periods=60, freq="B", tz="UTC")
+        X = pd.DataFrame({"f1": np.arange(60, dtype=float)}, index=dates)
+        y = pd.Series(np.zeros(60, dtype=int), index=dates)
+        # Test block [10:20], where test samples have t1 extending 8 bars past test_max (to idx 27)
+        t1 = pd.Series(dates[np.minimum(np.arange(60) + 8, 59)], index=dates)
+        pkf = PurgedKFoldCV(n_splits=2, t1=t1, embargo_pct=0.05)
+
+        def post_test_leaking_split(X_in, y_in=None):
+            # Pre-test train ends early (idx 0..1, t1=8..9 < test_min=10: no pre-test leak)
+            # Post-test train starts immediately at idx 20 (<= effective_test_max=27: post-test leak!)
+            train_idx = np.concatenate([np.arange(0, 2), np.arange(20, 60)])
+            test_idx = np.arange(10, 20)
+            yield train_idx, test_idx
+
+        pkf.split = post_test_leaking_split
+        with self.assertWarns(UserWarning):
+            res = plot_cv_splits(pkf, X, y)
+        self.assertTrue(res.metadata["has_leakage"])
+        self.assertEqual(res.metadata["leaking_fold_indices"], [0])
+
+    def test_cpcv_renders_disjoint_test_blocks_and_per_fold_vrects(self):
+        dates = pd.date_range("2022-01-03", periods=80, freq="B", tz="UTC")
+        X = pd.DataFrame({"f1": np.arange(80, dtype=float)}, index=dates)
+        y = pd.Series(np.zeros(80, dtype=int), index=dates)
+        t1 = pd.Series(dates[np.minimum(np.arange(80) + 1, 79)], index=dates)
+        cpcv = CombinatorialPurgedKFold(
+            n_splits=4, n_test_splits=2, t1=t1, embargo_limit=2
+        )
+        res = plot_cv_splits(cpcv, X, y)
+
+        # Fold with non-contiguous test blocks (e.g. blocks 0 and 2) must emit >1 Test bar traces
+        test_bars_by_fold: dict[str, int] = {}
+        for trace in res.figure.data:
+            if isinstance(trace, go.Bar) and trace.name == "Test":
+                fold_label = trace.y[0]
+                test_bars_by_fold[fold_label] = test_bars_by_fold.get(fold_label, 0) + 1
+        self.assertTrue(
+            any(count >= 2 for count in test_bars_by_fold.values()),
+            f"Expected disjoint CPCV test blocks to render separate Test bars, got {test_bars_by_fold}",
+        )
+
+        # Every purge/embargo shape must be bound to its fold's y-row (yref == 'y', not 'y domain')
+        self.assertGreater(len(res.figure.layout.shapes), 0)
+        for shape in res.figure.layout.shapes:
+            self.assertEqual(shape.yref, "y")
+            self.assertLess(shape.y1 - shape.y0, 1.0)
+
+    def test_embargo_width_matches_splitter_config_not_hardcoded_5_days(self):
+        dates = pd.date_range("2022-01-03", periods=100, freq="B", tz="UTC")
+        X = pd.DataFrame({"f1": np.arange(100, dtype=float)}, index=dates)
+        y = pd.Series(np.zeros(100, dtype=int), index=dates)
+        t1 = pd.Series(dates, index=dates)
+        # embargo_pct=0.0 -> zero embargo shapes should be drawn
+        pkf_zero = PurgedKFoldCV(n_splits=4, t1=t1, embargo_pct=0.0)
+        res_zero = plot_cv_splits(pkf_zero, X, y)
+        embargo_shapes_zero = [
+            s for s in res_zero.figure.layout.shapes if s.fillcolor == "grey"
+        ]
+        self.assertEqual(len(embargo_shapes_zero), 0)
+
+        # embargo_pct=0.10 -> embargo_bars = ceil(100 * 0.10) = 10 unique timestamps (> 5 days)
+        pkf_ten = PurgedKFoldCV(n_splits=4, t1=t1, embargo_pct=0.10)
+        res_ten = plot_cv_splits(pkf_ten, X, y)
+        embargo_shapes_ten = [
+            s for s in res_ten.figure.layout.shapes if s.fillcolor == "grey"
+        ]
+        self.assertGreater(len(embargo_shapes_ten), 0)
+        self.assertEqual(res_ten.metadata["embargo_bars"], 10)
+
+    def test_fold_feature_drift_populates_real_drift_stats(self):
+        dates = pd.date_range("2022-01-03", periods=120, freq="B", tz="UTC")
+        # Strong linear trend so folds have distinctly different distributions
+        X = pd.DataFrame({"trend": np.linspace(0.0, 100.0, 120)}, index=dates)
+        pkf = PurgedKFoldCV(n_splits=4, embargo_pct=0.0)
+        res = plot_fold_feature_drift(X, pkf, "trend")
+
+        self.assertIn("fold_means", res.metadata)
+        self.assertIn("fold_stds", res.metadata)
+        self.assertIn("max_ks_drift", res.metadata)
+        self.assertEqual(len(res.metadata["fold_means"]), 4)
+        self.assertEqual(len(res.metadata["fold_stds"]), 4)
+        self.assertGreater(res.metadata["max_ks_drift"], 0.1)
+
+    def test_multiindex_ticker_first_cv_splits_non_negative_and_leakage_accurate(self):
+        dates = pd.date_range("2022-01-03", periods=40, freq="B", tz="UTC")
+        mi = pd.MultiIndex.from_product(
+            [["AAA", "BBB"], dates], names=["ticker", "datetime"]
+        )
+        X = pd.DataFrame({"f1": np.arange(len(mi), dtype=float)}, index=mi)
+        y = pd.Series(np.zeros(len(mi), dtype=int), index=mi)
+        t1_clean = pd.Series(
+            mi.get_level_values("datetime") + pd.Timedelta(days=1), index=mi
+        )
+
+        cpcv = CombinatorialPurgedKFold(
+            n_splits=4,
+            n_test_splits=2,
+            t1=t1_clean,
+            datetime_level="datetime",
+        )
+        res_clean = plot_cv_splits(cpcv, X, y)
+        self.assertFalse(res_clean.metadata["has_leakage"])
+        for trace in res_clean.figure.data:
+            if isinstance(trace, go.Bar):
+                self.assertGreaterEqual(float(trace.x[0]), 0.0)
+
+        # Unpurged split on ticker-first MultiIndex where AAA's last train bar leaks into test
+        pkf_leak = PurgedKFoldCV(
+            n_splits=2, t1=t1_clean, embargo_pct=0.0, datetime_level="datetime"
+        )
+
+        def leaking_split(X_in, y_in=None):
+            times_lvl = X_in.index.get_level_values("datetime")
+            cutoff = dates[20]
+            # Deliberately include bar 20 in both train and test via ticker-boundary slice
+            train_mask = times_lvl <= cutoff
+            test_mask = times_lvl >= cutoff
+            yield np.flatnonzero(train_mask), np.flatnonzero(test_mask)
+
+        pkf_leak.split = leaking_split
+        with self.assertWarns(UserWarning):
+            res_leak = plot_cv_splits(pkf_leak, X, y)
+        self.assertTrue(res_leak.metadata["has_leakage"])
+
+
+class TestWave3JUniquenessParity(unittest.TestCase):
+    def test_identical_overlapping_events_report_lopez_de_prado_sum_u(self):
+        t0 = pd.DatetimeIndex([pd.Timestamp("2023-01-02", tz="UTC")] * 100)
+        t1 = pd.Series([pd.Timestamp("2023-01-10", tz="UTC")] * 100, index=t0)
+        res = plot_sample_concurrency(t1, weight_series=None)
+        # 100 identical overlapping events -> u_i = 0.01 each -> sum(u_i) = 1.0 (NOT 100.0)
+        self.assertAlmostEqual(res.metadata["effective_sample_size"], 1.0, places=5)
+        self.assertEqual(res.metadata["ess_method"], "lopez_de_prado_sum_u")
+
+    def test_weight_series_alignment_utc_and_custom_bar_index(self):
+        bars = pd.date_range("2023-01-02 09:30", periods=20, freq="5min", tz="UTC")
+        t1 = pd.Series(bars[2:12].values, index=bars[0:10])
+        # Unsorted tz-naive weights
+        weights = pd.Series(
+            np.linspace(1.0, 2.0, 10),
+            index=bars[0:10].tz_convert(None)[::-1],
+        )
+        res = plot_sample_concurrency(t1, weight_series=weights, bar_index=bars)
+        self.assertEqual(res.metadata["ess_method"], "kish_weighted")
+        self.assertEqual(len(res.figure.data[0].x), len(bars))
+        # Weight trace x-values should be UTC-aligned and monotonic
+        weight_trace = res.figure.data[2]
+        self.assertTrue(pd.DatetimeIndex(weight_trace.x).is_monotonic_increasing)
+
+    def test_mixed_datetime_resolutions_match_ns(self):
+        bars_ns = pd.date_range("2023-01-02", periods=10, freq="1D", tz="UTC").as_unit(
+            "ns"
+        )
+        t1_ns = pd.Series(bars_ns[2:6], index=bars_ns[0:4])
+        res_ns = plot_sample_concurrency(t1_ns, bar_index=bars_ns)
+
+        bars_s = bars_ns.as_unit("s")
+        t1_us = pd.Series(bars_ns[2:6].as_unit("us"), index=bars_ns[0:4].as_unit("us"))
+        res_mixed = plot_sample_concurrency(t1_us, bar_index=bars_s)
+
+        self.assertEqual(
+            res_mixed.metadata["peak_concurrency"], res_ns.metadata["peak_concurrency"]
+        )
+        self.assertAlmostEqual(
+            res_mixed.metadata["mean_uniqueness"],
+            res_ns.metadata["mean_uniqueness"],
+            places=8,
+        )
+        self.assertAlmostEqual(
+            res_mixed.metadata["effective_sample_size"],
+            res_ns.metadata["effective_sample_size"],
+            places=8,
+        )
+
+    def test_half_open_concurrency_and_inverted_t1_parity_with_sample_weights(self):
+        bars = pd.date_range("2023-01-02", periods=6, freq="1D", tz="UTC")
+        # Adjacent non-overlapping intervals (t0, t1] and (t1, t2] + disjoint instantaneous t5 == t5
+        t0 = pd.DatetimeIndex([bars[0], bars[2], bars[5]])
+        t1 = pd.Series([bars[2], bars[4], bars[5]], index=t0)
+
+        res = plot_sample_concurrency(t1, bar_index=bars)
+        sw = get_sample_weights(t1, bar_index=bars)
+
+        self.assertEqual(res.metadata["peak_concurrency"], 1)
+        self.assertAlmostEqual(
+            res.metadata["mean_uniqueness"], float(sw.mean()), places=8
+        )
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"], float(sw.sum()), places=8
+        )
+
+        # Inverted t1 < t0 must raise ValueError just like get_sample_weights
+        bad_t1 = pd.Series([bars[0]], index=pd.DatetimeIndex([bars[2]]))
+        with self.assertRaises(ValueError):
+            plot_sample_concurrency(bad_t1, bar_index=bars)
+
+    def test_weight_series_subset_alignment_and_multiindex_plotly_xaxis(self):
+        bars = pd.date_range("2023-01-02", periods=30, freq="1D", tz="UTC")
+        # Downsampled 6 events out of 30 continuous bars
+        event_idx = bars[::5]
+        t1 = pd.Series(bars[np.minimum(np.arange(0, 30, 5) + 2, 29)], index=event_idx)
+        full_weights = pd.Series(np.linspace(1.0, 10.0, 30), index=bars)
+
+        res = plot_sample_concurrency(t1, weight_series=full_weights, bar_index=bars)
+        event_w = full_weights.reindex(event_idx)
+        expected_ess = float((event_w.sum() ** 2) / ((event_w**2).sum()))
+        self.assertAlmostEqual(
+            res.metadata["effective_sample_size"], expected_ess, places=6
+        )
+
+        # MultiIndex (datetime, ticker) alignment keeps tuple values for ESS and datetime x-axis for Plotly
+        mi = pd.MultiIndex.from_arrays(
+            [bars[:4].repeat(2), ["AAA", "BBB"] * 4], names=["datetime", "ticker"]
+        )
+        t1_mi = pd.Series(bars[1:5].repeat(2).values, index=mi)
+        w_mi = pd.Series([1.0, 2.0, 1.5, 2.5, 1.0, 3.0, 2.0, 4.0], index=mi)
+        res_mi = plot_sample_concurrency(t1_mi, weight_series=w_mi, bar_index=bars[:6])
+        expected_mi_ess = float((w_mi.sum() ** 2) / ((w_mi**2).sum()))
+        self.assertAlmostEqual(
+            res_mi.metadata["effective_sample_size"], expected_mi_ess, places=6
+        )
+        weight_trace = res_mi.figure.data[2]
+        self.assertIsInstance(pd.DatetimeIndex(weight_trace.x), pd.DatetimeIndex)
+        self.assertTrue(pd.DatetimeIndex(weight_trace.x).is_monotonic_increasing)
+
+
+class TestWave3JMetaLabelParity(unittest.TestCase):
+    def test_signed_ternary_schema_and_pass_vs_filter_rate(self):
+        from pyquantflow.core.dataset import LabelSchema
+
+        df = pd.DataFrame(
+            {
+                "primary_pred": [-1, 0, 1, 1, -1, 0, 0, 1, -1, 0],
+                "primary_entropy": [
+                    0.1,
+                    0.9,
+                    0.2,
+                    0.3,
+                    0.15,
+                    0.85,
+                    0.95,
+                    0.25,
+                    0.2,
+                    0.8,
+                ],
+                "final_decision": [
+                    -1,
+                    0,
+                    1,
+                    0,
+                    -1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                ],  # 4 actionable (-1, 1), 6 neutral (0)
+                "label": [-1, 0, 1, -1, -1, 0, 0, 1, 1, 0],
+            }
+        )
+        res = plot_meta_label_entropy(df, label_schema=LabelSchema.SIGNED_TERNARY)
+        self.assertAlmostEqual(res.metadata["meta_pass_rate"], 0.4, places=6)
+        self.assertAlmostEqual(res.metadata["meta_filter_rate"], 0.6, places=6)
+        # Passed rows have entropy [0.1, 0.2, 0.15, 0.25] -> median = 0.175
+        self.assertAlmostEqual(res.metadata["median_entropy_passed"], 0.175, places=6)
+
+    def test_ordinal_ternary_schema_and_explicit_actionable_labels(self):
+        from pyquantflow.core.dataset import LabelSchema
+
+        df = pd.DataFrame(
+            {
+                "primary_pred": [2, 1, 0, 2, 1],
+                "primary_entropy": [0.1, 0.9, 0.2, 0.3, 0.8],
+                "final_decision": [
+                    2,
+                    1,
+                    0,
+                    1,
+                    1,
+                ],  # 2 actionable ({0, 2}), 3 neutral ({1})
+                "label": [2, 1, 0, 2, 1],
+            }
+        )
+        res_schema = plot_meta_label_entropy(
+            df, label_schema=LabelSchema.ORDINAL_TERNARY
+        )
+        self.assertAlmostEqual(res_schema.metadata["meta_pass_rate"], 0.4, places=6)
+        self.assertAlmostEqual(res_schema.metadata["meta_filter_rate"], 0.6, places=6)
+
+        res_explicit = plot_meta_label_entropy(df, actionable_labels={2})
+        self.assertAlmostEqual(res_explicit.metadata["meta_pass_rate"], 0.2, places=6)
+        self.assertAlmostEqual(res_explicit.metadata["meta_filter_rate"], 0.8, places=6)
+
+
+class TestWave3JBarriersParity(unittest.TestCase):
+    def test_fallback_vol_span_matches_default_volatility_span_100(self):
+        from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
+
+        self.assertEqual(DEFAULT_VOLATILITY_SPAN, 100)
+        dates = pd.date_range("2022-01-03", periods=150, freq="B", tz="UTC")
+        rng = np.random.default_rng(7)
+        close = pd.Series(100.0 + np.cumsum(rng.normal(0, 1.0, 150)), index=dates)
+        df = pd.DataFrame(
+            {
+                "Close": close,
+                "label": 2.0,
+                "t1": pd.Series(
+                    dates[np.minimum(np.arange(150) + 5, 149)], index=dates
+                ),
+            }
+        )
+        with self.assertWarnsRegex(UserWarning, r"span=100"):
+            res = plot_barrier_trajectories(
+                df,
+                event_timestamps=dates[120:121],
+                pt_mult=2.0,
+                sl_mult=1.0,
+                horizon=5,
+                n_events=1,
+                vol_col="missing_vol",
+            )
+        expected_sig = close.pct_change().ewm(span=100).std().loc[dates[120]]
+        expected_tp = close.loc[dates[120]] * (1.0 + 2.0 * expected_sig)
+        # Trace 0 is path, trace 1 is TP dashed line
+        tp_trace = res.figure.data[1]
+        self.assertAlmostEqual(tp_trace.y[0], expected_tp, places=6)
+
+    def test_atr_price_units_not_inflated_by_entry_price(self):
+        dates = pd.date_range("2022-01-03", periods=20, freq="B", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "Close": np.full(20, 100.0),
+                "atr": np.full(20, 2.0),  # $2.00 ATR (price units)
+                "label": np.full(20, 2.0),
+                "t1": pd.Series(dates[np.minimum(np.arange(20) + 3, 19)], index=dates),
+            },
+            index=dates,
+        )
+        res = plot_barrier_trajectories(
+            df,
+            event_timestamps=dates[5:6],
+            pt_mult=2.0,
+            sl_mult=1.5,
+            horizon=5,
+            n_events=1,
+            vol_col="atr",
+        )
+        # TP must be 100 + 2.0 * 2.0 = 104.0 (NOT 100 * (1 + 2 * 2) = 500.0!)
+        # SL must be 100 - 1.5 * 2.0 = 97.0
+        tp_trace = res.figure.data[1]
+        sl_trace = res.figure.data[2]
+        self.assertAlmostEqual(tp_trace.y[0], 104.0, places=6)
+        self.assertAlmostEqual(sl_trace.y[0], 97.0, places=6)
+
+    def test_nan_labels_excluded_and_non_exact_t1_handled(self):
+        dates = pd.date_range("2022-01-03", periods=20, freq="B", tz="UTC")
+        labels = [2.0, 0.0, 1.0, np.nan, np.nan] + [np.nan] * 15
+        # Non-exact t1 (+12 hours past bar)
+        t1 = pd.Series([d + pd.Timedelta(days=3, hours=12) for d in dates], index=dates)
+        df = pd.DataFrame(
+            {
+                "Close": np.full(20, 100.0),
+                "atr": np.full(20, 1.0),
+                "label": labels,
+                "t1": t1,
+            },
+            index=dates,
+        )
+        res = plot_barrier_trajectories(
+            df,
+            event_timestamps=dates[:5],
+            pt_mult=1.0,
+            sl_mult=1.0,
+            horizon=5,
+            n_events=5,
+        )
+        # 3 non-NaN labels: 1 TP, 1 SL, 1 Timeout -> each 1/3, sum == 1.0
+        self.assertAlmostEqual(res.metadata["pct_tp"], 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(res.metadata["pct_sl"], 1.0 / 3.0, places=6)
+        self.assertAlmostEqual(res.metadata["pct_timeout"], 1.0 / 3.0, places=6)
+        self.assertGreater(res.metadata["median_holding_bars"], 0.0)
+
+
+class TestWave3JClusteringParity(unittest.TestCase):
+    def test_pooled_dispersion_and_no_cross_regime_label_switching(self):
+        # Regime 0: cluster 1 = "a, b" (mda_mean=0.10, mda_std=0.02), cluster 2 = "c, d"
+        # Regime 1: cluster 1 = "c, d" (label switched!), cluster 2 = "a, b" (mda_mean=0.30, mda_std=0.04)
+        idx = pd.MultiIndex.from_tuples(
+            [(0, 1), (0, 2), (1, 1), (1, 2)], names=["regime_id", "cluster_id"]
+        )
+        imp_df = pd.DataFrame(
+            {
+                "features": ["a, b", "c, d", "c, d", "a, b"],
+                "sfi_mean": [0.10, 0.50, 0.50, 0.30],
+                "sfi_std": [0.02, 0.01, 0.01, 0.04],
+                "mda_mean": [0.10, 0.50, 0.50, 0.30],
+                "mda_std": [0.02, 0.01, 0.01, 0.04],
+            },
+            index=idx,
+        )
+        # Include a constant feature with NaN correlation diagonal
+        corr = pd.DataFrame(
+            [
+                [1.0, 0.8, 0.0, np.nan],
+                [0.8, 1.0, 0.0, np.nan],
+                [0.0, 0.0, 1.0, np.nan],
+                [np.nan, np.nan, np.nan, np.nan],
+            ],
+            index=["a", "b", "c", "d"],
+            columns=["a", "b", "c", "d"],
+        )
+        res = plot_feature_clusters(imp_df, corr, regime_id=None)
+
+        # All 4 features must be present in cluster_assignments with distinct cluster IDs for {a,b} vs {c,d}
+        assignments = res.metadata["cluster_assignments"]
+        self.assertEqual(set(assignments.keys()), {"a", "b", "c", "d"})
+        self.assertEqual(assignments["a"], assignments["b"])
+        self.assertEqual(assignments["c"], assignments["d"])
+        self.assertNotEqual(assignments["a"], assignments["c"])
+
+        # Pooled std for "a, b": sqrt(mean([0.02^2, 0.04^2]) + var([0.10, 0.30]))
+        # = sqrt(0.001 + 0.01) = sqrt(0.011) ≈ 0.10488088 (NOT arithmetic mean 0.03!)
+        expected_pooled_std = float(np.sqrt(0.5 * (0.02**2 + 0.04**2) + 0.01))
+        ab_cid = assignments["a"]
+        ab_mda_bar = next(
+            t
+            for t in res.figure.data
+            if isinstance(t, go.Bar) and t.name == f"Cluster {ab_cid} MDA"
+        )
+        self.assertAlmostEqual(
+            ab_mda_bar.error_x.array[0], expected_pooled_std, places=5
+        )
+
+
+class TestWave3JFeaturesParity(unittest.TestCase):
+    def test_identical_distributions_flag_zero_features_and_singular_kde_guarded(self):
+        rng = np.random.default_rng(42)
+        vals = rng.normal(0.0, 1.0, 200)
+        df = pd.DataFrame({"f1": vals, "f2": vals * 2.0 + 1.0})
+        res = plot_downsampling_shift(
+            df, df.copy(), ["f1", "f2"], divergence_metric="js"
+        )
+        self.assertEqual(res.metadata["n_features_flagged"], 0)
+        self.assertLess(res.metadata["divergence_scores"]["f1"], 1e-6)
+
+        # Singular KDE (non-zero variance check passes via tiny perturbation or LinAlgError mock)
+        with patch(
+            "pyquantflow.diagnostics.features.gaussian_kde",
+            side_effect=np.linalg.LinAlgError("singular"),
+        ):
+            res_sing = plot_downsampling_shift(
+                df, df.copy(), ["f1"], divergence_metric="kl"
+            )
+            self.assertTrue(np.isnan(res_sing.metadata["divergence_scores"]["f1"]))
+
+    def test_stationarity_gap_safe_acf_multiindex_and_nan_adf(self):
+        # Gap-safe ACF: series [1, 2, NaN, 4, 5, NaN, 7, 8, ...]
+        dates = pd.date_range("2022-01-03", periods=30, freq="B")
+        raw = pd.Series(np.arange(30, dtype=float), index=dates)
+        # Non-constant gapped series where every valid lag-1 pair satisfies x_{t+1} = x_t + 1 (ACF == 1.0)
+        # whereas .dropna() mixes jumps across NaN gaps (ACF < 1.0)
+        blocks = [
+            val
+            for base in (1.0, 10.0, -5.0, 20.0, -12.0, 30.0, 0.0, -20.0, 15.0, 5.0)
+            for val in (base, base + 1.0, np.nan)
+        ]
+        ffd = pd.Series(blocks, index=dates)
+        res = plot_stationarity_profile(raw, ffd, d_order=0.4, max_lags=5)
+        expected_lag1 = ffd.autocorr(lag=1)
+        collapsed_lag1 = ffd.dropna().autocorr(lag=1)
+        self.assertGreater(abs(expected_lag1 - collapsed_lag1), 0.1)
+        self.assertAlmostEqual(res.metadata["lag1_acf_ffd"], expected_lag1, places=6)
+
+        # Short series where ADF returns NaN must NOT be coerced to 0.0
+        short_raw = pd.Series([1.0, 2.0, 3.0], index=dates[:3])
+        short_ffd = pd.Series([1.0, 2.0, 3.0], index=dates[:3])
+        res_short = plot_stationarity_profile(
+            short_raw, short_ffd, d_order=0.5, max_lags=2
+        )
+        self.assertTrue(np.isnan(res_short.metadata["adf_stat"]))
+
+        # MultiIndex x-axis renders without error
+        mi = pd.MultiIndex.from_product(
+            [dates[:20], ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        raw_mi = pd.Series(np.linspace(1.0, 2.0, len(mi)), index=mi)
+        ffd_mi = pd.Series(np.random.default_rng(1).normal(0, 1, len(mi)), index=mi)
+        res_mi = plot_stationarity_profile(raw_mi, ffd_mi, d_order=0.3, max_lags=5)
+        self.assertIsInstance(res_mi, DiagnosticResult)
+
+    def test_stationarity_profile_adf_matches_gap_safe_adf_test_stat(self):
+        dates = pd.date_range("2022-01-03", periods=45, freq="B")
+        raw = pd.Series(np.linspace(100.0, 120.0, 45), index=dates)
+        # Interior NaN gaps separating shifted segments so .dropna() alters diffs/levels
+        vals = np.concatenate(
+            [
+                np.linspace(1.0, 0.2, 14),
+                [np.nan],
+                np.linspace(5.0, 4.2, 14),
+                [np.nan],
+                np.linspace(-3.0, -3.8, 15),
+            ]
+        )
+        ffd = pd.Series(vals, index=dates)
+        expected_adf = float(_adf_test_stat(ffd))
+        collapsed_adf = float(_adf_test_stat(ffd.dropna()))
+        self.assertNotAlmostEqual(expected_adf, collapsed_adf, places=3)
+
+        res = plot_stationarity_profile(raw, ffd, d_order=0.4, max_lags=5)
+        self.assertAlmostEqual(res.metadata["adf_stat"], expected_adf, places=8)
+
+        # MultiIndex parity check
+        mi = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        raw_mi = pd.Series(np.repeat(raw.values, 2), index=mi)
+        ffd_mi = pd.Series(np.repeat(ffd.values, 2), index=mi)
+        res_mi = plot_stationarity_profile(raw_mi, ffd_mi, d_order=0.4, max_lags=5)
+        self.assertAlmostEqual(res_mi.metadata["adf_stat"], expected_adf, places=8)
+
+
+class TestWave3JEventsAndRegimesParity(unittest.TestCase):
+    def test_intraday_event_density_and_causal_ffill(self):
+        # 6-hour intraday span = 0.25 days (previously .days == 0 -> density 0.0!)
+        dates = pd.date_range("2023-01-02 09:00", periods=7, freq="1h", tz="UTC")
+        df = pd.DataFrame(
+            {"Close": [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0]}, index=dates
+        )
+        # Event at 10:50 (closer to 11:00=102.0 than 10:00=101.0): causal ffill must pick 101.0, NOT future 102.0!
+        events = pd.DatetimeIndex([pd.Timestamp("2023-01-02 10:50", tz="UTC")])
+        res = plot_cusum_events(df, events=events, ticker="INTRADAY")
+        expected_density = 1.0 / (0.25 / 365.25)
+        self.assertAlmostEqual(
+            res.metadata["event_density"], expected_density, places=4
+        )
+        marker_trace = next(
+            t
+            for t in res.figure.data
+            if isinstance(t, go.Scatter) and t.mode == "markers"
+        )
+        self.assertAlmostEqual(marker_trace.y[0], 101.0, places=6)
+
+    def test_multi_asset_empty_tickers_and_absent_ticker_no_dilution(self):
+        dates = pd.date_range("2023-01-02", periods=50, freq="1D", tz="UTC")
+        df_a = pd.DataFrame({"Close": np.linspace(100, 110, 50)}, index=dates)
+        df_b = pd.DataFrame({"Close": np.linspace(200, 220, 50)}, index=dates)
+        df_a["ticker"] = "AAA"
+        df_b["ticker"] = "BBB"
+        ma = pd.concat([df_a, df_b]).reset_index().set_index(["index", "ticker"])
+        ma.index.names = ["datetime", "ticker"]
+
+        # Empty tickers=[] must not crash
+        res_empty = plot_multi_asset_events(ma, tickers=[])
+        self.assertEqual(res_empty.metadata["n_events"], 0)
+        self.assertEqual(res_empty.metadata["tickers"], [])
+
+        # BBB absent from events_map must not dilute AAA's density by 2x
+        events_a = dates[::10]  # 5 events over 49 days
+        res_partial = plot_multi_asset_events(
+            ma, tickers=["AAA", "BBB"], events_map={"AAA": events_a}
+        )
+        expected_density = len(events_a) / (49.0 / 365.25)
+        self.assertAlmostEqual(
+            res_partial.metadata["event_density"], expected_density, places=4
+        )
+
+    def test_sadf_regimes_presort_warmup_nans_causal_ffill_and_mixed_tz(self):
+        dates = pd.date_range(
+            "2023-01-02", periods=10, freq="1D", tz="Australia/Sydney"
+        )
+        # Unsorted price series
+        price = pd.Series(np.arange(10, dtype=float) + 100.0, index=dates).iloc[::-1]
+        # 5 warm-up NaNs, 2 explosive (>1.4), 3 non-explosive -> pct_explosive = 2/5 = 0.4 (NOT 2/10 = 0.2!)
+        sadf = pd.Series(
+            [np.nan, np.nan, np.nan, np.nan, np.nan, 0.5, 0.8, 2.0, 2.5, 0.9],
+            index=dates,
+        )
+        # Event in UTC, 20 hours after bar 6 (closer to explosive bar 7, but causally in non-explosive bar 6!)
+        event_utc = pd.DatetimeIndex(
+            [dates[6].tz_convert("UTC") + pd.Timedelta(hours=20)]
+        )
+        res = plot_sadf_regimes(price, sadf, critical_value=1.4, events=event_utc)
+
+        # Price trace must be sorted chronologically
+        price_trace = res.figure.data[0]
+        self.assertTrue(pd.DatetimeIndex(price_trace.x).is_monotonic_increasing)
+        # Warm-up NaNs excluded from denominator
+        self.assertAlmostEqual(res.metadata["pct_explosive_regime"], 0.4, places=6)
+        # Causal ffill maps event to bar 6 (sadf=0.8 <= 1.4), NOT future bar 7 (sadf=2.0)
+        self.assertEqual(res.metadata["n_events_in_explosive"], 0)
+
+    def test_sadf_regimes_integer_index_preserves_native_index(self):
+        idx = pd.Index(range(100))
+        price = pd.Series(np.linspace(100.0, 150.0, 100), index=idx)
+        sadf = pd.Series(np.full(100, 0.5), index=idx)
+        sadf.iloc[50:60] = 2.0
+        events = pd.Index([10, 52])
+
+        res = plot_sadf_regimes(price, sadf, critical_value=1.4, events=events)
+        self.assertEqual(res.metadata["n_events_in_explosive"], 1)
+        self.assertAlmostEqual(res.metadata["pct_events_in_explosive"], 0.5, places=6)
+        event_trace = next(
+            t
+            for t in res.figure.data
+            if isinstance(t, go.Scatter) and t.name == "Events"
+        )
+        self.assertEqual(list(event_trace.x), [10, 52])
+
+
+class TestWave3JRendererAndExports(unittest.TestCase):
+    def test_marimo_renderer_returns_as_html_value(self):
+        import sys
+
+        sentinel = object()
+        mock_marimo = MagicMock()
+        mock_marimo.as_html.return_value = sentinel
+        res = DiagnosticResult(figure=go.Figure(), metadata={})
+        with patch.dict(sys.modules, {"marimo": mock_marimo}):
+            out = FigureFactory.show(res)
+        self.assertIs(out, sentinel)
+
+    def test_accessors_removed_and_compute_pbo_exported(self):
+        from pathlib import Path
+
+        import pyquantflow.diagnostics as diag
+
+        # compute_pbo exported alongside plot_cpcv_paths
+        self.assertTrue(hasattr(diag, "compute_pbo"))
+        self.assertIn("compute_pbo", diag.__all__)
+        self.assertIn("plot_cpcv_paths", diag.__all__)
+
+        # _accessors.py deleted on disk
+        accessors_path = Path(diag.__file__).resolve().parent / "_accessors.py"
+        self.assertFalse(accessors_path.exists(), f"{accessors_path} must be deleted")
+
+        # Zero monkey-patching on core classes
+        for cls in (
+            AssetOrganiser,
+            StationaryTransformer,
+            FeatureEvaluator,
+            PurgedKFoldCV,
+            CombinatorialPurgedKFold,
+            PrimarySecondaryClassifier,
+            GSADFTransformer,
+        ):
+            self.assertNotIn("diagnostics", cls.__dict__)
+            self.assertNotIn("plot_splits", cls.__dict__)
+            self.assertNotIn("plot_cusum_events", cls.__dict__)
 
 
 if __name__ == "__main__":

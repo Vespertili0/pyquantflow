@@ -320,10 +320,10 @@ class TestWave1BMicrostructureContracts:
     def test_corwin_schultz_rejects_misaligned_series_indices(self):
         d1 = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
         d2 = pd.date_range("2023-01-02", periods=30, freq="1D", tz="UTC")
-        h = pd.Series(np.full(30, 102.0), index=d1)
-        l = pd.Series(np.full(30, 98.0), index=d2)
+        high = pd.Series(np.full(30, 102.0), index=d1)
+        low = pd.Series(np.full(30, 98.0), index=d2)
         with pytest.raises(ValueError, match="indices"):
-            CORWIN_SCHULTZ(h, l, window=5)
+            CORWIN_SCHULTZ(high, low, window=5)
 
     def test_corwin_schultz_multiindex_checks_low_index_and_isolates_tickers(self):
         dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
