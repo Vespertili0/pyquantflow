@@ -990,6 +990,47 @@ class TestWave3JCVParity(unittest.TestCase):
         self.assertEqual(len(res.metadata["fold_stds"]), 4)
         self.assertGreater(res.metadata["max_ks_drift"], 0.1)
 
+    def test_multiindex_ticker_first_cv_splits_non_negative_and_leakage_accurate(self):
+        dates = pd.date_range("2022-01-03", periods=40, freq="B", tz="UTC")
+        mi = pd.MultiIndex.from_product(
+            [["AAA", "BBB"], dates], names=["ticker", "datetime"]
+        )
+        X = pd.DataFrame({"f1": np.arange(len(mi), dtype=float)}, index=mi)
+        y = pd.Series(np.zeros(len(mi), dtype=int), index=mi)
+        t1_clean = pd.Series(
+            mi.get_level_values("datetime") + pd.Timedelta(days=1), index=mi
+        )
+
+        cpcv = CombinatorialPurgedKFold(
+            n_splits=4,
+            n_test_splits=2,
+            t1=t1_clean,
+            datetime_level="datetime",
+        )
+        res_clean = plot_cv_splits(cpcv, X, y)
+        self.assertFalse(res_clean.metadata["has_leakage"])
+        for trace in res_clean.figure.data:
+            if isinstance(trace, go.Bar):
+                self.assertGreaterEqual(float(trace.x[0]), 0.0)
+
+        # Unpurged split on ticker-first MultiIndex where AAA's last train bar leaks into test
+        pkf_leak = PurgedKFoldCV(
+            n_splits=2, t1=t1_clean, embargo_pct=0.0, datetime_level="datetime"
+        )
+
+        def leaking_split(X_in, y_in=None):
+            times_lvl = X_in.index.get_level_values("datetime")
+            cutoff = dates[20]
+            # Deliberately include bar 20 in both train and test via ticker-boundary slice
+            train_mask = times_lvl <= cutoff
+            test_mask = times_lvl >= cutoff
+            yield np.flatnonzero(train_mask), np.flatnonzero(test_mask)
+
+        pkf_leak.split = leaking_split
+        with self.assertWarns(UserWarning):
+            res_leak = plot_cv_splits(pkf_leak, X, y)
+        self.assertTrue(res_leak.metadata["has_leakage"])
+
 
 class TestWave3JUniquenessParity(unittest.TestCase):
     def test_identical_overlapping_events_report_lopez_de_prado_sum_u(self):

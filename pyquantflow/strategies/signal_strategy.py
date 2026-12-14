@@ -79,7 +79,9 @@ def project_signals_to_bars(
         else None
     )
     normalised_event_t1 = (
-        normalise_utc_timestamps(events_df[t1_col]) if has_t1 else None
+        normalise_utc_timestamps(events_df[t1_col]).dt.as_unit("ns")
+        if has_t1
+        else None
     )
 
     has_tp = tp_col is not None and tp_col in events_df.columns
@@ -88,11 +90,11 @@ def project_signals_to_bars(
     has_sl = sl_col is not None and sl_col in events_df.columns
     sl_values = np.full(n_bars, np.nan, dtype=float) if has_sl else None
 
-    bar_ns = bar_index.asi8
-    event_ns = events_df.index.asi8
+    bar_ns = bar_index.as_unit("ns").asi8
+    event_ns = events_df.index.as_unit("ns").asi8
     # Causal projection: map each event t_e to earliest bar t_b >= t_e
     positions = np.searchsorted(bar_ns, event_ns, side="left")
-    tol_ns = int(tolerance.value) if tolerance is not None else None
+    tol_ns = int(tolerance.as_unit("ns").value) if tolerance is not None else None
 
     event_decisions = events_df[decision_col].to_numpy()
     event_probas = events_df[proba_col].to_numpy() if has_proba else None
@@ -200,12 +202,23 @@ class SignalStrategy(Strategy):
             if self.t1_col and self.t1_col in df.columns
             else None
         )
+        self._bar_times = (
+            normalise_utc_timestamps(df.index) if self._t1s is not None else None
+        )
         self._entry_bar_idx: int | None = None
         self._active_t1: pd.Timestamp | None = None
 
     def _reset_position_state(self) -> None:
         self._entry_bar_idx = None
         self._active_t1 = None
+
+    def _passes_entry_proba_gate(self, bar_idx: int) -> bool:
+        """Return True when secondary_proba permits opening a new position."""
+        threshold = float(self.min_proba)
+        if threshold <= 0.0 or self._probas is None:
+            return True
+        proba = float(self._probas[bar_idx])
+        return bool(np.isfinite(proba) and proba >= threshold)
 
     def _build_order_kwargs(
         self, direction: int, bar_idx: int, close_price: float
@@ -233,7 +246,11 @@ class SignalStrategy(Strategy):
 
     def next(self) -> None:
         bar_idx = len(self.data) - 1
-        current_time = self.data.index[-1]
+        current_time = (
+            self._bar_times.iloc[bar_idx]
+            if self._bar_times is not None
+            else self.data.index[-1]
+        )
 
         # Clear stale tracking if broker already closed position via TP/SL
         if not self.position:
@@ -264,21 +281,13 @@ class SignalStrategy(Strategy):
         if direction == 0:
             return
 
-        # Optional secondary probability threshold gate for new entries
-        if (
-            self._probas is not None
-            and np.isfinite(self._probas[bar_idx])
-            and float(self._probas[bar_idx]) < float(self.min_proba)
-        ):
-            return
-
         close_price = float(self.data.Close[-1])
 
         if direction > 0:
             if self.position.is_short:
                 self.position.close()
                 self._reset_position_state()
-            if not self.position:
+            if not self.position.is_long and self._passes_entry_proba_gate(bar_idx):
                 order_kwargs = self._build_order_kwargs(1, bar_idx, close_price)
                 self.buy(**order_kwargs)
                 self._entry_bar_idx = bar_idx
@@ -286,18 +295,17 @@ class SignalStrategy(Strategy):
                     self._t1s.iloc[bar_idx] if self._t1s is not None else None
                 )
         elif direction < 0:
-            if self.long_only:
-                if self.position.is_long:
-                    self.position.close()
-                    self._reset_position_state()
-            else:
-                if self.position.is_long:
-                    self.position.close()
-                    self._reset_position_state()
-                if not self.position:
-                    order_kwargs = self._build_order_kwargs(-1, bar_idx, close_price)
-                    self.sell(**order_kwargs)
-                    self._entry_bar_idx = bar_idx
-                    self._active_t1 = (
-                        self._t1s.iloc[bar_idx] if self._t1s is not None else None
-                    )
+            if self.position.is_long:
+                self.position.close()
+                self._reset_position_state()
+            if (
+                not self.long_only
+                and not self.position.is_short
+                and self._passes_entry_proba_gate(bar_idx)
+            ):
+                order_kwargs = self._build_order_kwargs(-1, bar_idx, close_price)
+                self.sell(**order_kwargs)
+                self._entry_bar_idx = bar_idx
+                self._active_t1 = (
+                    self._t1s.iloc[bar_idx] if self._t1s is not None else None
+                )

@@ -237,3 +237,89 @@ def test_property_signal_strategy_causal_non_lookahead(df, event_offsets):
     if len(trades) > 0:
         assert (trades["EntryBar"] > sorted_offsets[0]).all()
         assert (trades["ExitBar"] >= trades["EntryBar"]).all()
+
+
+def test_signal_strategy_reversals_execute_when_long_only_false():
+    """LONG -> SHORT and SHORT -> LONG reversals must open the opposing leg."""
+    ohlcv = _make_trending_ohlcv(30)
+    events = pd.DataFrame(
+        {"final_decision": [1, -1, 1]},
+        index=pd.DatetimeIndex([ohlcv.index[3], ohlcv.index[10], ohlcv.index[18]]),
+    )
+    projected = project_signals_to_bars(
+        ohlcv, events, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+
+    bt = Backtest(projected, SignalStrategy, cash=10_000.0, finalize_trades=True)
+    stats = bt.run(label_schema=LabelSchema.SIGNED_TERNARY, long_only=False)
+    trades = stats._trades
+    assert len(trades) == 3
+    assert trades.iloc[0]["Size"] > 0 and trades.iloc[0]["EntryBar"] == 4
+    assert trades.iloc[1]["Size"] < 0 and trades.iloc[1]["EntryBar"] == 11
+    assert trades.iloc[2]["Size"] > 0 and trades.iloc[2]["EntryBar"] == 19
+
+
+def test_signal_strategy_min_proba_blocks_nan_entry_without_blocking_exits():
+    """NaN secondary_proba blocks new entries under min_proba > 0, never exits."""
+    ohlcv = _make_trending_ohlcv(30)
+    events = pd.DataFrame(
+        {
+            "final_decision": [1, 1, -1],
+            "secondary_proba": [np.nan, 0.85, np.nan],
+        },
+        index=pd.DatetimeIndex([ohlcv.index[3], ohlcv.index[8], ohlcv.index[15]]),
+    )
+    projected = project_signals_to_bars(
+        ohlcv, events, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+
+    bt = Backtest(projected, SignalStrategy, cash=10_000.0, finalize_trades=True)
+    stats_long_only = bt.run(
+        label_schema=LabelSchema.SIGNED_TERNARY, long_only=True, min_proba=0.60
+    )
+    trades_lo = stats_long_only._trades
+    assert len(trades_lo) == 1
+    # Bar 3 NaN entry blocked; bar 8 accepted (entry bar 9); bar 15 NaN bearish exit still closes (exit bar 16)
+    assert trades_lo.iloc[0]["EntryBar"] == 9
+    assert trades_lo.iloc[0]["ExitBar"] == 16
+
+    # Under long_only=False, bar 15 closes the long without opening a NaN short
+    stats_ls = bt.run(
+        label_schema=LabelSchema.SIGNED_TERNARY, long_only=False, min_proba=0.60
+    )
+    assert len(stats_ls._trades) == 1
+    assert stats_ls._trades.iloc[0]["ExitBar"] == 16
+
+
+def test_project_signals_to_bars_mixed_datetime_resolutions():
+    """Non-nanosecond OHLCV indices (datetime64[us, UTC]) align accurately with ns events."""
+    ohlcv = _make_trending_ohlcv(20)
+    ohlcv.index = ohlcv.index.as_unit("us")
+    event_ts = pd.DatetimeIndex([ohlcv.index[5] + pd.Timedelta(hours=6)]).as_unit("ns")
+    events = pd.DataFrame({"final_decision": [1], "secondary_proba": [0.8]}, index=event_ts)
+
+    projected = project_signals_to_bars(
+        ohlcv,
+        events,
+        label_schema=LabelSchema.BINARY,
+        tolerance=pd.Timedelta(hours=18),
+    )
+    assert projected.loc[ohlcv.index[6], "final_decision"] == 1
+    assert np.isclose(projected.loc[ohlcv.index[6], "secondary_proba"], 0.8)
+
+
+def test_signal_strategy_naive_dataframe_with_t1_column():
+    """Direct Backtest(naive_df, SignalStrategy) must handle UTC-normalised t1 without TypeError."""
+    ohlcv = _make_trending_ohlcv(25)
+    ohlcv.index = ohlcv.index.tz_localize(None)
+    ohlcv["final_decision"] = 0
+    ohlcv.loc[ohlcv.index[4], "final_decision"] = 1
+    ohlcv["t1"] = pd.NaT
+    ohlcv.loc[ohlcv.index[4], "t1"] = ohlcv.index[10]
+
+    bt = Backtest(ohlcv, SignalStrategy, cash=10_000.0, finalize_trades=True)
+    stats = bt.run(label_schema=LabelSchema.BINARY)
+    trades = stats._trades
+    assert len(trades) == 1
+    assert trades.iloc[0]["EntryBar"] == 5
+    assert trades.iloc[0]["ExitBar"] == 11

@@ -68,9 +68,13 @@ def plot_cv_splits(
 
     is_datetime = pd.api.types.is_datetime64_any_dtype(raw_times)
     if is_datetime:
-        times = pd.DatetimeIndex(normalise_utc_timestamps(raw_times))
+        times = pd.DatetimeIndex(normalise_utc_timestamps(raw_times)).as_unit("ns")
+        unique_times = pd.DatetimeIndex(np.sort(times.unique())).as_unit("ns")
+        time_pos = np.searchsorted(unique_times.asi8, times.asi8)
     else:
         times = pd.Index(raw_times)
+        unique_times = pd.Index(np.sort(times.unique()))
+        time_pos = unique_times.searchsorted(times)
 
     # Resolve t1 for both PurgedKFoldCV and CombinatorialPurgedKFold via align_t1_to_X
     splitter_t1 = getattr(cv_splitter, "t1", None)
@@ -78,7 +82,6 @@ def plot_cv_splits(
     if splitter_t1 is not None and len(X) > 0:
         aligned_t1 = align_t1_to_X(X, splitter_t1, datetime_level=datetime_level)
 
-    unique_times = pd.Index(np.sort(times.unique()))
     if isinstance(cv_splitter, PurgedKFoldCV):
         embargo_pct = float(getattr(cv_splitter, "embargo_pct", 0.0) or 0.0)
         embargo_bars = (
@@ -99,11 +102,12 @@ def plot_cv_splits(
         if len(train_idx) == 0 or len(test_idx) == 0:
             continue
 
-        train_segments = _contiguous_segments(train_idx)
-        test_segments = _contiguous_segments(test_idx)
+        train_segments = _contiguous_segments(np.unique(time_pos[train_idx]))
+        test_segments = _contiguous_segments(np.unique(time_pos[test_idx]))
 
         fold_leaks = False
         train_t0 = times[train_idx]
+        test_t0 = times[test_idx]
         if aligned_t1 is not None:
             train_t1_slice = aligned_t1.iloc[train_idx]
             train_t1_eff = pd.DatetimeIndex(
@@ -117,8 +121,8 @@ def plot_cv_splits(
 
         # Render training segments
         for seg in train_segments:
-            seg_start = times[seg[0]]
-            seg_end = times[seg[-1]]
+            seg_start = unique_times[seg[0]]
+            seg_end = unique_times[seg[-1]]
             seg_dur = (
                 (seg_end - seg_start).total_seconds() * 1000.0
                 if is_datetime
@@ -139,8 +143,8 @@ def plot_cv_splits(
 
         # Render each contiguous test block and audit pre-test, post-test, & embargo leakage
         for t_seg in test_segments:
-            block_min = times[t_seg[0]]
-            block_max = times[t_seg[-1]]
+            block_min = unique_times[t_seg[0]]
+            block_max = unique_times[t_seg[-1]]
             block_dur = (
                 (block_max - block_min).total_seconds() * 1000.0
                 if is_datetime
@@ -162,7 +166,10 @@ def plot_cv_splits(
 
             effective_test_max = block_max
             if aligned_t1 is not None:
-                valid_test_t1s = aligned_t1.iloc[t_seg].dropna()
+                block_test_rows = test_idx[
+                    (test_t0 >= block_min) & (test_t0 <= block_max)
+                ]
+                valid_test_t1s = aligned_t1.iloc[block_test_rows].dropna()
                 if len(valid_test_t1s) > 0:
                     max_test_t1 = valid_test_t1s.max()
                     effective_test_max = max(effective_test_max, max_test_t1)
@@ -190,9 +197,9 @@ def plot_cv_splits(
                 fold_leaks = True
 
             # Pre-block purge shading strictly bound to fold i's y-row
-            pre_train = train_idx[train_idx < t_seg[0]]
-            if len(pre_train) > 0:
-                purge_x0 = times[pre_train[-1]]
+            pre_train_times = train_t0[train_t0 < block_min]
+            if len(pre_train_times) > 0:
+                purge_x0 = pre_train_times.max()
                 if purge_x0 < block_min:
                     fig.add_shape(
                         type="rect",

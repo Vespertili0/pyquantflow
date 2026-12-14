@@ -9,6 +9,8 @@ from typing import Any
 
 import pandas as pd
 
+from pyquantflow.backtesting.backtest_database import _deserialise_value
+
 try:
     import altair as alt
 except ImportError:  # pragma: no cover - optional UI dependency
@@ -117,7 +119,11 @@ def parse_metrics_json(raw_value: Any) -> dict[str, Any]:
     if raw_value is None:
         return {}
     if isinstance(raw_value, dict):
-        return raw_value
+        try:
+            return _deserialise_value(raw_value)
+        except (TypeError, ValueError) as exc:
+            logger.warning("Failed to deserialise metrics dictionary: %s", exc)
+            return {}
     if isinstance(raw_value, float) and pd.isna(raw_value):
         return {}
     if isinstance(raw_value, str):
@@ -127,7 +133,11 @@ def parse_metrics_json(raw_value: Any) -> dict[str, Any]:
             logger.warning("Malformed JSON in metrics column: %s", exc)
             return {}
         if isinstance(parsed, dict):
-            return parsed
+            try:
+                return _deserialise_value(parsed)
+            except (TypeError, ValueError) as exc:
+                logger.warning("Failed to deserialise metrics payload: %s", exc)
+                return {}
         logger.warning(
             "Expected JSON object in metrics column, got %s.", type(parsed).__name__
         )

@@ -644,6 +644,54 @@ def test_cusum_cadence_guard_ignores_stale_cusum_events_map_when_prepared(
     assert cadence_warnings == []
 
 
+@pytest.mark.offline
+def test_pooled_cagr_short_intraday_slice_no_overflow_and_forwards_periods_per_year(
+    sample_data,
+):
+    """Short 1-minute equity slice must not raise OverflowError; run_batch_backtest forwards periods_per_year."""
+    dates = pd.date_range("2023-01-01 09:30", periods=5, freq="1min", tz="UTC")
+    eq = pd.Series([100.0, 100.5, 101.0, 101.5, 102.0], index=dates)
+    agg = aggregate_batch_statistics(
+        {
+            "FAST": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq}),
+            }
+        }
+    )
+    assert np.isclose(agg["Return [%]"], 2.0, rtol=1e-9)
+    assert "CAGR [%]" not in agg
+    assert "Calmar Ratio" not in agg
+
+    with (
+        BatchBacktester(":memory:") as bt,
+        patch.object(
+            bt,
+            "run_single_backtest",
+            return_value={
+                "# Trades": 5,
+                "Win Rate [%]": 60.0,
+                "_equity_curve": pd.DataFrame(
+                    {"Equity": np.linspace(100.0, 110.0, len(sample_data))},
+                    index=sample_data.index,
+                ),
+            },
+        ),
+    ):
+        res_252 = bt.run_batch_backtest(
+            SmaCross, data={"SYM1": sample_data}, periods_per_year=252.0
+        )
+        res_12 = bt.run_batch_backtest(
+            SmaCross, data={"SYM1": sample_data}, periods_per_year=12.0
+        )
+        assert np.isclose(
+            res_252["Sharpe Ratio"] / res_12["Sharpe Ratio"],
+            np.sqrt(252.0 / 12.0),
+            rtol=1e-9,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Hypothesis Property Tests
 # ---------------------------------------------------------------------------

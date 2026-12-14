@@ -69,6 +69,33 @@ def _has_sufficient_overlap(returns_matrix: np.ndarray) -> bool:
     return overlapping_rows >= 2
 
 
+def _extract_path_returns_series(path_obj: Any) -> pd.Series:
+    """Extract a 1D float pd.Series of returns from a skfolio portfolio, mock, or array-like."""
+    returns_df = getattr(path_obj, "returns_df", None)
+    if isinstance(returns_df, pd.Series):
+        return returns_df.astype(float)
+    if isinstance(returns_df, pd.DataFrame) and returns_df.shape[1] == 1:
+        return returns_df.iloc[:, 0].astype(float)
+
+    if hasattr(path_obj, "returns"):
+        raw = path_obj.returns
+        if isinstance(raw, pd.Series):
+            return raw.astype(float)
+        arr = np.asarray(raw, dtype=float)
+        obs = getattr(path_obj, "observations", None)
+        index = (
+            obs
+            if isinstance(obs, (pd.Index, np.ndarray, list, tuple))
+            and len(obs) == len(arr)
+            else None
+        )
+        return pd.Series(arr, index=index)
+
+    if isinstance(path_obj, pd.Series):
+        return path_obj.astype(float)
+    return pd.Series(np.asarray(path_obj, dtype=float))
+
+
 def _is_single_strategy_skfolio_population(population: Any) -> bool:
     """
     Detect whether ``population`` is a single-strategy ``skfolio.Population``
@@ -267,9 +294,7 @@ def plot_cpcv_paths(
         n_paths = len(population)
         if n_paths == 0:
             raise ValueError("Population is empty. Cannot compute PBO.")
-        paths = [
-            p.returns if hasattr(p, "returns") else pd.Series(p) for p in population
-        ]
+        paths = [_extract_path_returns_series(p) for p in population]
         sharpes = np.array(
             [
                 float(p.annualized_sharpe_ratio)

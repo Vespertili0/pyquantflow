@@ -164,6 +164,28 @@ def test_dashboard_get_backtest_results_malformed_json_in_sqlite():
 
 
 @pytest.mark.offline
+def test_dashboard_get_backtest_results_deserialises_typed_markers():
+    """Typed Timedelta/Timestamp markers saved by BacktestDatabaseManager must not mangle columns."""
+    with BacktestDatabaseManager(":memory:") as db:
+        db.save_result(
+            "AAPL",
+            {
+                "Return [%]": 12.5,
+                "Duration": pd.Timedelta(days=10, hours=2),
+                "Start": pd.Timestamp("2023-01-01T00:00:00+00:00"),
+            },
+            "run_typed",
+        )
+        df = dashboard.get_backtest_results(db.conn)
+        assert len(df) == 1
+        assert df["Duration"].iloc[0] == pd.Timedelta(days=10, hours=2)
+        assert df["Start"].iloc[0] == pd.Timestamp("2023-01-01T00:00:00+00:00")
+        assert not any(
+            col.endswith((".__type__", ".total_seconds", ".iso")) for col in df.columns
+        )
+
+
+@pytest.mark.offline
 def test_dashboard_prepare_chart_dataframe_handles_over_5000_rows():
     """DataFrames exceeding Altair's 5,000-row limit are truncated cleanly with flag."""
     n_rows = 6_500

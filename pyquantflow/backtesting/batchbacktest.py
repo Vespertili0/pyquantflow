@@ -177,10 +177,15 @@ def _compute_pooled_equity_metrics(
             result["Sortino Ratio"] = (mean_ret / downside_rms) * np.sqrt(ann_factor)
 
     if is_dt_index and years > 0.0 and end_nav > 0.0:
-        cagr = (end_nav ** (1.0 / years) - 1.0) * 100.0
-        result["CAGR [%]"] = float(cagr)
-        if max_drawdown_pct < 0.0:
-            result["Calmar Ratio"] = float(cagr / abs(max_drawdown_pct))
+        log_growth = float(np.log(end_nav) / years)
+        if np.isfinite(log_growth) and log_growth < 700.0:
+            cagr = float(np.expm1(log_growth) * 100.0)
+            if np.isfinite(cagr):
+                result["CAGR [%]"] = cagr
+                if max_drawdown_pct < 0.0:
+                    calmar = float(cagr / abs(max_drawdown_pct))
+                    if np.isfinite(calmar):
+                        result["Calmar Ratio"] = calmar
 
     return result
 
@@ -521,6 +526,7 @@ class BatchBacktester:
         trade_on_close: bool = False,
         finalize_trades: bool = True,
         strict_cadence: bool = False,
+        periods_per_year: float | None = None,
         **strategy_params: Any,
     ) -> dict[str, Any]:
         """Run backtests across a collection of tickers and compute pooled statistics.
@@ -539,6 +545,9 @@ class BatchBacktester:
             finalize_trades: Close open positions at the final bar.
             strict_cadence: If ``True``, raise ``ValueError`` instead of warning when
                 CUSUM/irregular bar cadence is detected for bar-count strategies.
+            periods_per_year: Optional explicit annualisation factor forwarded to pooled
+                Sharpe and Sortino calculations. When ``None``, inferred empirically from
+                the active NAV timestamp span.
             **strategy_params: Keyword arguments forwarded to the strategy.
 
         Returns:
@@ -658,7 +667,9 @@ class BatchBacktester:
                 )
                 individual_results[sym] = {"Error": f"{type(exc).__name__}: {exc}"}
 
-        average_metrics = self._calculate_averages(individual_results)
+        average_metrics = self._calculate_averages(
+            individual_results, periods_per_year=periods_per_year
+        )
 
         self.results = {
             "individual_results": individual_results,
@@ -702,6 +713,10 @@ class BatchBacktester:
 
         return batch_run_name
 
-    def _calculate_averages(self, results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    def _calculate_averages(
+        self,
+        results: dict[str, dict[str, Any]],
+        periods_per_year: float | None = None,
+    ) -> dict[str, Any]:
         """Delegate batch statistical aggregation to ``aggregate_batch_statistics``."""
-        return aggregate_batch_statistics(results)
+        return aggregate_batch_statistics(results, periods_per_year=periods_per_year)

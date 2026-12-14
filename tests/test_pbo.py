@@ -314,6 +314,38 @@ class TestPlotCPCVPathsHardening:
         ]
         assert any(np.isclose(x, 1.0) for x in vline_xs)
 
+    def test_real_skfolio_population_and_ndarray_paths_handled(self) -> None:
+        from skfolio import Population, Portfolio
+
+        rng = np.random.default_rng(101)
+        dates = pd.date_range("2023-01-02", periods=60, freq="B")
+        rets = pd.DataFrame(
+            rng.normal(0.001, 0.01, size=(60, 2)),
+            index=dates,
+            columns=["A", "B"],
+        )
+        pop = Population(
+            [
+                Portfolio(X=rets, weights=np.array([0.8, 0.2]), tag="p1"),
+                Portfolio(X=rets, weights=np.array([0.2, 0.8]), tag="p2"),
+                Portfolio(X=rets, weights=np.array([0.5, 0.5]), tag="p3"),
+            ]
+        )
+        res_sk = plot_cpcv_paths(pop, benchmark_sharpe=0.0)
+        assert isinstance(res_sk, DiagnosticResult)
+        assert res_sk.metadata["n_paths"] == 3
+        assert np.isfinite(res_sk.metadata["median_oos_sharpe"])
+
+        # Raw 1D np.ndarray .returns without returns_df or annualized_sharpe_ratio
+        class _NdarrayPath:
+            def __init__(self, arr: np.ndarray) -> None:
+                self.returns = arr
+
+        raw_pop = [_NdarrayPath(rng.normal(0.001, 0.01, size=60)) for _ in range(4)]
+        res_raw = plot_cpcv_paths(raw_pop, benchmark_sharpe=0.0)
+        assert res_raw.metadata["n_paths"] == 4
+        assert np.isfinite(res_raw.metadata["median_oos_sharpe"])
+
 
 # ==============================================================================
 # 6. Hypothesis Property-Based Tests
