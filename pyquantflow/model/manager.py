@@ -251,13 +251,38 @@ class ClassifierEngine(BaseModelEngine):
                     X_df = X_eval.copy()
                 eval_data = X_df.copy()
                 eval_data["label"] = np.asarray(y_eval).ravel()
-                _ = mlflow.models.evaluate(
-                    model_info.model_uri,
-                    eval_data,
-                    targets="label",
-                    model_type="classifier",
-                    evaluator_config=evaluator_config,
-                )
+                eval_cfg = dict(evaluator_config)
+                model_classes = getattr(model, "classes_", None)
+                observed_classes = set(np.unique(eval_data["label"]).tolist())
+                if model_classes is not None:
+                    expected_classes = np.asarray(model_classes).tolist()
+                    missing_classes = set(expected_classes) - observed_classes
+                    if missing_classes or len(observed_classes) < 2:
+                        logger.warning(
+                            "Skipping mlflow.models.evaluate because hold-out targets "
+                            "are missing trained class(es) %s (observed=%s); "
+                            "validation metrics were already logged via log_metrics.",
+                            sorted(missing_classes),
+                            sorted(observed_classes),
+                        )
+                    else:
+                        if "label_list" not in eval_cfg and len(expected_classes) >= 2:
+                            eval_cfg["label_list"] = expected_classes
+                        _ = mlflow.models.evaluate(
+                            model_info.model_uri,
+                            eval_data,
+                            targets="label",
+                            model_type="classifier",
+                            evaluator_config=eval_cfg,
+                        )
+                else:
+                    _ = mlflow.models.evaluate(
+                        model_info.model_uri,
+                        eval_data,
+                        targets="label",
+                        model_type="classifier",
+                        evaluator_config=eval_cfg,
+                    )
 
             logger.info(
                 f"Model registered to MLflow experiment '{experiment_name}' with run_name '{run_name}'."
