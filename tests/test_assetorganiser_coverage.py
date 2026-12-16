@@ -18,6 +18,7 @@ from pyquantflow.data.assetorganiser import (
     AssetOrganiser,
     LabelPipeline,
     PanelBuilder,
+    PipelineStage,
 )
 from pyquantflow.data.labels import BaseLabelFactory, TripleBarrierLabelFactory
 from pyquantflow.model.cross_validation import PurgedKFoldCV
@@ -421,6 +422,219 @@ class TestIchimokuRegimeHardening:
 
         with pytest.raises(ValueError):
             org_d10.apply_ichimoku_regime(mode="invalid_mode")
+
+    def test_ichimoku_after_build_learning_pipeline_uses_continuous_bars(self):
+        """Post-CUSUM downsampling must evaluate Ichimoku on continuous bars."""
+        data_map, cutoff = _make_ohlcv_data_map(n=220, seed=101)
+
+        org_ref = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_ref.apply_ichimoku_regime(mode="strict", displacement=26)
+        ref_regime = org_ref.multi_asset["ichimoku_regime"]
+
+        org_ds = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=5, vol_span=10),
+        )
+        org_ds.build_learning_pipeline(
+            target_events_train=15,
+            filter_col="Close",
+            span=10,
+        )
+        assert org_ds._is_downsampled is True
+        assert org_ds.stage == PipelineStage.WEIGHTED
+        # Fewer downsampled rows than the 104-bar strict warm-up window proves
+        # computing on downsampled rows alone would yield 100% NaN.
+        assert len(org_ds.multi_asset.xs("AAA", level="ticker")) < 104
+
+        org_ds.apply_ichimoku_regime(mode="strict", displacement=26)
+
+        assert org_ds._is_downsampled is True
+        assert org_ds.stage == PipelineStage.WEIGHTED
+        assert "ichimoku_regime" in org_ds.multi_asset.columns
+        assert "ichimoku_regime" in org_ds.multi_asset_train.columns
+        assert "ichimoku_regime" in org_ds.multi_asset_test.columns
+        for intermediate_col in (
+            "tenkan_sen",
+            "kijun_sen",
+            "span_a",
+            "span_b",
+            "span_a_shifted",
+            "span_b_shifted",
+        ):
+            assert intermediate_col not in org_ds.multi_asset.columns
+
+        ds_regime = org_ds.multi_asset["ichimoku_regime"]
+        expected_regime = ref_regime.reindex(ds_regime.index)
+        pd.testing.assert_series_equal(ds_regime, expected_regime)
+        pd.testing.assert_series_equal(
+            org_ds.multi_asset_train["ichimoku_regime"],
+            ref_regime.reindex(org_ds.multi_asset_train.index),
+        )
+        pd.testing.assert_series_equal(
+            org_ds.multi_asset_test["ichimoku_regime"],
+            ref_regime.reindex(org_ds.multi_asset_test.index),
+        )
+
+        # Post-warm-up rows (including all test rows) must be valid binary values
+        assert org_ds.multi_asset_test["ichimoku_regime"].notna().all()
+        assert ds_regime.notna().any()
+        assert set(ds_regime.dropna().unique()).issubset({0.0, 1.0})
+
+    @pytest.mark.parametrize("mode", ["standard", "confirmed", "strict"])
+    def test_ichimoku_after_downsample_to_events_matches_continuous_panel(
+        self, mode: str
+    ):
+        """Downsampled multi_asset without data_map matches continuous panel across modes."""
+        data_map, cutoff = _make_ohlcv_data_map(n=200, seed=77)
+        multi_asset = (
+            pd.concat(
+                {tk: df for tk, df in data_map.items()}, names=["ticker", "datetime"]
+            )
+            .swaplevel()
+            .sort_index()
+        )
+
+        org_ref = AssetOrganiser(
+            multi_asset=multi_asset, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_ref.apply_ichimoku_regime(mode=mode, displacement=26)
+        ref_regime = org_ref.multi_asset["ichimoku_regime"]
+
+        org_ds = AssetOrganiser(
+            multi_asset=multi_asset, cutoff_date=cutoff, target_features=["target"]
+        )
+        # Keep sparse every-5th-bar events across warm-up and post-warm-up periods
+        event_dates = list(data_map["AAA"].index[::5])
+        org_ds.downsample_to_events(event_dates)
+        assert org_ds._is_downsampled is True
+
+        # Re-applying should also cleanly replace any prior ichimoku_regime column
+        org_ds.apply_ichimoku_regime(mode="standard", displacement=26)
+        org_ds.apply_ichimoku_regime(mode=mode, displacement=26)
+
+        ds_regime = org_ds.multi_asset["ichimoku_regime"]
+        pd.testing.assert_series_equal(ds_regime, ref_regime.reindex(ds_regime.index))
+        assert org_ds.multi_asset_test["ichimoku_regime"].notna().all()
+
+    def test_ichimoku_post_downsampling_non_leakage_under_post_cutoff_shock(self):
+        """Perturbing post-cutoff bars must not alter pre-cutoff training ichimoku_regime."""
+        base_map, cutoff = _make_ohlcv_data_map(n=220, seed=55)
+        shock_map = {tk: df.copy() for tk, df in base_map.items()}
+        for tk, df in shock_map.items():
+            post_mask = df.index >= cutoff
+            df.loc[post_mask, ["Open", "High", "Low", "Close"]] *= 2.5
+            shock_map[tk] = df
+
+        factory = TripleBarrierLabelFactory(horizon=5, vol_span=10)
+        org_base = AssetOrganiser(
+            data_map=base_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org_base.build_learning_pipeline(
+            target_events_train=15, filter_col="Close", span=10
+        )
+        org_base.apply_ichimoku_regime(mode="strict", displacement=26)
+
+        org_shock = AssetOrganiser(
+            data_map=shock_map,
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org_shock.build_learning_pipeline(
+            target_events_train=15, filter_col="Close", span=10
+        )
+        org_shock.apply_ichimoku_regime(mode="strict", displacement=26)
+
+        pd.testing.assert_series_equal(
+            org_base.multi_asset_train["ichimoku_regime"],
+            org_shock.multi_asset_train["ichimoku_regime"],
+            check_exact=True,
+        )
+
+    def test_ichimoku_downsampled_without_ohlc_columns_and_feeds_payload(self):
+        """Even if High/Low are dropped post-downsampling, _continuous_prices_panel supplies Ichimoku."""
+        data_map, cutoff = _make_ohlcv_data_map(n=200, seed=88)
+
+        org_ref = AssetOrganiser(
+            data_map=data_map, cutoff_date=cutoff, target_features=["target"]
+        )
+        org_ref.apply_ichimoku_regime(mode="strict", displacement=26)
+        ref_regime = org_ref.multi_asset["ichimoku_regime"]
+
+        org_ds = AssetOrganiser(
+            data_map=data_map,
+            cutoff_date=cutoff,
+            target_features=["target"],
+        )
+        event_dates = list(data_map["AAA"].index[110::4])
+        org_ds.downsample_to_events(event_dates)
+        assert org_ds._is_downsampled is True
+
+        # Simulate feature pruning dropping OHLC from downsampled multi_asset
+        stripped = org_ds.multi_asset.drop(columns=["Open", "High", "Low"])
+        org_ds.update_multi_asset(stripped)
+        org_ds.apply_ichimoku_regime(mode="strict", displacement=26)
+
+        pd.testing.assert_series_equal(
+            org_ds.multi_asset["ichimoku_regime"],
+            ref_regime.reindex(org_ds.multi_asset.index),
+        )
+        split = org_ds.get_classifierengine_payload(
+            features=["feature1", "ichimoku_regime"]
+        )
+        assert "ichimoku_regime" in split.train.feature_names
+        assert split.test.X["ichimoku_regime"].notna().all()
+
+    def test_label_pipeline_ichimoku_unsorted_continuous_and_fallback(self):
+        """LabelPipeline sorts unsorted continuous_panel per ticker and falls back per missing ticker."""
+        data_map, _cutoff = _make_ohlcv_data_map(n=150, seed=33)
+        ref_panel = (
+            pd.concat(
+                {tk: df for tk, df in data_map.items()}, names=["ticker", "datetime"]
+            )
+            .swaplevel()
+            .sort_index()
+        )
+        lp = LabelPipeline(
+            label_factory=None, weight_col="weight", target_features=["target"]
+        )
+        expected = lp.apply_ichimoku_regime(
+            ref_panel, mode="confirmed", displacement=26
+        )
+
+        # Reverse continuous_panel order and keep only AAA in continuous_panel
+        # while downsampled multi_asset contains AAA and BBB.
+        unsorted_aaa = ref_panel.loc[
+            ref_panel.index.get_level_values("ticker") == "AAA"
+        ].iloc[::-1]
+        ds_multi = ref_panel.iloc[::3]
+        result = lp.apply_ichimoku_regime(
+            ds_multi,
+            mode="confirmed",
+            displacement=26,
+            continuous_panel=unsorted_aaa,
+        )
+
+        aaa_res = result.xs("AAA", level="ticker")["ichimoku_regime"]
+        aaa_exp = expected.xs("AAA", level="ticker")["ichimoku_regime"].reindex(
+            aaa_res.index
+        )
+        pd.testing.assert_series_equal(aaa_res, aaa_exp)
+        assert set(result.index.get_level_values("ticker").unique()) == {"AAA", "BBB"}
+
+        # Empty DataFrame preserves ichimoku_regime column cleanly
+        empty_res = lp.apply_ichimoku_regime(
+            ds_multi.iloc[:0], mode="strict", displacement=26
+        )
+        assert empty_res.empty
+        assert "ichimoku_regime" in empty_res.columns
 
 
 class TestPurgedOOFBridge:
