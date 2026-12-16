@@ -218,6 +218,9 @@ class SignalStrategy(Strategy):
         proba = float(self._probas[bar_idx])
         return bool(np.isfinite(proba) and proba >= threshold)
 
+    def _is_trade_on_close(self) -> bool:
+        return bool(getattr(self._broker, "_trade_on_close", False))
+
     def _build_order_kwargs(
         self, direction: int, bar_idx: int, close_price: float
     ) -> dict[str, Any]:
@@ -230,17 +233,46 @@ class SignalStrategy(Strategy):
             # In backtesting.py, 0 < size < 1 represents fraction of equity
             kwargs["size"] = float(np.clip(self._probas[bar_idx], 0.01, 0.9999))
 
-        if direction > 0:
-            if self.tp_pct is not None and self.tp_pct > 0:
-                kwargs["tp"] = close_price * (1.0 + float(self.tp_pct))
-            if self.sl_pct is not None and self.sl_pct > 0:
-                kwargs["sl"] = close_price * (1.0 - float(self.sl_pct))
-        elif direction < 0:
-            if self.tp_pct is not None and self.tp_pct > 0:
-                kwargs["tp"] = close_price * (1.0 - float(self.tp_pct))
-            if self.sl_pct is not None and self.sl_pct > 0:
-                kwargs["sl"] = close_price * (1.0 + float(self.sl_pct))
+        # Only pre-attach Close-based TP/SL when filling on signal bar close;
+        # next-open orders anchor TP/SL to trade.entry_price once filled.
+        if self._is_trade_on_close():
+            if direction > 0:
+                if self.tp_pct is not None and self.tp_pct > 0:
+                    kwargs["tp"] = close_price * (1.0 + float(self.tp_pct))
+                if self.sl_pct is not None and self.sl_pct > 0:
+                    kwargs["sl"] = close_price * (1.0 - float(self.sl_pct))
+            elif direction < 0:
+                if self.tp_pct is not None and self.tp_pct > 0:
+                    kwargs["tp"] = close_price * (1.0 - float(self.tp_pct))
+                if self.sl_pct is not None and self.sl_pct > 0:
+                    kwargs["sl"] = close_price * (1.0 + float(self.sl_pct))
         return kwargs
+
+    def _anchor_open_trades_tp_sl(self) -> None:
+        """Anchor TP/SL barriers to fill price for next-open executions."""
+        if self._is_trade_on_close():
+            return
+
+        has_tp = self.tp_pct is not None and float(self.tp_pct) > 0.0
+        has_sl = self.sl_pct is not None and float(self.sl_pct) > 0.0
+        if not (has_tp or has_sl):
+            return
+
+        tp_pct = float(self.tp_pct) if has_tp else 0.0
+        sl_pct = float(self.sl_pct) if has_sl else 0.0
+
+        for trade in self.trades:
+            entry_price = float(trade.entry_price)
+            if trade.is_long:
+                if has_tp and trade.tp is None:
+                    trade.tp = entry_price * (1.0 + tp_pct)
+                if has_sl and trade.sl is None:
+                    trade.sl = entry_price * (1.0 - sl_pct)
+            else:
+                if has_tp and trade.tp is None:
+                    trade.tp = entry_price * (1.0 - tp_pct)
+                if has_sl and trade.sl is None:
+                    trade.sl = entry_price * (1.0 + sl_pct)
 
     def next(self) -> None:
         bar_idx = len(self.data) - 1
@@ -273,6 +305,8 @@ class SignalStrategy(Strategy):
                 self.position.close()
                 self._reset_position_state()
                 return
+
+            self._anchor_open_trades_tp_sl()
 
         # 2. Evaluate causal signal at current bar
         direction = _decision_to_direction(self._decisions[bar_idx], self._schema)

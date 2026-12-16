@@ -325,3 +325,314 @@ def test_signal_strategy_naive_dataframe_with_t1_column():
     assert len(trades) == 1
     assert trades.iloc[0]["EntryBar"] == 5
     assert trades.iloc[0]["ExitBar"] == 11
+
+
+def test_signal_strategy_next_open_gap_up_anchors_tp_sl_to_fill_price():
+    """Under trade_on_close=False, gap-up above bar_t.Close*(1+tp_pct) anchors TP/SL to entry_price."""
+    dates = pd.date_range("2023-01-01", periods=10, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                110.0,
+                111.0,
+                113.0,
+                115.0,
+                115.0,
+            ],
+            "High": [
+                101.0,
+                101.0,
+                101.0,
+                101.0,
+                101.0,
+                112.0,
+                114.0,
+                116.5,
+                116.0,
+                116.0,
+            ],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 109.0, 110.0, 112.0, 114.0, 114.0],
+            "Close": [
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                100.0,
+                111.0,
+                113.0,
+                116.0,
+                115.0,
+                115.0,
+            ],
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.002,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    stats = bt.run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.05)
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["EntryBar"] == 5
+    assert trade["EntryPrice"] == pytest.approx(110.0)
+    # Must NOT exit on entry bar 5 at a commission loss; TP anchored to 110.0 * 1.05 = 115.5 hits on bar 7
+    assert trade["ExitBar"] == 7
+    assert trade["TP"] == pytest.approx(110.0 * 1.05)
+    assert trade["SL"] == pytest.approx(110.0 * 0.95)
+    assert trade["ExitPrice"] == pytest.approx(110.0 * 1.05)
+    assert trade["PnL"] > 0.0
+
+
+def test_signal_strategy_next_open_gap_up_anchors_sl_to_fill_price():
+    """Under trade_on_close=False, long SL anchors to fill price rather than stale signal Close."""
+    dates = pd.date_range("2023-01-01", periods=9, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 108.0, 107.0, 107.0],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 111.0, 108.5, 108.0, 108.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 109.0, 103.0, 106.0, 106.0],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 110.0, 104.0, 107.0, 107.0],
+            "Volume": np.full(9, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    stats = bt.run(label_schema=LabelSchema.BINARY, tp_pct=0.10, sl_pct=0.05)
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["EntryBar"] == 5
+    # Fill SL = 110 * 0.95 = 104.5 (hit on bar 6 Low=103.0), whereas Close[4]*0.95 = 95.0 would not trigger
+    assert trade["ExitBar"] == 6
+    assert trade["SL"] == pytest.approx(110.0 * 0.95)
+    assert trade["ExitPrice"] == pytest.approx(110.0 * 0.95)
+
+
+def test_signal_strategy_next_open_short_gap_down_anchors_tp_sl_to_fill_price():
+    """Under trade_on_close=False, short gap-down below Close*(1-tp_pct) anchors TP/SL to entry_price."""
+    dates = pd.date_range("2023-01-01", periods=10, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 89.0, 87.0, 86.0, 86.0],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 91.0, 90.0, 88.0, 87.0, 87.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 89.0, 86.0, 85.0, 85.5, 85.5],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 89.5, 87.0, 86.0, 86.0, 86.0],
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(
+        ohlcv, events, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.002,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    stats = bt.run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.05,
+        sl_pct=0.05,
+    )
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["Size"] < 0
+    assert trade["EntryBar"] == 5
+    assert trade["EntryPrice"] == pytest.approx(90.0)
+    # Short TP = 90.0 * 0.95 = 85.5 hits on bar 7 (Low=85.0), not immediately on bar 5
+    assert trade["ExitBar"] == 7
+    assert trade["TP"] == pytest.approx(90.0 * 0.95)
+    assert trade["SL"] == pytest.approx(90.0 * 1.05)
+    assert trade["ExitPrice"] == pytest.approx(90.0 * 0.95)
+    assert trade["PnL"] > 0.0
+
+
+def test_signal_strategy_next_open_short_gap_down_anchors_sl_to_fill_price():
+    """Under trade_on_close=False, short SL anchors to fill price rather than stale signal Close."""
+    dates = pd.date_range("2023-01-01", periods=9, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 92.0, 93.0, 93.0],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 91.0, 95.5, 94.0, 94.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 89.0, 91.5, 92.0, 92.0],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 90.0, 95.0, 93.0, 93.0],
+            "Volume": np.full(9, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(
+        ohlcv, events, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    stats = bt.run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.10,
+        sl_pct=0.05,
+    )
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["EntryBar"] == 5
+    # Fill SL = 90 * 1.05 = 94.5 (hit on bar 6 High=95.5), whereas Close[4]*1.05 = 105.0 would not trigger
+    assert trade["ExitBar"] == 6
+    assert trade["SL"] == pytest.approx(90.0 * 1.05)
+    assert trade["ExitPrice"] == pytest.approx(90.0 * 1.05)
+
+
+def test_signal_strategy_trade_on_close_preserves_close_based_tp_sl():
+    """trade_on_close=True must preserve Close-based TP/SL targets for both long and short."""
+    dates = pd.date_range("2023-01-01", periods=8, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 102.0, 103.0, 103.0],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 106.0, 104.0, 104.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 101.0, 102.0, 102.0],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 104.0, 103.0, 103.0],
+            "Volume": np.full(8, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=True,
+        finalize_trades=True,
+    )
+    stats = bt.run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.05)
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    assert trade["EntryBar"] == 4
+    assert trade["EntryPrice"] == pytest.approx(100.0)
+    assert trade["TP"] == pytest.approx(105.0)
+    assert trade["SL"] == pytest.approx(95.0)
+    assert trade["ExitBar"] == 5
+    assert trade["ExitPrice"] == pytest.approx(105.0)
+
+    # Also verify short direction under trade_on_close=True
+    ohlcv_short = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 98.0, 97.0, 97.0],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 99.0, 98.0, 98.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 94.0, 96.0, 96.0],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 96.0, 97.0, 97.0],
+            "Volume": np.full(8, 1000.0),
+        },
+        index=dates,
+    )
+    events_short = pd.DataFrame(
+        {"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]])
+    )
+    projected_short = project_signals_to_bars(
+        ohlcv_short, events_short, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+    bt_short = Backtest(
+        projected_short,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=True,
+        finalize_trades=True,
+    )
+    stats_short = bt_short.run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.05,
+        sl_pct=0.05,
+    )
+    trades_short = stats_short._trades
+    assert len(trades_short) == 1
+    trade_s = trades_short.iloc[0]
+    assert trade_s["Size"] < 0
+    assert trade_s["EntryBar"] == 4
+    assert trade_s["EntryPrice"] == pytest.approx(100.0)
+    assert trade_s["TP"] == pytest.approx(95.0)
+    assert trade_s["SL"] == pytest.approx(105.0)
+    assert trade_s["ExitBar"] == 5
+    assert trade_s["ExitPrice"] == pytest.approx(95.0)
+
+
+def test_signal_strategy_next_open_with_spread_anchors_tp_to_adjusted_entry_price():
+    """With spread > 0 and trade_on_close=False, TP/SL anchor to spread-adjusted entry_price."""
+    dates = pd.date_range("2023-01-01", periods=9, freq="D", tz="UTC")
+    ohlcv = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 103.0, 104.5, 106.5],
+            "High": [101.0, 101.0, 101.0, 101.0, 101.0, 101.0, 105.5, 107.0, 107.0],
+            "Low": [99.0, 99.0, 99.0, 99.0, 99.0, 99.0, 102.0, 104.0, 105.5],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 100.5, 104.5, 106.5, 106.5],
+            "Volume": np.full(9, 1000.0),
+        },
+        index=dates,
+    )
+    events = pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]]))
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+
+    spread = 0.01
+    bt = Backtest(
+        projected,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        spread=spread,
+        trade_on_close=False,
+        finalize_trades=True,
+    )
+    stats = bt.run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.05)
+    trades = stats._trades
+    assert len(trades) == 1
+    trade = trades.iloc[0]
+    expected_entry = 100.0 * (1.0 + spread)
+    assert trade["EntryPrice"] == pytest.approx(expected_entry)
+    assert trade["TP"] == pytest.approx(expected_entry * 1.05)
+    assert trade["SL"] == pytest.approx(expected_entry * 0.95)
+    # Bar 6 High=105.5 exceeds unadjusted 105.0 but stays below spread-adjusted 106.05
+    assert trade["ExitBar"] == 7
+    assert trade["ExitPrice"] == pytest.approx(expected_entry * 1.05)

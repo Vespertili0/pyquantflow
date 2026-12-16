@@ -216,13 +216,12 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
         X: pd.DataFrame,
         proba_entropy: np.ndarray,
         primary_preds: np.ndarray,
-    ) -> np.ndarray:
-        sec_features = X[list(self.secondary_features)].to_numpy()
+    ) -> pd.DataFrame:
+        sec_df = X[list(self.secondary_features)].copy()
         if self.include_primary_pred:
-            return np.hstack(
-                [sec_features, primary_preds.reshape(-1, 1), proba_entropy]
-            )
-        return np.hstack([sec_features, proba_entropy])
+            sec_df["primary_pred"] = np.asarray(primary_preds).ravel()
+        sec_df["primary_entropy"] = np.asarray(proba_entropy).ravel()
+        return sec_df
 
     @staticmethod
     def _extract_valid_classes(est) -> np.ndarray | None:
