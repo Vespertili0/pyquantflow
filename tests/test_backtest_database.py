@@ -206,9 +206,40 @@ def test_legacy_migration_with_existing_duplicates_warns_without_crashing(
     conn.commit()
     conn.close()
 
-    with caplog.at_level("WARNING"):
-        with BacktestDatabaseManager(str(db_file)) as db:
-            rows = db.load_results(batch_run_name="old_run")
-            assert len(rows) == 2
+    with caplog.at_level("WARNING"), BacktestDatabaseManager(str(db_file)) as db:
+        rows = db.load_results(batch_run_name="old_run")
+        assert len(rows) == 2
 
     assert any("duplicate legacy rows" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.offline
+def test_save_result_commit_false_participates_in_outer_transaction():
+    """save_result(..., commit=False) must defer commit to an outer `with db.conn:` block."""
+    with BacktestDatabaseManager(":memory:") as db:
+        with pytest.raises(RuntimeError, match="abort"), db.conn:
+            db.save_result("AAPL", {"Return [%]": 5.0}, "tx_run", commit=False)
+            raise RuntimeError("abort")
+
+        assert db.load_results(batch_run_name="tx_run") == []
+
+
+def test_file_backed_enables_wal_and_busy_timeout(tmp_path):
+    """Disk-backed BacktestDatabaseManager connections must enable WAL mode and busy_timeout."""
+    db_file = tmp_path / "wal_concurrency.db"
+    with BacktestDatabaseManager(str(db_file)) as db:
+        journal_mode = db.conn.execute("PRAGMA journal_mode").fetchone()[0]
+        busy_timeout = db.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert str(journal_mode).lower() == "wal"
+        assert int(busy_timeout) >= 5000
+
+
+@pytest.mark.offline
+def test_in_memory_db_preserves_pragmas_compatibility():
+    """In-memory connection variants must initialise cleanly without WAL errors."""
+    for mem_dsn in (":memory:", "file::memory:?cache=shared"):
+        with BacktestDatabaseManager(mem_dsn) as db:
+            db.save_result("MEM", {"Return [%]": 1.0}, "mem_run")
+            rows = db.load_results(batch_run_name="mem_run")
+            assert len(rows) == 1
+            assert rows[0]["ticker"] == "MEM"

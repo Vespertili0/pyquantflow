@@ -678,9 +678,11 @@ class BatchBacktester:
         return self.results["average_metrics"]
 
     def save_batch_results(self, batch_run_name: str | None = None) -> str | None:
-        """Persist valid batch backtest results and execution metadata to SQLite.
+        """Persist valid batch backtest results and execution metadata atomically to SQLite.
 
-        Error entries are excluded from database persistence.
+        Error entries are excluded from database persistence. If any serialisation or
+        database error occurs mid-batch, the entire ``batch_run_name`` transaction is
+        rolled back.
 
         Args:
             batch_run_name: Optional explicit unique run name. When omitted, a UTC
@@ -689,7 +691,7 @@ class BatchBacktester:
         Returns:
             The persisted ``batch_run_name``, or ``None`` if no results are available.
         """
-        if not self.results or not self.strategy_class:
+        if not self.results_db or not self.results or not self.strategy_class:
             logger.info("No results to save.")
             return None
 
@@ -698,18 +700,21 @@ class BatchBacktester:
             ts = datetime.now(UTC).strftime("%Y-%m-%dT%H-%M-%S_%fZ")
             batch_run_name = f"{ts}_{self.strategy_class.__name__}"
 
-        for ticker, result in individual_results.items():
-            if not isinstance(result, dict) or "Error" in result:
-                logger.warning(
-                    "Skipping persistence of failed backtest result for '%s'.", ticker
+        with self.results_db.conn:
+            for ticker, result in individual_results.items():
+                if not isinstance(result, dict) or "Error" in result:
+                    logger.warning(
+                        "Skipping persistence of failed backtest result for '%s'.",
+                        ticker,
+                    )
+                    continue
+                self.results_db.save_result(
+                    ticker,
+                    result,
+                    batch_run_name,
+                    metadata=self._last_execution_metadata,
+                    commit=False,
                 )
-                continue
-            self.results_db.save_result(
-                ticker,
-                result,
-                batch_run_name,
-                metadata=self._last_execution_metadata,
-            )
 
         return batch_run_name
 

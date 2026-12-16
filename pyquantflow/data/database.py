@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 from datetime import UTC, datetime
+from itertools import repeat
 
 import numpy as np
 import pandas as pd
@@ -291,6 +292,13 @@ class DatabaseManager:
                 start_arg,
                 clip_to_start=(start_date is not None),
             )
+            failed_chunks = df.attrs.get("failed_chunks") if df is not None else None
+            if failed_chunks:
+                logger.warning(
+                    f"Initial fetch for {ticker} had {len(failed_chunks)} failed "
+                    f"chunk(s) ({failed_chunks}). Aborting ticker registration."
+                )
+                return
             df = self._sanitise_ohlcv(df)
         except _FETCH_ERRORS as exc:
             logger.error(f"Error fetching data for {ticker}: {type(exc).__name__}")
@@ -303,7 +311,7 @@ class DatabaseManager:
         cursor.execute(self._SQL_INSERT_TICKER, (ticker, interval, datetime.now(UTC)))
         ticker_id = cursor.lastrowid
 
-        self._insert_price_data(ticker_id, df)
+        self._insert_price_data(ticker_id, df, already_sanitised=True)
 
         if commit:
             self.conn.commit()
@@ -430,7 +438,7 @@ class DatabaseManager:
         cursor.execute("SAVEPOINT split_refresh")
         try:
             cursor.execute("DELETE FROM price_data WHERE ticker_id = ?", (ticker_id,))
-            self._insert_price_data(ticker_id, full_df)
+            self._insert_price_data(ticker_id, full_df, already_sanitised=True)
             cursor.execute(self._SQL_UPDATE_TICKER_TIME, (datetime.now(UTC), ticker_id))
             cursor.execute("RELEASE SAVEPOINT split_refresh")
         except Exception:
@@ -479,7 +487,7 @@ class DatabaseManager:
                 return
 
             if not df.empty:
-                self._insert_price_data(ticker_id, df)
+                self._insert_price_data(ticker_id, df, already_sanitised=True)
                 cursor.execute(
                     self._SQL_UPDATE_TICKER_TIME, (datetime.now(UTC), ticker_id)
                 )
@@ -519,7 +527,7 @@ class DatabaseManager:
             logger.info(f"No new data after filtering for {ticker}.")
             return
 
-        self._insert_price_data(ticker_id, new_data)
+        self._insert_price_data(ticker_id, new_data, already_sanitised=True)
 
         cursor.execute(self._SQL_UPDATE_TICKER_TIME, (datetime.now(UTC), ticker_id))
 
@@ -559,8 +567,12 @@ class DatabaseManager:
             for row in cursor.fetchall():
                 max_datetimes[row[0]] = row[1]
 
-        # 3. Perform the updates
+        # 3. Perform the updates inside per-ticker SQLite savepoints
+        if unique_tickers and not self.conn.in_transaction:
+            self.conn.execute("BEGIN")
+
         for ticker in unique_tickers:
+            cursor.execute("SAVEPOINT batch_ticker")
             try:
                 if ticker not in ticker_info:
                     logger.warning(
@@ -579,33 +591,45 @@ class DatabaseManager:
                         skip_max_date_lookup=True,
                     )
             except _BATCH_ERRORS as exc:
+                cursor.execute("ROLLBACK TO SAVEPOINT batch_ticker")
+                cursor.execute("RELEASE SAVEPOINT batch_ticker")
                 logger.error(f"Error updating {ticker} in batch: {type(exc).__name__}")
+            except Exception:
+                cursor.execute("ROLLBACK TO SAVEPOINT batch_ticker")
+                cursor.execute("RELEASE SAVEPOINT batch_ticker")
+                raise
+            else:
+                cursor.execute("RELEASE SAVEPOINT batch_ticker")
 
         self.conn.commit()
         logger.info(f"Batch update completed for {len(unique_tickers)} tickers.")
 
-    def _insert_price_data(self, ticker_id, df):
-        clean = self._sanitise_ohlcv(df)
-        if clean.empty:
-            return
+    def _insert_price_data(
+        self, ticker_id, df, already_sanitised: bool = False
+    ) -> None:
+        if already_sanitised:
+            if df is None or df.empty:
+                return
+            clean = df
+        else:
+            clean = self._sanitise_ohlcv(df)
+            if clean.empty:
+                return
 
         # Canonical UTC ISO-8601 serialisation guarantees lexicographical
         # ordering in SQLite MAX(datetime) and ORDER BY datetime queries.
         dt_strings = [self._format_utc_iso(ts) for ts in clean.index]
 
-        df_to_save = pd.DataFrame(
-            {
-                "ticker_id": [ticker_id] * len(clean),
-                "datetime": dt_strings,
-                "open": clean["Open"].to_numpy(dtype=np.float64),
-                "high": clean["High"].to_numpy(dtype=np.float64),
-                "low": clean["Low"].to_numpy(dtype=np.float64),
-                "close": clean["Close"].to_numpy(dtype=np.float64),
-                "volume": clean["Volume"].to_numpy(dtype=np.float64),
-            }
+        data_to_insert = zip(
+            repeat(ticker_id, len(clean)),
+            dt_strings,
+            clean["Open"].to_numpy(dtype=np.float64),
+            clean["High"].to_numpy(dtype=np.float64),
+            clean["Low"].to_numpy(dtype=np.float64),
+            clean["Close"].to_numpy(dtype=np.float64),
+            clean["Volume"].to_numpy(dtype=np.float64),
+            strict=True,
         )
-
-        data_to_insert = list(df_to_save.itertuples(index=False, name=None))
         self.conn.executemany(self._SQL_INSERT_PRICE_DATA, data_to_insert)
 
     def get_data(self, ticker):
