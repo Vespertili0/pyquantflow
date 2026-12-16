@@ -1043,5 +1043,181 @@ def test_build_quarterly_time_dict_caps_current_year_at_current_quarter():
         )
 
 
+# =====================================================================
+# AGY-101 Regression Tests: Partial Downloads, SAVEPOINTs & Sanitisation
+# =====================================================================
+
+
+@pytest.mark.offline
+def test_add_ticker_aborts_on_partial_quarterly_failed_chunks():
+    """
+    When fetch_quarterly_data returns partial quarters with non-empty
+    attrs['failed_chunks'], add_ticker must abort without writing a tickers row,
+    stamping last_updated, or inserting partial price_data rows.
+    """
+    dates = pd.date_range("2023-01-02", periods=3, freq="1h", tz="UTC")
+    partial_df = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0, 12.0],
+            "High": [11.0, 12.0, 13.0],
+            "Low": [9.0, 10.0, 11.0],
+            "Close": [10.5, 11.5, 12.5],
+            "Volume": [100.0, 200.0, 300.0],
+        },
+        index=dates,
+    )
+    partial_df.attrs["failed_chunks"] = [(2023, 2, "RuntimeError")]
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch(
+            "pyquantflow.data.database.fetch_quarterly_data", return_value=partial_df
+        ),
+    ):
+        db.add_ticker("PARTIAL_ADD.AX", start_date="2023-01-01", interval="1h")
+
+        ticker_row = db.conn.execute(
+            "SELECT id, last_updated FROM tickers WHERE ticker = ?",
+            ("PARTIAL_ADD.AX",),
+        ).fetchone()
+        assert ticker_row is None
+        price_count = db.conn.execute("SELECT COUNT(*) FROM price_data").fetchone()[0]
+        assert price_count == 0
+
+
+@pytest.mark.offline
+def test_add_ticker_aborts_on_empty_df_with_failed_chunks():
+    """
+    When all quarters fail and fetch_quarterly_data returns an empty DataFrame
+    with non-empty attrs['failed_chunks'], add_ticker must insert zero rows.
+    """
+    empty_failed = pd.DataFrame()
+    empty_failed.attrs["failed_chunks"] = [(2023, 1, "OSError")]
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch(
+            "pyquantflow.data.database.fetch_quarterly_data", return_value=empty_failed
+        ),
+    ):
+        db.add_ticker("EMPTY_FAIL.AX", start_date="2023-01-01", interval="1h")
+
+        assert (
+            db.conn.execute(
+                "SELECT id FROM tickers WHERE ticker = ?", ("EMPTY_FAIL.AX",)
+            ).fetchone()
+            is None
+        )
+        assert db.conn.execute("SELECT COUNT(*) FROM price_data").fetchone()[0] == 0
+
+
+@pytest.mark.offline
+def test_update_tickers_batch_savepoint_rolls_back_failing_ticker_only():
+    """
+    A mid-batch sqlite3.OperationalError inside _insert_price_data for one new
+    ticker must roll back only that ticker via SAVEPOINT, leaving zero orphaned
+    tickers rows while committing sibling tickers in the batch.
+    """
+    dates = pd.date_range("2023-01-02", periods=2, freq="1h", tz="UTC")
+    valid_df = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0],
+            "High": [11.0, 12.0],
+            "Low": [9.0, 10.0],
+            "Close": [10.5, 11.5],
+            "Volume": [100.0, 200.0],
+        },
+        index=dates,
+    )
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.fetch_quarterly_data", return_value=valid_df),
+    ):
+        real_insert = db._insert_price_data
+        call_count = 0
+
+        def flaky_insert(ticker_id, df, already_sanitised=False):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 2:
+                raise sqlite3.OperationalError("simulated disk error on second ticker")
+            return real_insert(ticker_id, df, already_sanitised=already_sanitised)
+
+        with patch.object(db, "_insert_price_data", side_effect=flaky_insert):
+            db.update_tickers_batch(["GOOD1.AX", "FAIL.AX", "GOOD2.AX"])
+
+        assert not db.conn.in_transaction
+        persisted_tickers = {
+            row[0] for row in db.conn.execute("SELECT ticker FROM tickers").fetchall()
+        }
+        assert persisted_tickers == {"GOOD1.AX", "GOOD2.AX"}
+        assert "FAIL.AX" not in persisted_tickers
+        assert len(db.get_data("GOOD1.AX")) == 2
+        assert len(db.get_data("GOOD2.AX")) == 2
+        assert db.conn.execute("SELECT COUNT(*) FROM price_data").fetchone()[0] == 4
+
+
+@pytest.mark.offline
+def test_insert_price_data_single_pass_sanitisation_and_zip_insertion(
+    oracle_f_split_seam,
+):
+    """
+    Callers that already sanitised OHLCV data must pass already_sanitised=True
+    to _insert_price_data so _sanitise_ohlcv runs only once per fetch, while
+    direct calls defaulting to already_sanitised=False still sanitise.
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch.object(db, "_sanitise_ohlcv", wraps=db._sanitise_ohlcv) as spy_sanitise,
+    ):
+        with patch(
+            "pyquantflow.data.database.yf.download",
+            return_value=oracle_f_split_seam.pre_split.copy(),
+        ):
+            db.add_ticker("SINGLE.AX", start_date="2023-01-02", interval="1d")
+        assert spy_sanitise.call_count == 1
+
+        spy_sanitise.reset_mock()
+        inc_dates = pd.date_range("2023-01-04", periods=2, freq="1D", tz="UTC")
+        inc_df = pd.DataFrame(
+            {
+                "Open": [204.0, 206.0],
+                "High": [205.0, 207.0],
+                "Low": [203.0, 205.0],
+                "Close": [204.0, 206.0],
+                "Volume": [1000.0, 1200.0],
+            },
+            index=inc_dates,
+        )
+        with patch("pyquantflow.data.database.yf.download", return_value=inc_df):
+            db.update_ticker("SINGLE.AX")
+        assert spy_sanitise.call_count == 1
+
+        spy_sanitise.reset_mock()
+        with patch(
+            "pyquantflow.data.database.yf.download",
+            side_effect=[
+                oracle_f_split_seam.post_split_overlap.copy(),
+                oracle_f_split_seam.expected_adjusted.copy(),
+            ],
+        ):
+            db.update_ticker("SINGLE.AX")
+        # 1 for incremental check + 1 for full-history refresh (never 3 or 4)
+        assert spy_sanitise.call_count == 2
+
+        # Direct _insert_price_data without already_sanitised still sanitises
+        spy_sanitise.reset_mock()
+        cursor = db.conn.cursor()
+        cursor.execute(db._SQL_INSERT_TICKER, ("DIRECT.AX", "1d", "2023-01-01"))
+        direct_id = cursor.lastrowid
+        dirty_df = inc_df.copy()
+        dirty_df.iloc[0, dirty_df.columns.get_loc("Close")] = np.nan
+        db._insert_price_data(direct_id, dirty_df)
+        db.conn.commit()
+        assert spy_sanitise.call_count == 1
+        assert len(db.get_data("DIRECT.AX")) == 1
+
+
 if __name__ == "__main__":
     unittest.main()
