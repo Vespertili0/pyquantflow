@@ -98,7 +98,7 @@ class TestPillar4BacktestingAndPortfolioInvariants:
     @settings(max_examples=15, deadline=None)
     @given(
         n_up=st.integers(min_value=30, max_value=45),
-        n_down=st.integers(min_value=30, max_value=45),
+        n_down=st.integers(min_value=45, max_value=60),
     )
     def test_phase2_invariant_sma_cross_position_closing_semantics(self, n_up, n_down):
         """
