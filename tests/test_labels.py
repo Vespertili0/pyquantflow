@@ -204,12 +204,122 @@ class TestTripleBarrier:
         assert pd.isna(df_inc["t1"].iloc[0])
         assert np.isnan(df_inc["tbl_return"].iloc[0])
 
-        # Tie-breaking conservative rule (SL wins)
-        prices_tie = pd.Series([100.0, 105.0, 100.0, 100.0, 100.0], index=dates[:5])
-        sl_tie = pd.Series([110.0] * 5, index=dates[:5])
-        df_tie = apply_triple_barrier(prices_tie, sl_tie, tp_mult=1.0, horizon=3)
+        # Tie-breaking conservative rule (SL wins when valid sl < entry < tp
+        # barriers are both breached intrabar on the same forward bar)
+        prices_tie = pd.Series([100.0] * 5, index=dates[:5])
+        high_tie = pd.Series([100.0, 112.0, 100.0, 100.0, 100.0], index=dates[:5])
+        low_tie = pd.Series([100.0, 88.0, 100.0, 100.0, 100.0], index=dates[:5])
+        sl_tie = pd.Series([90.0] * 5, index=dates[:5])
+        df_tie = apply_triple_barrier(
+            prices_tie,
+            sl_tie,
+            tp_mult=1.0,
+            horizon=3,
+            high_col=high_tie,
+            low_col=low_tie,
+        )
         assert df_tie["label"].iloc[0] == 0
         assert df_tie["t1"].iloc[0] == dates[1]
+        assert df_tie["tbl_return"].iloc[0] == pytest.approx(90.0 / 100.0 - 1.0)
+
+    def test_flat_halted_price_series_zero_width_barriers_resolve_to_timeout(self):
+        """
+        Halted/flat price series (rolling volatility == 0.0) produce zero-width
+        barriers (sl == price == tp) and must resolve to timeout (1) over the
+        full holding horizon rather than triggering false bar +1 SL hits (0).
+        """
+        n = 15
+        horizon = 4
+        dates = pd.date_range("2023-01-01", periods=n, freq="1D", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "Open": 100.0,
+                "High": 100.0,
+                "Low": 100.0,
+                "Close": 100.0,
+            },
+            index=dates,
+        )
+        factory = TripleBarrierLabelFactory(
+            pt_mult=1.0, sl_mult=1.0, horizon=horizon, vol_span=5
+        )
+        res = factory.generate_labels(df)
+
+        # Bars 0..1 have NaN EWMA volatility (pct_change is NaN at bar 0; std needs >=2 returns)
+        assert res["label"].iloc[:2].isna().all()
+        assert res["t1"].iloc[:2].isna().all()
+
+        # Bars 2 .. n - horizon - 1 have 0.0 volatility and full horizon -> timeout (1)
+        full_slice = slice(2, n - horizon)
+        expected_t1 = pd.Series(
+            dates[2 + horizon :].to_numpy(),
+            index=dates[full_slice],
+            dtype="datetime64[ns, UTC]",
+            name="t1",
+        )
+        np.testing.assert_array_equal(res["label"].iloc[full_slice].to_numpy(), 1.0)
+        pd.testing.assert_series_equal(res["t1"].iloc[full_slice], expected_t1)
+        np.testing.assert_allclose(
+            res["tbl_return"].iloc[full_slice].to_numpy(), 0.0, atol=1e-12
+        )
+
+        # Incomplete trailing horizon bars remain NaN / NaT
+        assert res["label"].iloc[n - horizon :].isna().all()
+        assert res["t1"].iloc[n - horizon :].isna().all()
+
+    def test_zero_width_and_inverted_barriers_masked_in_apply_triple_barrier(self):
+        """
+        apply_triple_barrier must mask hits where sl_arr >= prices or tp_arr <= prices
+        so zero-width and inverted barriers fall through to timeout (1).
+        """
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, 102.0, 98.0, 101.0, 99.0, 100.0], index=dates)
+
+        # Zero-width barriers (sl == price == tp) even when subsequent bars move
+        res_zero = apply_triple_barrier(
+            prices=prices,
+            sl_col=prices.copy(),
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=prices.copy(),
+        )
+        assert res_zero["label"].iloc[0] == 1.0
+        assert res_zero["t1"].iloc[0] == dates[3]
+        assert res_zero["tbl_return"].iloc[0] == pytest.approx(101.0 / 100.0 - 1.0)
+
+        # Inverted barriers (sl > price and tp < price)
+        res_inv = apply_triple_barrier(
+            prices=prices,
+            sl_col=prices + 5.0,
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=prices - 5.0,
+        )
+        assert res_inv["label"].iloc[0] == 1.0
+        assert res_inv["t1"].iloc[0] == dates[3]
+
+        # Single-sided zero-width TP (sl < price, tp == price) must not trigger false TP
+        res_zero_tp = apply_triple_barrier(
+            prices=prices,
+            sl_col=prices * 0.90,
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=prices.copy(),
+        )
+        assert res_zero_tp["label"].iloc[0] == 1.0
+        assert res_zero_tp["t1"].iloc[0] == dates[3]
+
+        # Horizon == 0 resolves immediately to timeout at t0
+        res_h0 = apply_triple_barrier(
+            prices=prices,
+            sl_col=prices * 0.95,
+            tp_mult=1.0,
+            horizon=0,
+            tp_col=prices * 1.05,
+        )
+        np.testing.assert_array_equal(res_h0["label"].to_numpy(), 1.0)
+        assert res_h0["t1"].equals(pd.Series(dates, index=dates, name="t1"))
+        np.testing.assert_allclose(res_h0["tbl_return"].to_numpy(), 0.0, atol=1e-12)
 
 
 # =====================================================================
