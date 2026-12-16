@@ -279,6 +279,86 @@ class TestCholeskyOLSSolver:
         assert np.isnan(out[2])
         np.testing.assert_allclose(out[3], expected_ok, rtol=1e-12, atol=1e-12)
 
+    def test_near_collinear_exceeding_cond_1e12_returns_nan(self):
+        """
+        Verify ``_solve_ols_moment_stats`` rejects ``cond(X'X) > 1e12`` (where
+        ``chol_diag`` scales as ``sqrt(eigenvalues(X'X))``) whilst preserving
+        valid moderately conditioned inputs.
+        """
+        rng = np.random.default_rng(99)
+        x0 = rng.normal(size=40)
+        noise = rng.normal(size=40)
+        y_col = (2.0 * x0 + rng.normal(scale=0.1, size=40)).reshape(-1, 1)
+
+        with jax.enable_x64():
+            for eps in (1e-6, 1e-8):
+                x1_bad = x0 + eps * noise
+                x_bad = np.column_stack([x0, x1_bad])
+                assert np.linalg.cond(x_bad.T @ x_bad) > 1e12
+                t_bad = float(
+                    _solve_ols_moment_stats(
+                        jnp.array(x_bad.T @ x_bad),
+                        jnp.array(x_bad.T @ y_col),
+                        jnp.array([[float((y_col.T @ y_col)[0, 0])]]),
+                        40,
+                    )
+                )
+                assert np.isnan(t_bad), f"Expected NaN for eps={eps}, got {t_bad}"
+
+            x1_ok = x0 + 2e-6 * noise
+            x_ok = np.column_stack([x0, x1_ok])
+            assert np.linalg.cond(x_ok.T @ x_ok) < 1e12
+            t_ok = float(
+                _solve_ols_moment_stats(
+                    jnp.array(x_ok.T @ x_ok),
+                    jnp.array(x_ok.T @ y_col),
+                    jnp.array([[float((y_col.T @ y_col)[0, 0])]]),
+                    40,
+                )
+            )
+            assert np.isfinite(t_ok)
+
+    def test_small_scale_invariance_and_exact_fit_cancellation(self):
+        """
+        Verify scale-invariant standard error guarding preserves tiny-magnitude
+        valid OLS t-statistics whilst rejecting exact linear combinations.
+        """
+        rng = np.random.default_rng(123)
+        x_mat = rng.normal(size=(30, 2))
+        y_unit = (1.5 * x_mat[:, 0] + rng.normal(scale=0.2, size=30)).reshape(-1, 1)
+        y_tiny = y_unit * 1e-12
+        y_exact = (1000.0 * x_mat[:, 0] + 500.0 * x_mat[:, 1]).reshape(-1, 1)
+
+        with jax.enable_x64():
+            xx = jnp.array(x_mat.T @ x_mat)
+            t_unit = float(
+                _solve_ols_moment_stats(
+                    xx,
+                    jnp.array(x_mat.T @ y_unit),
+                    jnp.array([[float((y_unit.T @ y_unit)[0, 0])]]),
+                    30,
+                )
+            )
+            t_tiny = float(
+                _solve_ols_moment_stats(
+                    xx,
+                    jnp.array(x_mat.T @ y_tiny),
+                    jnp.array([[float((y_tiny.T @ y_tiny)[0, 0])]]),
+                    30,
+                )
+            )
+            t_exact = float(
+                _solve_ols_moment_stats(
+                    xx,
+                    jnp.array(x_mat.T @ y_exact),
+                    jnp.array([[float((y_exact.T @ y_exact)[0, 0])]]),
+                    30,
+                )
+            )
+
+        np.testing.assert_allclose(t_unit, t_tiny, rtol=1e-12, atol=1e-12)
+        assert np.isnan(t_exact)
+
 
 class TestMaxWindowAndParity:
     """Parity and bounded-lookback contract tests for ``get_sadf_jax``."""
@@ -478,9 +558,9 @@ class TestMaxWindowAndParity:
             vmapped = real_vmap(fun, *args, **kwargs)
             if fun is _solve_ols_moment_stats:
 
-                def _wrapper(xx_w, xy_w, yy_w, lengths_w):
-                    observed_batch_sizes.append(int(xx_w.shape[0]))
-                    return vmapped(xx_w, xy_w, yy_w, lengths_w)
+                def _wrapper(*vmap_args):
+                    observed_batch_sizes.append(int(vmap_args[0].shape[0]))
+                    return vmapped(*vmap_args)
 
                 return _wrapper
             return vmapped
@@ -522,6 +602,85 @@ class TestMaxWindowAndParity:
             log_prices, model="linear", lags=1, min_length=12, max_window=np.int64(20)
         )
         np.testing.assert_allclose(res_py.to_numpy(), res_np.to_numpy(), equal_nan=True)
+
+    @pytest.mark.parametrize("max_window", [None, 20])
+    def test_volatile_prefix_flat_tail_rejects_rank_deficient_and_exact_windows(
+        self, max_window
+    ):
+        """
+        Regression test for 400-bar volatile prefix + 40-bar flat tail under both
+        unbounded and bounded ``max_window``: flat rank-deficient windows and
+        prefix-sum exact-fit transition spikes must be masked rather than leaking.
+        """
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2024-01-01", periods=440, freq="1h", tz="UTC")
+        prefix = 1e4 + rng.normal(0.0, 50.0, 400)
+        flat = np.full(40, 5000.0)
+        log_prices = np.log(pd.Series(np.concatenate([prefix, flat]), index=dates))
+
+        got = get_sadf_jax(
+            log_prices,
+            model="linear",
+            lags=1,
+            min_length=12,
+            max_window=max_window,
+        )
+        expected = _reference_sadf_ols(
+            log_prices,
+            model="linear",
+            lags=1,
+            min_length=12,
+            max_window=max_window,
+        )
+        np.testing.assert_allclose(
+            got.to_numpy(),
+            expected.to_numpy(),
+            rtol=1e-8,
+            atol=1e-8,
+            equal_nan=True,
+        )
+        if max_window == 20:
+            assert np.all(np.isnan(got.iloc[-20:].to_numpy()))
+
+    @pytest.mark.parametrize("n_active", [500, 5000])
+    def test_halted_stock_bounded_window_resolves_exact_transition_to_nan(
+        self, n_active
+    ):
+        """
+        Regression test for halted/flat-tail transition windows under bounded
+        ``max_window=20``: cumulative ``yy`` cancellation must not trigger
+        spurious multi-million negative t-statistics on exact-fit transitions.
+        """
+        rng = np.random.default_rng(7)
+        dates = pd.date_range("2020-01-01", periods=n_active + 30, freq="1h", tz="UTC")
+        rw = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, n_active)))
+        log_prices = np.log(
+            pd.Series(np.concatenate([rw, np.full(30, rw[-1])]), index=dates)
+        )
+
+        got = get_sadf_jax(
+            log_prices,
+            model="linear",
+            lags=1,
+            min_length=15,
+            max_window=20,
+        )
+        assert np.all(np.isnan(got.iloc[-12:].to_numpy()))
+        if n_active == 500:
+            expected = _reference_sadf_ols(
+                log_prices,
+                model="linear",
+                lags=1,
+                min_length=15,
+                max_window=20,
+            )
+            np.testing.assert_allclose(
+                got.to_numpy(),
+                expected.to_numpy(),
+                rtol=1e-8,
+                atol=1e-8,
+                equal_nan=True,
+            )
 
 
 class TestSADFValidationAndHygiene:

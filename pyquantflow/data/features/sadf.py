@@ -114,7 +114,11 @@ def _lag_df(df: pd.DataFrame, lags: int | list[int]) -> pd.DataFrame:
 
 @jax.jit
 def _solve_ols_moment_stats(
-    xx_window: jnp.ndarray, xy_window: jnp.ndarray, yy_window: jnp.ndarray, n_obs: int
+    xx_window: jnp.ndarray,
+    xy_window: jnp.ndarray,
+    yy_window: jnp.ndarray,
+    n_obs: int,
+    yy_cum_scale: float | jnp.ndarray = 0.0,
 ) -> float:
     """
     Solve OLS from precomputed moment matrices ``(X'X, X'y, y'y)`` via a single
@@ -123,25 +127,31 @@ def _solve_ols_moment_stats(
 
     Returns ``NaN`` whenever degrees of freedom ``n_obs - k <= 0``, input
     moments are non-finite, ``X'X`` is singular or ill-conditioned, or the
-    estimated standard error is degenerate or non-finite.
+    estimated residual energy / standard error is degenerate or non-finite.
     """
     k = xx_window.shape[0]
+    yy_val = jnp.asarray(yy_window, dtype=xx_window.dtype).reshape(())
+    yy_ref = jnp.asarray(yy_cum_scale, dtype=xx_window.dtype).reshape(())
     inputs_finite = (
         jnp.all(jnp.isfinite(xx_window))
         & jnp.all(jnp.isfinite(xy_window))
-        & jnp.all(jnp.isfinite(yy_window))
+        & jnp.isfinite(yy_val)
+        & jnp.isfinite(yy_ref)
     )
 
     c_factor, lower = jax.scipy.linalg.cho_factor(xx_window, lower=True)
     l_factor = jnp.tril(c_factor)
     chol_diag = jnp.diag(c_factor)
     max_diag = jnp.max(chol_diag)
+    l_fro_norm = jnp.sqrt(jnp.maximum(jnp.trace(xx_window), 0.0))
     chol_valid = (
         inputs_finite
         & jnp.all(jnp.isfinite(l_factor))
         & jnp.isfinite(max_diag)
+        & jnp.isfinite(l_fro_norm)
         & (max_diag > 0.0)
-        & jnp.all(chol_diag > 1e-12 * max_diag)
+        & (l_fro_norm > 0.0)
+        & jnp.all(chol_diag > 1e-6 * l_fro_norm)
     )
 
     # Solve (X'X) beta = X'y and (X'X) v = e_0 from the single Cholesky factor;
@@ -152,19 +162,21 @@ def _solve_ols_moment_stats(
     beta = sol[:, :1]
     xx_inv_00 = sol[0, 1]
 
-    term_1 = yy_window
-    term_2 = 2.0 * (beta.T @ xy_window)
-    term_3 = beta.T @ (xx_window @ beta)
+    term_1 = yy_val
+    term_2 = 2.0 * (beta.T @ xy_window)[0, 0]
+    term_3 = (beta.T @ (xx_window @ beta))[0, 0]
     sse = jnp.maximum(term_1 - term_2 + term_3, 0.0)
+    energy_scale = jnp.maximum(yy_val, jnp.maximum(yy_ref, 0.0))
 
     dof = n_obs - k
     valid_dof = dof > 0
     safe_dof = jnp.where(valid_dof, dof, 1.0)
     mse = sse / safe_dof
 
-    beta_var_00 = mse[0, 0] * jnp.maximum(xx_inv_00, 0.0)
+    beta_var_00 = mse * jnp.maximum(xx_inv_00, 0.0)
     b_mean = beta[0, 0]
     b_std = jnp.sqrt(beta_var_00)
+    t_raw = b_mean / b_std
 
     valid_result = (
         valid_dof
@@ -172,12 +184,15 @@ def _solve_ols_moment_stats(
         & jnp.all(jnp.isfinite(beta))
         & jnp.isfinite(xx_inv_00)
         & (xx_inv_00 > 0.0)
-        & jnp.isfinite(sse[0, 0])
+        & (yy_val > 0.0)
+        & jnp.isfinite(sse)
+        & (sse > 1e-11 * energy_scale)
         & jnp.isfinite(b_mean)
         & jnp.isfinite(b_std)
-        & (b_std > 1e-8)
+        & (b_std > 0.0)
+        & jnp.isfinite(t_raw)
     )
-    t_stat = jnp.where(valid_result, b_mean / b_std, jnp.nan)
+    t_stat = jnp.where(valid_result, t_raw, jnp.nan)
     return t_stat
 
 
@@ -264,8 +279,9 @@ def _run_sadf_kernel(
 
         lengths = (t + 1) - starts
 
-        t_stats = jax.vmap(_solve_ols_moment_stats)(
-            xx_windows, xy_windows, yy_windows, lengths
+        yy_cum_end = yy_cum[end_idx_cum, 0, 0]
+        t_stats = jax.vmap(_solve_ols_moment_stats, in_axes=(0, 0, 0, 0, None))(
+            xx_windows, xy_windows, yy_windows, lengths, yy_cum_end
         )
 
         valid_mask = (
