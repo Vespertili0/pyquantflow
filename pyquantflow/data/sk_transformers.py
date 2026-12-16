@@ -268,6 +268,8 @@ class TripleBarrierLabeler(BaseEstimator):
 
     def _label_single(self, X: pd.DataFrame | pd.Series) -> pd.DataFrame:
         volatility: pd.Series | None = None
+        high_col: pd.Series | None = None
+        low_col: pd.Series | None = None
 
         if isinstance(X, pd.DataFrame):
             if self.price_col not in X.columns:
@@ -283,6 +285,26 @@ class TripleBarrierLabeler(BaseEstimator):
                         f"Volatility column '{self.vol_col}' not found in X."
                     )
                 volatility = X[self.vol_col]
+
+            for col in ("High", "high"):
+                if col in X.columns:
+                    high_col = X[col]
+                    break
+            if high_col is None:
+                for col in X.columns:
+                    if str(col).lower() == "high":
+                        high_col = X[col]
+                        break
+
+            for col in ("Low", "low"):
+                if col in X.columns:
+                    low_col = X[col]
+                    break
+            if low_col is None:
+                for col in X.columns:
+                    if str(col).lower() == "low":
+                        low_col = X[col]
+                        break
         elif isinstance(X, pd.Series):
             prices = X
         else:
@@ -305,6 +327,8 @@ class TripleBarrierLabeler(BaseEstimator):
             tp_mult=self.pt,
             horizon=self.vertical_barrier_steps,
             tp_col=tp_col,
+            high_col=high_col,
+            low_col=low_col,
         )
 
     def transform(self, X) -> pd.DataFrame:
@@ -315,8 +339,10 @@ class TripleBarrierLabeler(BaseEstimator):
         ----------
         X : pd.DataFrame or pd.Series
             If a DataFrame, must contain ``self.price_col`` (and ``self.vol_col``
-            when specified). ``MultiIndex`` panels are isolated per ticker via
-            ``apply_by_ticker``.
+            when specified). When ``High`` and ``Low`` columns (matched
+            case-insensitively) are present, they are forwarded for intrabar
+            barrier evaluation. ``MultiIndex`` panels are isolated per ticker
+            via ``apply_by_ticker``.
 
         Returns
         -------

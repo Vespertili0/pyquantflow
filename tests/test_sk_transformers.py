@@ -265,7 +265,7 @@ class TestForwardLookingLabellersAntiLeakage:
         """TripleBarrierLabeler must use geometric barriers matching TripleBarrierLabelFactory."""
         from pyquantflow.data.labels.factory import TripleBarrierLabelFactory
 
-        df = oracle_a_extreme_vol.ohlcv[["Close"]].copy()
+        df = oracle_a_extreme_vol.ohlcv.copy()
         tb = TripleBarrierLabeler(
             price_col="Close",
             vertical_barrier_steps=oracle_a_extreme_vol.horizon,
@@ -286,3 +286,147 @@ class TestForwardLookingLabellersAntiLeakage:
         pd.testing.assert_frame_equal(res_labeler, res_factory)
         valid_rets = res_labeler["tbl_return"].dropna()
         assert (valid_rets > -1.0).all()
+
+    def test_triple_barrier_labeler_matches_factory_intrabar_ohlcv_parity(
+        self, oracle_a_wick
+    ):
+        """
+        Given identical OHLCV DataFrames and barrier multipliers, TripleBarrierLabeler
+        and TripleBarrierLabelFactory must emit identical labels, t1 timestamps, and
+        tbl_return values, including intrabar High/Low touches and wick stop-outs.
+        """
+        from pyquantflow.data.labels.factory import TripleBarrierLabelFactory
+
+        dates = pd.date_range("2023-01-01", periods=25, freq="1D", tz="UTC")
+        close = pd.Series(
+            [100.0, 101.0, 99.0, 100.5, 100.0, 102.0, 100.2] + [100.0] * 18,
+            index=dates,
+        )
+        high = close + 0.3
+        low = close - 0.3
+        # Bar 7: Low wicks down sharply (intrabar SL touch), Close recovers above entry
+        low.iloc[7] = 85.0
+        close.iloc[7] = 101.5
+        # Bar 12: High wicks up sharply (intrabar TP touch), Close drops below entry
+        high.iloc[12] = 115.0
+        close.iloc[12] = 99.0
+
+        df = pd.DataFrame(
+            {"Open": close, "High": high, "Low": low, "Close": close}, index=dates
+        )
+
+        tb = TripleBarrierLabeler(
+            price_col="Close",
+            vertical_barrier_steps=4,
+            pt=1.5,
+            sl=1.0,
+            vol_span=5,
+        )
+        factory = TripleBarrierLabelFactory(
+            pt_mult=1.5, sl_mult=1.0, horizon=4, vol_span=5
+        )
+
+        res_labeler = tb.transform(df)
+        res_factory = factory.generate_labels(df)
+        pd.testing.assert_frame_equal(res_labeler, res_factory)
+
+        # Intrabar SL stop-out at bar 7 must trigger label=0 for bar 6 even though Close=101.5
+        assert res_labeler["label"].iloc[6] == 0.0
+        assert res_labeler["t1"].iloc[6] == dates[7]
+        assert res_labeler["tbl_return"].iloc[6] < 0.0
+
+        # Lowercase OHLCV column parity
+        df_lower = df.rename(columns=str.lower)
+        tb_lower = TripleBarrierLabeler(
+            price_col="close",
+            vertical_barrier_steps=4,
+            pt=1.5,
+            sl=1.0,
+            vol_span=5,
+        )
+        pd.testing.assert_frame_equal(
+            tb_lower.transform(df_lower),
+            factory.generate_labels(df_lower, price_col="close"),
+        )
+
+        # Oracle A wick OHLCV parity
+        res_oracle_labeler = TripleBarrierLabeler(
+            vertical_barrier_steps=oracle_a_wick.horizon,
+            pt=oracle_a_wick.tp_mult,
+            sl=1.0,
+            vol_span=5,
+        ).transform(oracle_a_wick.ohlcv)
+        res_oracle_factory = TripleBarrierLabelFactory(
+            pt_mult=oracle_a_wick.tp_mult,
+            sl_mult=1.0,
+            horizon=oracle_a_wick.horizon,
+            vol_span=5,
+        ).generate_labels(oracle_a_wick.ohlcv)
+        pd.testing.assert_frame_equal(res_oracle_labeler, res_oracle_factory)
+
+    def test_triple_barrier_labeler_flat_bars_and_multiindex_parity(self):
+        """
+        Flat/halted price bars (0.0 volatility) must resolve to timeout (1) in
+        TripleBarrierLabeler, and MultiIndex panels must match per-ticker
+        TripleBarrierLabelFactory outputs without cross-ticker bleed.
+        """
+        from pyquantflow.data.labels.factory import TripleBarrierLabelFactory
+
+        n = 20
+        dates = pd.date_range(
+            "2023-01-01", periods=n, freq="1D", tz="UTC", name="datetime"
+        )
+        df_flat = pd.DataFrame(
+            {"Open": 100.0, "High": 100.0, "Low": 100.0, "Close": 100.0},
+            index=dates,
+        )
+        close_wick = pd.Series(
+            [100.0, 101.0, 99.5, 100.5, 100.0, 100.0, 102.0] + [100.0] * (n - 7),
+            index=dates,
+        )
+        high_wick = close_wick + 0.2
+        low_wick = close_wick - 0.2
+        low_wick.iloc[7] = 80.0
+        df_wick = pd.DataFrame(
+            {
+                "Open": close_wick,
+                "High": high_wick,
+                "Low": low_wick,
+                "Close": close_wick,
+            },
+            index=dates,
+        )
+
+        midx = pd.MultiIndex.from_arrays(
+            [np.concatenate([dates, dates]), ["AAA"] * n + ["BBB"] * n],
+            names=["datetime", "ticker"],
+        )
+        panel = pd.DataFrame(
+            {
+                col: np.concatenate([df_wick[col].to_numpy(), df_flat[col].to_numpy()])
+                for col in ("Open", "High", "Low", "Close")
+            },
+            index=midx,
+        )
+
+        tb = TripleBarrierLabeler(
+            price_col="Close", vertical_barrier_steps=4, pt=1.0, sl=1.0, vol_span=5
+        )
+        factory = TripleBarrierLabelFactory(
+            pt_mult=1.0, sl_mult=1.0, horizon=4, vol_span=5
+        )
+
+        res_panel = tb.transform(panel)
+        res_aaa = factory.generate_labels(df_wick)
+        res_bbb = factory.generate_labels(df_flat)
+
+        pd.testing.assert_frame_equal(
+            res_panel.xs("AAA", level="ticker"), res_aaa, check_freq=False
+        )
+        pd.testing.assert_frame_equal(
+            res_panel.xs("BBB", level="ticker"), res_bbb, check_freq=False
+        )
+        # Flat ticker BBB full-horizon bars (indices 2..15) must all be timeout (1)
+        np.testing.assert_array_equal(
+            res_panel.xs("BBB", level="ticker")["label"].iloc[2 : n - 4].to_numpy(), 1.0
+        )
