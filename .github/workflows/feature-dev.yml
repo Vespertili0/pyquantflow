@@ -22,7 +22,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout Feature Branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.event.pull_request.head.ref }}
           token: ${{ secrets.BOT_PAT_TOKEN || secrets.GITHUB_TOKEN }}
@@ -62,21 +62,16 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
     steps:
       - name: Checkout fresh code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v10
-        with:
-          version: "0.13.16"
-          enable-cache: true
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: true
 
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: uv sync --locked --all-extras --dev
 
       - name: Set coverage core
         if: matrix.python-version != '3.11'
@@ -85,9 +80,9 @@ jobs:
       - name: Run Pytest (Coverage on 3.12 only)
         run: |
           if [ "${{ matrix.python-version }}" == "3.12" ]; then
-            uv run --locked pytest --cov=pyquantflow --cov-branch --cov-report=xml
+            uv run pytest --cov=pyquantflow --cov-branch --cov-report=xml
           else
-            uv run --locked pytest
+            uv run pytest
           fi
 
       - name: Upload coverage reports to Codecov
