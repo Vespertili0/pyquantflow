@@ -1612,7 +1612,9 @@ class TestPhase4DiagnosticsAuditFixes(unittest.TestCase):
         self.assertLess(res.metadata["event_density"], 2.5)
         self.assertGreater(res.metadata["event_density"], 1.5)
 
-    def test_feature_clusters_handles_single_feature_unnamed_index_and_all_nan_mda(self):
+    def test_feature_clusters_handles_single_feature_unnamed_index_and_all_nan_mda(
+        self,
+    ):
         # 1. Single surviving feature + unnamed RangeIndex single-regime DataFrame
         corr_1 = pd.DataFrame([[1.0]], index=["feat_a"], columns=["feat_a"])
         df_unnamed = pd.DataFrame(
