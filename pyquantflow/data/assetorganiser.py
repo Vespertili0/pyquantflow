@@ -631,6 +631,7 @@ class LabelPipeline:
         multi_asset: pd.DataFrame | None,
         mode: str = "standard",
         displacement: int = 26,
+        continuous_panel: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
         if mode not in ("standard", "confirmed", "strict"):
             raise ValueError(
@@ -650,11 +651,20 @@ class LabelPipeline:
         _ICHIMOKU_OUTPUT_NAMES = _ICHIMOKU_COLS + [None]
 
         multi_utc = normalise_utc_index(multi_asset)
+        source_utc = (
+            normalise_utc_index(continuous_panel)
+            if continuous_panel is not None
+            else multi_utc
+        )
+        source_tickers = set(source_utc.index.get_level_values("ticker").unique())
         tickers = multi_utc.index.get_level_values("ticker").unique()
         all_regime: list[pd.DataFrame] = []
 
         for tk in tickers:
-            ticker_df = multi_utc.xs(tk, level="ticker").copy()
+            base_panel = source_utc if tk in source_tickers else multi_utc
+            ticker_df = base_panel.xs(tk, level="ticker").copy()
+            if not ticker_df.index.is_monotonic_increasing:
+                ticker_df = ticker_df.sort_index()
 
             ticker_df = pipe_indicator(
                 ticker_df,
@@ -720,6 +730,10 @@ class LabelPipeline:
             all_regime.append(regime_df)
 
         if not all_regime:
+            if "ichimoku_regime" not in multi_utc.columns:
+                out = multi_utc.copy()
+                out["ichimoku_regime"] = pd.Series(index=out.index, dtype=np.float64)
+                return out
             return multi_utc
 
         regime_concat = normalise_utc_index(pd.concat(all_regime))
@@ -1363,11 +1377,22 @@ class AssetOrganiser:
         """
         Compute the Ichimoku Cloud and inject ``ichimoku_regime`` into
         ``self.multi_asset`` per ticker while preserving warm-up NaNs.
+
+        When ``self._is_downsampled`` is ``True``, Ichimoku components and regime
+        states are computed on ``self._continuous_prices_panel`` before
+        left-joining ``ichimoku_regime`` onto ``self.multi_asset`` and refreshing
+        train/test splits.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
+        continuous_panel = (
+            self._continuous_prices_panel if self._is_downsampled else None
+        )
         self.multi_asset = self._labels.apply_ichimoku_regime(
-            self.multi_asset, mode, displacement
+            self.multi_asset,
+            mode,
+            displacement,
+            continuous_panel=continuous_panel,
         )
         self._split_train_test()
 

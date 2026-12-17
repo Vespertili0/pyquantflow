@@ -95,38 +95,77 @@ class TestPillar3EventSamplingLabellingAndMeasureTheory:
     @settings(max_examples=15, deadline=None)
     @given(
         alpha_step=st.sampled_from([0.2, 0.5]),
+        horizon_days=st.sampled_from([4, 6]),
     )
-    def test_invariant_cusum_uniqueness_calibration_non_starvation(self, alpha_step):
+    def test_invariant_cusum_uniqueness_calibration_non_starvation(
+        self, alpha_step, horizon_days
+    ):
         """
-        Information Content Invariant: CUSUM threshold calibration under objective='uniqueness'
-        must optimise total effective sample size (N * u_bar) rather than pure mean uniqueness (u_bar),
-        preventing the optimiser from starving the dataset down to the floor of 10 events.
-        The selected alpha must preserve total information content compared to lower alpha.
+        Information Content & Non-Starvation Invariant:
+        Under ``objective="uniqueness"``, ``calibrate_cusum_alpha`` must:
+        1. Enforce the 10-event non-starvation floor whenever any grid candidate
+           produces >= 10 valid events (rejecting sparse < 10-event thresholds
+           even when their mean uniqueness ``u_bar`` reaches 1.0).
+        2. Maximise total effective sample size ``sum(u_i) = N * u_bar`` on the
+           underlying bar timeline ``bar_index=series.index`` across all valid
+           candidates with >= 10 events.
         """
         dates = pd.date_range("2023-01-01", periods=200, freq="1D", tz="UTC")
         rng = np.random.default_rng(42)
-        returns = pd.Series(rng.normal(0, 0.01, 200), index=dates)
-        t1 = pd.Series(dates + pd.Timedelta(days=5), index=dates)
-        vol = returns.ewm(span=20).std()
+        returns = pd.Series(rng.normal(0.0, 0.01, 200), index=dates)
+        t1 = pd.Series(
+            (dates + pd.Timedelta(days=horizon_days)).to_numpy(),
+            index=dates,
+            dtype="datetime64[ns, UTC]",
+        )
+        span = 20
+        vol = returns.ewm(span=span).std()
 
         best_alpha = calibrate_cusum_alpha(
             series=returns,
             alpha_min=0.5,
-            alpha_max=3.0,
+            alpha_max=4.0,
             alpha_step=alpha_step,
+            span=span,
             objective="uniqueness",
             t1=t1,
         )
-        ev_best = get_cusum_events(returns, best_alpha * vol)
-        w_best = get_sample_weights(t1.reindex(ev_best).dropna())
 
-        ev_min = get_cusum_events(returns, 0.5 * vol)
-        w_min = get_sample_weights(t1.reindex(ev_min).dropna())
+        grid = np.arange(0.5, 4.0 + alpha_step / 2.0, alpha_step)
+        valid_scores: list[tuple[float, float, float]] = []
+        sparse_mean_u: list[float] = []
 
-        assert w_best.sum() >= w_min.sum(), (
-            f"Information starvation: calibrate_cusum_alpha selected alpha={best_alpha} collapsing "
-            f"total information from {w_min.sum():.2f} to {w_best.sum():.2f} because mean uniqueness rewards maximum sparsity"
+        for alpha in grid:
+            ev = get_cusum_events(returns, float(alpha) * vol)
+            t1_slice = t1.reindex(ev).dropna()
+            if len(t1_slice) < 10:
+                if len(t1_slice) > 0:
+                    w_sparse = get_sample_weights(t1_slice, bar_index=returns.index)
+                    sparse_mean_u.append(float(w_sparse.mean()))
+                continue
+            w = get_sample_weights(t1_slice, bar_index=returns.index)
+            valid_scores.append((float(alpha), float(w.sum()), float(w.mean())))
+
+        assert len(valid_scores) > 0, (
+            "Setup precondition: at least one candidate must have >= 10 events"
         )
+
+        ev_best = get_cusum_events(returns, best_alpha * vol)
+        t1_best = t1.reindex(ev_best).dropna()
+        assert len(t1_best) >= 10, (
+            f"Information starvation: calibrate_cusum_alpha selected alpha={best_alpha} "
+            f"with only {len(t1_best)} events (< 10 floor)."
+        )
+
+        w_best = get_sample_weights(t1_best, bar_index=returns.index)
+        best_eff_size = float(w_best.sum())
+        max_grid_eff_size = max(score for _, score, _ in valid_scores)
+        assert best_eff_size == pytest.approx(max_grid_eff_size, rel=1e-12, abs=1e-12)
+
+        # Even if a sparse (< 10 event) threshold achieves u_bar == 1.0 > mean(w_best),
+        # the non-starvation floor must prevent selecting it.
+        if sparse_mean_u:
+            assert max(sparse_mean_u) >= float(w_best.mean()) - 1e-12
 
 
 class TestPhase2Pillar2HorizonReturnAttributionAndTimelineMeasures:

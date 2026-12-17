@@ -12,9 +12,12 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
 from sklearn.exceptions import NotFittedError
 from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
 from pyquantflow.core import LabelSchema
@@ -174,10 +177,10 @@ class TestPrimarySecondaryClassifierInferenceOnly:
         y_sec = np.tile([0, 1], 20)
         prim = DecisionTreeClassifier(random_state=0).fit(X[["f1", "f2"]], y_prim)
 
-        # include_primary_pred=False: [f2, f3, entropy] -> 3 features
-        sec_no_pred = LogisticRegression(random_state=0).fit(
-            np.column_stack([X[["f2", "f3"]].to_numpy(), np.full(40, 0.5)]), y_sec
-        )
+        # include_primary_pred=False: [f2, f3, primary_entropy] -> 3 features
+        sec_df_no_pred = X[["f2", "f3"]].copy()
+        sec_df_no_pred["primary_entropy"] = np.full(40, 0.5)
+        sec_no_pred = LogisticRegression(random_state=0).fit(sec_df_no_pred, y_sec)
         clf_no_pred = PrimarySecondaryClassifier(
             primary_model=prim,
             secondary_model=sec_no_pred,
@@ -188,13 +191,11 @@ class TestPrimarySecondaryClassifierInferenceOnly:
         out_no_pred = clf_no_pred.transform(X)
         assert "final_decision" in out_no_pred.columns
 
-        # include_primary_pred=True: [f2, f3, primary_pred, entropy] -> 4 features
-        sec_with_pred = LogisticRegression(random_state=0).fit(
-            np.column_stack(
-                [X[["f2", "f3"]].to_numpy(), y_prim.reshape(-1, 1), np.full(40, 0.5)]
-            ),
-            y_sec,
-        )
+        # include_primary_pred=True: [f2, f3, primary_pred, primary_entropy] -> 4 features
+        sec_df_with_pred = X[["f2", "f3"]].copy()
+        sec_df_with_pred["primary_pred"] = y_prim
+        sec_df_with_pred["primary_entropy"] = np.full(40, 0.5)
+        sec_with_pred = LogisticRegression(random_state=0).fit(sec_df_with_pred, y_sec)
         clf_with_pred = PrimarySecondaryClassifier(
             primary_model=prim,
             secondary_model=sec_with_pred,
@@ -206,6 +207,141 @@ class TestPrimarySecondaryClassifierInferenceOnly:
         assert "final_decision" in out_with_pred.columns
         np.testing.assert_array_equal(clf_with_pred.classes_, np.array([0, 1]))
         assert clf_with_pred.n_features_in_ == 3
+
+    def test_build_secondary_features_preserves_dataframe_schema_and_index(self):
+        dates = pd.date_range("2024-01-01", periods=6, freq="D", tz="UTC")
+        idx = pd.MultiIndex.from_arrays(
+            [dates, ["AAPL", "AAPL", "AAPL", "MSFT", "MSFT", "MSFT"]],
+            names=["datetime", "ticker"],
+        )
+        X = pd.DataFrame(
+            {
+                "f1": np.linspace(0.1, 0.6, 6),
+                "f2": np.linspace(1.0, 2.0, 6),
+                "regime": ["bull", "bear", "bull", "bear", "bull", "bear"],
+            },
+            index=idx,
+        )
+        X_before = X.copy(deep=True)
+        entropy_vals = np.linspace(0.1, 0.6, 6).reshape(-1, 1)
+        primary_preds = np.array([1, 0, 1, 0, 1, 0])
+
+        clf_with = PrimarySecondaryClassifier(
+            primary_model=MagicMock(),
+            secondary_model=MagicMock(),
+            primary_features=["f1"],
+            secondary_features=["f2", "regime"],
+            include_primary_pred=True,
+        )
+        sec_with = clf_with._build_secondary_features(X, entropy_vals, primary_preds)
+        assert isinstance(sec_with, pd.DataFrame)
+        assert sec_with.index.equals(X.index)
+        assert list(sec_with.columns) == [
+            "f2",
+            "regime",
+            "primary_pred",
+            "primary_entropy",
+        ]
+        assert sec_with["regime"].dtype == X["regime"].dtype
+        np.testing.assert_array_equal(
+            sec_with["primary_pred"].to_numpy(), primary_preds
+        )
+        np.testing.assert_allclose(
+            sec_with["primary_entropy"].to_numpy(), entropy_vals.ravel()
+        )
+
+        clf_without = PrimarySecondaryClassifier(
+            primary_model=MagicMock(),
+            secondary_model=MagicMock(),
+            primary_features=["f1"],
+            secondary_features=["f2", "regime"],
+            include_primary_pred=False,
+        )
+        sec_without = clf_without._build_secondary_features(
+            X, entropy_vals, primary_preds
+        )
+        assert isinstance(sec_without, pd.DataFrame)
+        assert sec_without.index.equals(X.index)
+        assert list(sec_without.columns) == ["f2", "regime", "primary_entropy"]
+        assert "primary_pred" not in sec_without.columns
+        pd.testing.assert_frame_equal(X, X_before, check_exact=True)
+
+    def test_column_transformer_secondary_estimator_predict_and_predict_proba_without_warnings(
+        self,
+    ):
+        rng = np.random.default_rng(123)
+        n = 48
+        dates = pd.date_range("2024-01-01", periods=n, freq="D", tz="UTC")
+        X = pd.DataFrame(
+            {
+                "f1": rng.normal(size=n),
+                "f2": rng.normal(size=n),
+                "f3": rng.normal(size=n),
+                "regime_tag": np.tile(["bull", "bear", "flat"], n // 3),
+            },
+            index=dates,
+        )
+        y_prim = (X["f1"] > 0.0).astype(int).to_numpy()
+        y_sec = ((X["f2"] + X["f3"]) > 0.0).astype(int).to_numpy()
+
+        prim = LogisticRegression(random_state=0).fit(X[["f1", "f2"]], y_prim)
+
+        prim_probs = prim.predict_proba(X[["f1", "f2"]])
+        prim_entropy = PrimarySecondaryClassifier._calculate_entropy(prim_probs).ravel()
+        prim_preds = prim.predict(X[["f1", "f2"]])
+
+        # Secondary pipeline selects string-named numeric & categorical columns via ColumnTransformer
+        for include_pred, sec_cols in (
+            (True, ["f2", "primary_pred", "primary_entropy"]),
+            (False, ["f2", "primary_entropy"]),
+        ):
+            X_sec_train = X[["f2", "regime_tag"]].copy()
+            if include_pred:
+                X_sec_train["primary_pred"] = prim_preds
+            X_sec_train["primary_entropy"] = prim_entropy
+
+            pre = ColumnTransformer(
+                transformers=[
+                    ("num", StandardScaler(), sec_cols),
+                    ("cat", OneHotEncoder(handle_unknown="ignore"), ["regime_tag"]),
+                ],
+                remainder="drop",
+            )
+            sec = Pipeline(
+                [("prep", pre), ("clf", LogisticRegression(random_state=0))]
+            ).fit(X_sec_train, y_sec)
+
+            clf = PrimarySecondaryClassifier(
+                primary_model=prim,
+                secondary_model=sec,
+                primary_features=["f1", "f2"],
+                secondary_features=["f2", "regime_tag"],
+                include_primary_pred=include_pred,
+                label_schema=LabelSchema.BINARY,
+            )
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                preds = clf.predict(X)
+                probas = clf.predict_proba(X)
+                transformed = clf.transform(X)
+
+            feature_warnings = [
+                w
+                for w in caught
+                if "feature names" in str(w.message).lower()
+                or "valid feature names" in str(w.message).lower()
+            ]
+            assert feature_warnings == []
+            assert preds.shape == (n,)
+            assert set(np.unique(preds)).issubset({0, 1})
+            assert probas.shape == (n, 2)
+            assert np.all((probas >= 0.0) & (probas <= 1.0))
+            np.testing.assert_allclose(probas.sum(axis=1), 1.0, atol=1e-12)
+            assert transformed.index.equals(X.index)
+            np.testing.assert_array_equal(
+                transformed["final_decision"].to_numpy(), preds
+            )
 
     def test_single_class_zero_secondary_yields_zero_confidence(self):
         X = self._make_df(30)

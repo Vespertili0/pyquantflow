@@ -352,3 +352,37 @@ class TestClassifierEngineHardening:
         res = engine.validate(model, X, y, metric=log_loss, needs_proba=True)
         expected = float(log_loss(y, model.predict_proba(X), labels=[1, 2]))
         assert res["log_loss"] == pytest.approx(expected)
+
+    def test_register_mlflow_evaluation_sets_label_list_for_missing_holdout_class(
+        self, tmp_path, monkeypatch
+    ):
+        import mlflow
+
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        rng = np.random.default_rng(19)
+        X_tr = pd.DataFrame({"f1": rng.normal(size=30), "f2": rng.normal(size=30)})
+        y_tr = pd.Series([0, 1, 2] * 10, name="label")
+        model = LogisticRegression(max_iter=200).fit(X_tr, y_tr)
+
+        # Hold-out omits class 1 entirely (only [0, 2] present in y_te)
+        X_te = pd.DataFrame({"f1": rng.normal(size=10), "f2": rng.normal(size=10)})
+        y_te = pd.Series([0, 2] * 5, name="label")
+
+        engine = ClassifierEngine(HyperparameterOptimiser("mlflow_missing_cls"))
+        prev_uri = mlflow.get_tracking_uri()
+        mlflow.set_tracking_uri((tmp_path / "mlruns").as_uri())
+        try:
+            engine.register_mlflow_evaluation(
+                model=model,
+                params={"max_iter": 200},
+                metrics={"log_loss": 0.5},
+                experiment_name="missing_cls_exp",
+                run_name="missing_cls_run",
+                X=X_te,
+                y=y_te,
+            )
+            runs = mlflow.search_runs(experiment_names=["missing_cls_exp"])
+            assert len(runs) == 1
+            assert runs.iloc[0]["metrics.log_loss"] == pytest.approx(0.5)
+        finally:
+            mlflow.set_tracking_uri(prev_uri)

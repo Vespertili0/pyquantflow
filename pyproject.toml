@@ -23,6 +23,10 @@ orchestrator = [
     "prefect",
     "dagshub",
 ]
+dashboard = [
+    "streamlit",
+    "altair",
+]
 
 [dependency-groups]
 dev = [

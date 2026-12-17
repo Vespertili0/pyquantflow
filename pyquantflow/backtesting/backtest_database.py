@@ -72,12 +72,27 @@ def _deserialise_value(value: Any) -> Any:
 class BacktestDatabaseManager:
     """SQLite persistence manager for backtest metrics and execution metadata."""
 
+    _DEFAULT_BUSY_TIMEOUT_MS = 5000
+
     def __init__(self, db_path: str = "backtest_results.db") -> None:
-        if db_path != ":memory:" and not str(db_path).startswith("file::memory:"):
+        db_path_str = str(db_path)
+        is_memory = (
+            db_path_str == ":memory:"
+            or db_path_str.startswith("file::memory:")
+            or "mode=memory" in db_path_str
+        )
+        if not is_memory:
             db_dir = os.path.dirname(os.path.abspath(db_path))
             if db_dir and not os.path.exists(db_dir):
                 os.makedirs(db_dir)
-        self.conn = sqlite3.connect(db_path)
+        self.conn = sqlite3.connect(
+            db_path,
+            timeout=self._DEFAULT_BUSY_TIMEOUT_MS / 1000.0,
+        )
+        if not is_memory:
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
+            self.conn.execute(f"PRAGMA busy_timeout = {self._DEFAULT_BUSY_TIMEOUT_MS};")
         self.create_tables()
 
     def create_tables(self) -> None:
@@ -154,6 +169,7 @@ class BacktestDatabaseManager:
         result_dict: dict[str, Any],
         batch_run_name: str,
         metadata: dict[str, Any] | None = None,
+        commit: bool = True,
     ) -> None:
         """Save a single backtest result and optional execution metadata to SQLite.
 
@@ -164,6 +180,9 @@ class BacktestDatabaseManager:
             batch_run_name: Unique identifier for the batch run.
             metadata: Optional dictionary of execution parameters (e.g. ``cash``,
                 ``commission``, ``spread``, ``trade_on_close``).
+            commit: Whether to commit the SQLite transaction immediately. Pass
+                ``False`` when batching writes inside an explicit ``with self.conn:``
+                transaction block.
         """
         cursor = self.conn.cursor()
 
@@ -195,7 +214,8 @@ class BacktestDatabaseManager:
             """,
             (ticker, batch_run_name, metrics_json, metadata_json),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def load_results(self, batch_run_name: str | None = None) -> list[dict[str, Any]]:
         """Load persisted backtest results with typed metric and metadata deserialisation.

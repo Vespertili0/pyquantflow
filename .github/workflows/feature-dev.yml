@@ -64,28 +64,25 @@ jobs:
       - name: Checkout fresh code
         uses: actions/checkout@v7
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
+          enable-cache: true
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest pytest-cov hypothesis
-          pip install -e .
+        run: uv sync --locked --all-extras --dev
 
       - name: Set coverage core
-        run: |
-          echo "COVERAGE_CORE=sysmon" >> $GITHUB_ENV
+        if: matrix.python-version != '3.11'
+        run: echo "COVERAGE_CORE=sysmon" >> $GITHUB_ENV
 
       - name: Run Pytest (Coverage on 3.12 only)
         run: |
           if [ "${{ matrix.python-version }}" == "3.12" ]; then
-            pytest --cov=pyquantflow --cov-branch --cov-report=xml
+            uv run pytest --cov=pyquantflow --cov-branch --cov-report=xml
           else
-            pytest
+            uv run pytest
           fi
 
       - name: Upload coverage reports to Codecov
@@ -96,54 +93,3 @@ jobs:
           verbose: true
           fail_ci_if_error: true
           skip_validation: true
-
-  # Conditional Jules assessment
-  jules:
-    needs: pytest
-    if: contains(github.event.pull_request.labels.*.name, 'gatecheck')
-    runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write
-      contents: read
-      statuses: write
-    steps:
-      # Sparse-checkout: fetch ONLY .github/scripts/ from the trusted base branch
-      # (refs/heads/dev). This ensures the script executed with privileged secrets
-      # is always the maintainer-approved version on dev, never the PR author's copy.
-      - name: Checkout trusted scripts from base branch
-        uses: actions/checkout@v7
-        with:
-          ref: refs/heads/dev
-          sparse-checkout: .github/scripts/
-          sparse-checkout-cone-mode: false
-
-      # Soft-skip: if the script hasn't landed on dev yet (e.g. this PR introduces it),
-      # emit a warning and skip the review rather than blocking the job entirely.
-      - name: Verify trusted script is present
-        id: check-script
-        run: |
-          if [ ! -f .github/scripts/jules_dev_pr_review.mjs ]; then
-            echo "::warning::jules_dev_pr_review.mjs not found on dev — jules review skipped."
-            echo "script_exists=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "script_exists=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup Node.js
-        if: steps.check-script.outputs.script_exists == 'true'
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Install dependencies
-        if: steps.check-script.outputs.script_exists == 'true'
-        run: npm install @google/jules-sdk
-
-      - name: Run custom Jules review script
-        if: steps.check-script.outputs.script_exists == 'true'
-        run: node .github/scripts/jules_dev_pr_review.mjs
-        env:
-          JULES_API_KEY: ${{ secrets.JULES_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_HEAD_REF: ${{ github.head_ref }}
-          GITHUB_BASE_REF: ${{ github.base_ref }}

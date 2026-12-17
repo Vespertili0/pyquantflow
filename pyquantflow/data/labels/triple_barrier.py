@@ -121,6 +121,10 @@ def apply_triple_barrier(
     tp_mask = forward_highs >= tp_arr[:, None]
     sl_mask[:, 0] = False
     tp_mask[:, 0] = False
+    # Zero-width or inverted barriers (e.g. halted/flat bars with 0.0 volatility)
+    # must not trigger spurious bar +1 hits; let them fall through to timeout.
+    sl_mask[sl_arr >= prices_arr, :] = False
+    tp_mask[tp_arr <= prices_arr, :] = False
 
     # np.argmax returns the first True index (returns 0 if all are False)
     sl_hit_idx = np.argmax(sl_mask, axis=1)

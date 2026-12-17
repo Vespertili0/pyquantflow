@@ -764,3 +764,94 @@ def test_property_run_single_backtest_caller_immutability(df):
         )
 
     pd.testing.assert_frame_equal(df_naive, snapshot, check_exact=True)
+
+
+@pytest.mark.offline
+def test_save_batch_results_rolls_back_all_on_serialisation_error_and_allows_retry():
+    """
+    A mid-loop serialisation error in save_batch_results must roll back earlier
+    tickers in the same batch_run_name so retrying with the same name succeeds
+    without UNIQUE(batch_run_name, ticker) failures.
+    """
+    import json
+
+    with BatchBacktester(":memory:") as bt:
+        bt.strategy_class = SmaCross
+        bt._last_execution_metadata = {"cash": 10_000.0}
+        bt.results = {
+            "individual_results": {
+                "AAPL": {"Return [%]": 12.0},
+                "BAD_SER": {"Return [%]": 8.0},
+            },
+            "average_metrics": {},
+        }
+
+        real_dumps = json.dumps
+        dump_calls = 0
+
+        def flaky_dumps(*args, **kwargs):
+            nonlocal dump_calls
+            dump_calls += 1
+            # AAPL consumes 2 json.dumps calls (metrics + metadata); fail on BAD_SER
+            if dump_calls >= 3:
+                raise TypeError("simulated serialisation failure")
+            return real_dumps(*args, **kwargs)
+
+        with (
+            patch(
+                "pyquantflow.backtesting.backtest_database.json.dumps",
+                side_effect=flaky_dumps,
+            ),
+            pytest.raises(TypeError, match="simulated serialisation failure"),
+        ):
+            bt.save_batch_results(batch_run_name="atomic_retry_run")
+
+        assert bt.results_db.load_results(batch_run_name="atomic_retry_run") == []
+
+        saved_name = bt.save_batch_results(batch_run_name="atomic_retry_run")
+        assert saved_name == "atomic_retry_run"
+        rows = bt.results_db.load_results(batch_run_name="atomic_retry_run")
+        assert [r["ticker"] for r in rows] == ["AAPL", "BAD_SER"]
+
+
+@pytest.mark.offline
+def test_save_batch_results_rolls_back_all_on_db_error_and_allows_retry():
+    """
+    A mid-loop sqlite3.OperationalError in save_batch_results must roll back
+    earlier inserts in the transaction so a subsequent retry succeeds cleanly.
+    """
+    with BatchBacktester(":memory:") as bt:
+        bt.strategy_class = SmaCross
+        bt._last_execution_metadata = {"cash": 10_000.0}
+        bt.results = {
+            "individual_results": {
+                "SYM_A": {"Return [%]": 5.0},
+                "SYM_B": {"Return [%]": 7.0},
+            },
+            "average_metrics": {},
+        }
+
+        real_save_result = bt.results_db.save_result
+        save_calls = 0
+
+        def flaky_save_result(*args, **kwargs):
+            nonlocal save_calls
+            save_calls += 1
+            if save_calls == 2:
+                raise sqlite3.OperationalError("simulated mid-batch DB error")
+            return real_save_result(*args, **kwargs)
+
+        with (
+            patch.object(bt.results_db, "save_result", side_effect=flaky_save_result),
+            pytest.raises(
+                sqlite3.OperationalError, match="simulated mid-batch DB error"
+            ),
+        ):
+            bt.save_batch_results(batch_run_name="db_err_retry_run")
+
+        assert bt.results_db.load_results(batch_run_name="db_err_retry_run") == []
+
+        saved_name = bt.save_batch_results(batch_run_name="db_err_retry_run")
+        assert saved_name == "db_err_retry_run"
+        rows = bt.results_db.load_results(batch_run_name="db_err_retry_run")
+        assert [r["ticker"] for r in rows] == ["SYM_A", "SYM_B"]

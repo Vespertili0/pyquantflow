@@ -1,54 +1,31 @@
 import logging
-import os
 import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pandas as pd
+import pytest
 from hypothesis import given, settings
 from skfolio import Population, RatioMeasure
 from skfolio.model_selection import WalkForward
 from skfolio.optimization import EqualWeighted, MeanRisk
 
-from pyquantflow.data.database import DatabaseManager
 from pyquantflow.portfolio.strategylab import StrategyLab
 from tests.strategies import multi_asset_panel
 
+pytestmark = pytest.mark.offline
 logger = logging.getLogger(__name__)
 
 
 class TestStrategyLab(unittest.TestCase):
     def setUp(self):
-        source_db_path = os.path.join(os.path.dirname(__file__), "stocks.db")
-        self.returns = None
-
-        if os.path.exists(source_db_path):
-            try:
-                db_manager = DatabaseManager(db_path=source_db_path)
-                returns_dict = {}
-                for ticker in ["FMG.AX", "CBA.AX", "AAPL"]:
-                    df = db_manager.get_data(ticker)
-                    if not df.empty and len(df) >= 200:
-                        returns_dict[ticker] = df["Close"].pct_change().dropna()
-                db_manager.conn.close()
-
-                if len(returns_dict) >= 2:
-                    # Inner join on index to get aligned returns
-                    self.returns = pd.DataFrame(returns_dict).dropna()
-            except Exception:
-                pass
-
-        if self.returns is None or len(self.returns) < 100:
-            logger.warning(
-                "Fallback: Using synthetic returns since not enough real data was found."
-            )
-            np.random.seed(42)
-            dates = pd.date_range("2023-01-01", periods=200, freq="B")
-            self.returns = pd.DataFrame(
-                np.random.normal(0.005, 0.01, size=(200, 3)),
-                index=dates,
-                columns=["Asset1", "Asset2", "Asset3"],
-            )
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2023-01-01", periods=200, freq="B")
+        self.returns = pd.DataFrame(
+            rng.normal(0.005, 0.01, size=(200, 3)),
+            index=dates,
+            columns=["Asset1", "Asset2", "Asset3"],
+        )
 
         # Create dummy strategy dict
         self.strategy_dict = {
