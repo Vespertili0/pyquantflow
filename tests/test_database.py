@@ -1447,9 +1447,7 @@ def test_add_ticker_default_1h_caps_lookback_to_729_days():
 
 
 @pytest.mark.offline
-def test_database_manager_uri_in_memory_creates_no_files_on_disk(
-    tmp_path, monkeypatch
-):
+def test_database_manager_uri_in_memory_creates_no_files_on_disk(tmp_path, monkeypatch):
     """
     Shared in-memory SQLite URIs must pass uri=True to sqlite3.connect so they
     share RAM state and never create stray files on disk.
