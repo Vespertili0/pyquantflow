@@ -1643,7 +1643,11 @@ class TestPhase4DiagnosticsAuditFixes(unittest.TestCase):
         )
         mda_0 = pd.DataFrame({"mda_mean": [0.3, 0.15], "mda_std": [0.03, 0.02]})
         sfi_1 = pd.DataFrame(
-            {"features": ["f1", "f2"], "sfi_mean": [0.25, 0.12], "sfi_std": [0.02, 0.01]}
+            {
+                "features": ["f1", "f2"],
+                "sfi_mean": [0.25, 0.12],
+                "sfi_std": [0.02, 0.01],
+            }
         )
         mda_1 = pd.DataFrame({"mda_mean": [0.35, 0.18], "mda_std": [0.03, 0.02]})
         regime_dict = {

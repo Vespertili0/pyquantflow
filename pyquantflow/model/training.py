@@ -68,9 +68,7 @@ def _build_sample_weight_fit_params(
         return {}
 
     key = (
-        f"{'__'.join(prefix_parts)}__sample_weight"
-        if prefix_parts
-        else "sample_weight"
+        f"{'__'.join(prefix_parts)}__sample_weight" if prefix_parts else "sample_weight"
     )
     return {key: sample_weight}
 
