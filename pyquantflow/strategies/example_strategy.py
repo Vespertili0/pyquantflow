@@ -16,6 +16,5 @@ class SmaCross(Strategy):
         if crossover(self.sma1, self.sma2):
             if not self.position:
                 self.buy()
-        elif crossover(self.sma2, self.sma1):
-            if self.position:
-                self.sell()
+        elif crossover(self.sma2, self.sma1) and self.position:
+            self.position.close()
