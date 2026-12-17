@@ -76,18 +76,20 @@ class BacktestDatabaseManager:
 
     def __init__(self, db_path: str = "backtest_results.db") -> None:
         db_path_str = str(db_path)
+        is_uri = db_path_str.startswith("file:")
         is_memory = (
             db_path_str == ":memory:"
             or db_path_str.startswith("file::memory:")
             or "mode=memory" in db_path_str
         )
-        if not is_memory:
+        if not is_memory and not is_uri:
             db_dir = os.path.dirname(os.path.abspath(db_path))
             if db_dir and not os.path.exists(db_dir):
                 os.makedirs(db_dir)
         self.conn = sqlite3.connect(
             db_path,
             timeout=self._DEFAULT_BUSY_TIMEOUT_MS / 1000.0,
+            uri=is_uri,
         )
         if not is_memory:
             self.conn.execute("PRAGMA journal_mode = WAL;")

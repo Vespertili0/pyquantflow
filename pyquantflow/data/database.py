@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import repeat
 
 import numpy as np
@@ -29,6 +29,8 @@ _OHLCV_COLUMNS = ("Open", "High", "Low", "Close", "Volume")
 class DatabaseManager:
     _DEFAULT_INTERVAL = "1h"
     _SPLIT_DRIFT_TOL = 1e-4
+    _HOURLY_LOOKBACK_DAYS = 729
+    _UPDATE_OVERLAP_DAYS = 5
 
     _SQL_INSERT_TICKER = (
         "INSERT INTO tickers (ticker, interval, last_updated) VALUES (?, ?, ?)"
@@ -55,7 +57,14 @@ class DatabaseManager:
     """
 
     def __init__(self, db_path="stocks.db", split_drift_tol: float = _SPLIT_DRIFT_TOL):
-        if db_path != ":memory:" and not str(db_path).startswith("file::memory:"):
+        db_path_str = str(db_path)
+        is_uri = db_path_str.startswith("file:")
+        is_memory = (
+            db_path_str == ":memory:"
+            or db_path_str.startswith("file::memory:")
+            or "mode=memory" in db_path_str
+        )
+        if not is_memory and not is_uri:
             db_dir = os.path.dirname(os.path.abspath(db_path))
             if db_dir and not os.path.exists(db_dir):
                 os.makedirs(db_dir)
@@ -64,7 +73,7 @@ class DatabaseManager:
             raise ValueError(
                 f"split_drift_tol must be finite and non-negative, got {split_drift_tol!r}."
             )
-        self.conn = sqlite3.connect(db_path)
+        self.conn = sqlite3.connect(db_path, uri=is_uri)
         self.create_tables()
 
     @staticmethod
@@ -275,10 +284,16 @@ class DatabaseManager:
                 raise ValueError(f"Invalid start_date: {start_date!r}")
             start_arg = start_date
         else:
-            if start_year is None:
-                start_year = self._default_start_year()
-            start_arg = f"{start_year}-01-01"
-            start_ts = normalise_utc_timestamp(start_arg)
+            if start_year is None and interval == "1h":
+                start_ts = normalise_utc_timestamp(
+                    datetime.now(UTC) - timedelta(days=self._HOURLY_LOOKBACK_DAYS)
+                )
+                start_arg = start_ts.strftime("%Y-%m-%d")
+            else:
+                if start_year is None:
+                    start_year = self._default_start_year()
+                start_arg = f"{start_year}-01-01"
+                start_ts = normalise_utc_timestamp(start_arg)
 
         logger.info(
             f"Fetching initial data for {ticker} from {start_arg} (interval={interval})..."
@@ -433,11 +448,82 @@ class DatabaseManager:
             )
             return
 
+        full_df = full_df.sort_index()
+        refresh_start_iso = self._format_utc_iso(full_df.index[0])
+
+        cursor.execute(
+            "SELECT COUNT(*) FROM price_data WHERE ticker_id = ? AND datetime < ?",
+            (ticker_id, refresh_start_iso),
+        )
+        older_count = int(cursor.fetchone()[0])
+
+        price_ratio: float | None = None
+        seam_key: str | None = None
+        if older_count > 0:
+            cursor.execute(
+                "SELECT datetime, close FROM price_data "
+                "WHERE ticker_id = ? AND datetime >= ? ORDER BY datetime",
+                (ticker_id, refresh_start_iso),
+            )
+            stored_closes = {row[0]: row[1] for row in cursor.fetchall()}
+            for ts, fetched_close in zip(full_df.index, full_df["Close"], strict=True):
+                key = self._format_utc_iso(ts)
+                stored_close = stored_closes.get(key)
+                if (
+                    stored_close is None
+                    or not np.isfinite(stored_close)
+                    or stored_close <= 0.0
+                    or not np.isfinite(fetched_close)
+                    or float(fetched_close) <= 0.0
+                ):
+                    continue
+                ratio = float(fetched_close) / float(stored_close)
+                if np.isfinite(ratio) and ratio > 0.0:
+                    price_ratio = ratio
+                    seam_key = key
+                    break
+
+            if price_ratio is None:
+                logger.warning(
+                    f"Full-history refresh for {ticker} starts at {refresh_start_iso}, "
+                    f"leaving {older_count} older bar(s) with no valid overlapping seam "
+                    f"to rescale. Preserving existing history."
+                )
+                return
+
         if not commit and not self.conn.in_transaction:
             self.conn.execute("BEGIN")
         cursor.execute("SAVEPOINT split_refresh")
         try:
-            cursor.execute("DELETE FROM price_data WHERE ticker_id = ?", (ticker_id,))
+            if older_count > 0:
+                cursor.execute(
+                    """
+                    UPDATE price_data
+                    SET open = open * ?,
+                        high = high * ?,
+                        low = low * ?,
+                        close = close * ?,
+                        volume = volume / ?
+                    WHERE ticker_id = ? AND datetime < ?
+                    """,
+                    (
+                        price_ratio,
+                        price_ratio,
+                        price_ratio,
+                        price_ratio,
+                        price_ratio,
+                        ticker_id,
+                        refresh_start_iso,
+                    ),
+                )
+                cursor.execute(
+                    "DELETE FROM price_data WHERE ticker_id = ? AND datetime >= ?",
+                    (ticker_id, refresh_start_iso),
+                )
+            else:
+                cursor.execute(
+                    "DELETE FROM price_data WHERE ticker_id = ?", (ticker_id,)
+                )
             self._insert_price_data(ticker_id, full_df, already_sanitised=True)
             cursor.execute(self._SQL_UPDATE_TICKER_TIME, (datetime.now(UTC), ticker_id))
             cursor.execute("RELEASE SAVEPOINT split_refresh")
@@ -449,9 +535,16 @@ class DatabaseManager:
         if commit:
             self.conn.commit()
 
-        logger.info(
-            f"Atomically refreshed {ticker} with {len(full_df)} adjusted records."
-        )
+        if older_count > 0:
+            logger.info(
+                f"Atomically refreshed {ticker} with {len(full_df)} adjusted records "
+                f"and rescaled {older_count} older bar(s) prior to {refresh_start_iso} "
+                f"by ratio {price_ratio:.6f} at seam {seam_key}."
+            )
+        else:
+            logger.info(
+                f"Atomically refreshed {ticker} with {len(full_df)} adjusted records."
+            )
 
     def _update_ticker_internal(
         self,
@@ -497,12 +590,13 @@ class DatabaseManager:
             return
 
         last_date = normalise_utc_timestamp(last_date_str)
+        fetch_start = last_date - pd.Timedelta(days=self._UPDATE_OVERLAP_DAYS)
 
         logger.info(f"Updating {ticker} from {last_date} (interval={interval})...")
 
         try:
             new_data = self._download_with_fallback(
-                ticker, interval=interval, start=last_date
+                ticker, interval=interval, start=fetch_start
             )
             new_data = self._sanitise_ohlcv(new_data)
         except _FETCH_ERRORS as exc:

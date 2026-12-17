@@ -1219,5 +1219,263 @@ def test_insert_price_data_single_pass_sanitisation_and_zip_insertion(
         assert len(db.get_data("DIRECT.AX")) == 1
 
 
+@pytest.mark.offline
+def test_split_refresh_1h_rescales_older_history_beyond_retention_window():
+    """
+    When a 1h split refresh only returns the most recent 730 days of bars,
+    older stored bars must be rescaled by the seam price ratio rather than
+    deleted, and commit=False rollback must restore all rows intact.
+    """
+    old_dates = pd.date_range("2022-01-03 00:00", periods=3, freq="1h", tz="UTC")
+    recent_dates = pd.date_range("2024-06-01 00:00", periods=3, freq="1h", tz="UTC")
+    initial_dates = old_dates.append(recent_dates)
+    initial_df = pd.DataFrame(
+        {
+            "Open": [200.0, 202.0, 204.0, 210.0, 212.0, 214.0],
+            "High": [201.0, 203.0, 205.0, 211.0, 213.0, 215.0],
+            "Low": [199.0, 201.0, 203.0, 209.0, 211.0, 213.0],
+            "Close": [200.0, 202.0, 204.0, 210.0, 212.0, 214.0],
+            "Volume": [1000.0, 1100.0, 1200.0, 1300.0, 1400.0, 1500.0],
+        },
+        index=initial_dates,
+    )
+
+    overlap_dates = pd.date_range("2024-06-01 01:00", periods=3, freq="1h", tz="UTC")
+    overlap_df = pd.DataFrame(
+        {
+            "Open": [106.0, 107.0, 108.0],
+            "High": [106.5, 107.5, 108.5],
+            "Low": [105.5, 106.5, 107.5],
+            "Close": [106.0, 107.0, 108.0],
+            "Volume": [2800.0, 3000.0, 3200.0],
+        },
+        index=overlap_dates,
+    )
+
+    refresh_dates = pd.date_range("2024-06-01 00:00", periods=4, freq="1h", tz="UTC")
+    refresh_df = pd.DataFrame(
+        {
+            "Open": [105.0, 106.0, 107.0, 108.0],
+            "High": [105.5, 106.5, 107.5, 108.5],
+            "Low": [104.5, 105.5, 106.5, 107.5],
+            "Close": [105.0, 106.0, 107.0, 108.0],
+            "Volume": [2600.0, 2800.0, 3000.0, 3200.0],
+        },
+        index=refresh_dates,
+    )
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.fetch_quarterly_data") as mock_q,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_q.return_value = initial_df
+        db.add_ticker("LONG1H.AX", start_date="2022-01-01", interval="1h")
+
+        mock_yf.return_value = overlap_df
+        mock_q.return_value = refresh_df
+        db.update_ticker("LONG1H.AX", commit=False)
+        assert db.conn.in_transaction
+
+        stored_uncommitted = db.get_data("LONG1H.AX")
+        assert len(stored_uncommitted) == 7
+        np.testing.assert_allclose(
+            stored_uncommitted.loc[old_dates, "Close"].to_numpy(),
+            [100.0, 101.0, 102.0],
+        )
+        np.testing.assert_allclose(
+            stored_uncommitted.loc[old_dates, "Volume"].to_numpy(),
+            [2000.0, 2200.0, 2400.0],
+        )
+        np.testing.assert_allclose(
+            stored_uncommitted.loc[refresh_dates, "Close"].to_numpy(),
+            refresh_df["Close"].to_numpy(),
+        )
+
+        # Rollback restores pre-split older and newer bars intact
+        db.conn.rollback()
+        restored = db.get_data("LONG1H.AX")
+        assert len(restored) == 6
+        np.testing.assert_allclose(
+            restored["Close"].to_numpy(), initial_df["Close"].to_numpy()
+        )
+
+        # Committed split refresh persists rescaled older history + refreshed tail
+        db.update_ticker("LONG1H.AX", commit=True)
+        committed = db.get_data("LONG1H.AX")
+        assert len(committed) == 7
+        np.testing.assert_allclose(
+            committed.loc[old_dates, "Open"].to_numpy(), [100.0, 101.0, 102.0]
+        )
+        np.testing.assert_allclose(
+            committed.loc[old_dates, "High"].to_numpy(), [100.5, 101.5, 102.5]
+        )
+        np.testing.assert_allclose(
+            committed.loc[old_dates, "Low"].to_numpy(), [99.5, 100.5, 101.5]
+        )
+        np.testing.assert_allclose(
+            committed.loc[old_dates, "Close"].to_numpy(), [100.0, 101.0, 102.0]
+        )
+        np.testing.assert_allclose(
+            committed.loc[old_dates, "Volume"].to_numpy(), [2000.0, 2200.0, 2400.0]
+        )
+        np.testing.assert_allclose(
+            committed.loc[refresh_dates, "Close"].to_numpy(),
+            refresh_df["Close"].to_numpy(),
+        )
+
+
+@pytest.mark.offline
+def test_split_refresh_aborts_when_disjoint_from_older_history():
+    """
+    If a split refresh returns data starting strictly after all stored bars
+    with no overlapping seam bar, existing history must be preserved untouched.
+    """
+    old_dates = pd.date_range("2022-01-03 00:00", periods=3, freq="1h", tz="UTC")
+    initial_df = pd.DataFrame(
+        {
+            "Open": [200.0, 202.0, 204.0],
+            "High": [201.0, 203.0, 205.0],
+            "Low": [199.0, 201.0, 203.0],
+            "Close": [200.0, 202.0, 204.0],
+            "Volume": [1000.0, 1100.0, 1200.0],
+        },
+        index=old_dates,
+    )
+    disjoint_dates = pd.date_range("2024-06-01 00:00", periods=2, freq="1h", tz="UTC")
+    disjoint_df = pd.DataFrame(
+        {
+            "Open": [105.0, 106.0],
+            "High": [105.5, 106.5],
+            "Low": [104.5, 105.5],
+            "Close": [105.0, 106.0],
+            "Volume": [2000.0, 2100.0],
+        },
+        index=disjoint_dates,
+    )
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.fetch_quarterly_data") as mock_q,
+    ):
+        mock_q.return_value = initial_df
+        db.add_ticker("DISJOINT.AX", start_date="2022-01-01", interval="1h")
+        ticker_id = db.conn.execute(
+            "SELECT id FROM tickers WHERE ticker = ?", ("DISJOINT.AX",)
+        ).fetchone()[0]
+
+        mock_q.return_value = disjoint_df
+        db._refresh_full_history_atomic("DISJOINT.AX", ticker_id, "1h", commit=True)
+
+        stored = db.get_data("DISJOINT.AX")
+        assert len(stored) == 3
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(), initial_df["Close"].to_numpy()
+        )
+
+
+@pytest.mark.offline
+def test_update_ticker_uses_overlap_lookback_buffer_for_split_detection(
+    oracle_f_split_seam,
+):
+    """
+    _update_ticker_internal must step start back by _UPDATE_OVERLAP_DAYS so
+    overlapping bars are fetched and checked for corporate-action drift even
+    when last_date is the final bar of a session.
+    """
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.yf.download") as mock_yf,
+    ):
+        mock_yf.return_value = oracle_f_split_seam.pre_split.copy()
+        db.add_ticker("OVERLAP.AX", start_date="2023-01-02", interval="1d")
+        last_stored = db.get_data("OVERLAP.AX").index.max()
+
+        mock_yf.side_effect = [
+            oracle_f_split_seam.post_split_overlap.copy(),
+            oracle_f_split_seam.expected_adjusted.copy(),
+        ]
+        db.update_ticker("OVERLAP.AX")
+
+        first_update_call = mock_yf.call_args_list[1]
+        assert first_update_call.kwargs["start"] == (
+            last_stored - pd.Timedelta(days=db._UPDATE_OVERLAP_DAYS)
+        )
+        stored = db.get_data("OVERLAP.AX")
+        np.testing.assert_allclose(
+            stored["Close"].to_numpy(),
+            oracle_f_split_seam.expected_adjusted["Close"].to_numpy(),
+        )
+
+
+@pytest.mark.offline
+def test_add_ticker_default_1h_caps_lookback_to_729_days():
+    """
+    Default add_ticker(..., interval='1h') without start_date/start_year must
+    cap the quarterly lookback to 729 days instead of requesting 5 years.
+    """
+    fake_dt = MagicMock()
+    fake_dt.now.return_value = real_datetime(2026, 6, 15, 12, 0, 0, tzinfo=UTC)
+
+    dates = pd.date_range("2026-06-14", periods=2, freq="1h", tz="UTC")
+    sample_df = pd.DataFrame(
+        {
+            "Open": [10.0, 10.5],
+            "High": [11.0, 11.5],
+            "Low": [9.5, 10.0],
+            "Close": [10.2, 10.8],
+            "Volume": [100.0, 120.0],
+        },
+        index=dates,
+    )
+
+    with (
+        DatabaseManager(":memory:") as db,
+        patch("pyquantflow.data.database.datetime", fake_dt),
+        patch(
+            "pyquantflow.data.database.fetch_quarterly_data", return_value=sample_df
+        ) as mock_q,
+    ):
+        db.add_ticker("CAP1H.AX")
+
+    time_dict = mock_q.call_args.args[1]
+    assert time_dict == {
+        2024: [2, 3, 4],
+        2025: [1, 2, 3, 4],
+        2026: [1, 2],
+    }
+
+
+@pytest.mark.offline
+def test_database_manager_uri_in_memory_creates_no_files_on_disk(
+    tmp_path, monkeypatch
+):
+    """
+    Shared in-memory SQLite URIs must pass uri=True to sqlite3.connect so they
+    share RAM state and never create stray files on disk.
+    """
+    monkeypatch.chdir(tmp_path)
+    uri = "file:test_shared_mkt?mode=memory&cache=shared"
+    dates = pd.date_range("2024-01-02", periods=2, freq="1d", tz="UTC")
+    df = pd.DataFrame(
+        {
+            "Open": [10.0, 11.0],
+            "High": [11.0, 12.0],
+            "Low": [9.0, 10.0],
+            "Close": [10.5, 11.5],
+            "Volume": [100.0, 200.0],
+        },
+        index=dates,
+    )
+
+    with DatabaseManager(uri) as db1, DatabaseManager(uri) as db2:
+        with patch("pyquantflow.data.database.yf.download", return_value=df):
+            db1.add_ticker("URI.AX", start_date="2024-01-01", interval="1d")
+        loaded = db2.get_data("URI.AX")
+        assert len(loaded) == 2
+
+    assert list(tmp_path.iterdir()) == []
+
+
 if __name__ == "__main__":
     unittest.main()

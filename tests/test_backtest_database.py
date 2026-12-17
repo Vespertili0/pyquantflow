@@ -243,3 +243,18 @@ def test_in_memory_db_preserves_pragmas_compatibility():
             rows = db.load_results(batch_run_name="mem_run")
             assert len(rows) == 1
             assert rows[0]["ticker"] == "MEM"
+
+
+@pytest.mark.offline
+def test_uri_in_memory_shares_state_and_creates_no_files(tmp_path, monkeypatch):
+    """Shared in-memory SQLite URIs must use uri=True and leave no files on disk."""
+    monkeypatch.chdir(tmp_path)
+    uri = "file:test_shared_bt?mode=memory&cache=shared"
+    with BacktestDatabaseManager(uri) as db1, BacktestDatabaseManager(uri) as db2:
+        db1.save_result("URI.AX", {"Return [%]": 12.5}, "shared_run")
+        rows = db2.load_results(batch_run_name="shared_run")
+        assert len(rows) == 1
+        assert rows[0]["ticker"] == "URI.AX"
+        assert rows[0]["metrics"]["Return [%]"] == 12.5
+
+    assert list(tmp_path.iterdir()) == []
