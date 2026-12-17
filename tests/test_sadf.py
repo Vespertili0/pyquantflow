@@ -715,7 +715,9 @@ class TestMaxWindowAndParity:
         )
         extended_prices = pd.concat([prefix_prices, future_prices])
 
-        input_prefix = prefix_prices if model.startswith("sm") else np.log(prefix_prices)
+        input_prefix = (
+            prefix_prices if model.startswith("sm") else np.log(prefix_prices)
+        )
         input_extended = (
             extended_prices if model.startswith("sm") else np.log(extended_prices)
         )
