@@ -121,9 +121,9 @@ def _solve_ols_moment_stats(
     yy_cum_scale: float | jnp.ndarray = 0.0,
 ) -> float:
     """
-    Solve OLS from precomputed moment matrices ``(X'X, X'y, y'y)`` via a single
-    Cholesky factorisation and return the t-statistic for the first coefficient
-    (index 0).
+    Solve OLS from precomputed moment matrices ``(X'X, X'y, y'y)`` via causal
+    diagonal equilibration and a single Cholesky factorisation, returning the
+    t-statistic for the first coefficient (index 0).
 
     Returns ``NaN`` whenever degrees of freedom ``n_obs - k <= 0``, input
     moments are non-finite, ``X'X`` is singular or ill-conditioned, or the
@@ -139,13 +139,25 @@ def _solve_ols_moment_stats(
         & jnp.isfinite(yy_ref)
     )
 
-    c_factor, lower = jax.scipy.linalg.cho_factor(xx_window, lower=True)
+    # Causal diagonal equilibration: normalise X'X to unit diagonal using only
+    # the current window's moments so conditioning checks are scale-invariant
+    # and require no full-series lookahead scaling.
+    diag_xx = jnp.diag(xx_window)
+    diag_valid = jnp.all(jnp.isfinite(diag_xx)) & jnp.all(diag_xx > 1e-300)
+    safe_diag = jnp.where(diag_valid, diag_xx, 1.0)
+    inv_d = 1.0 / jnp.sqrt(safe_diag)
+
+    xx_scaled = (inv_d[:, None] * xx_window) * inv_d[None, :]
+    xy_scaled = inv_d[:, None] * xy_window
+
+    c_factor, lower = jax.scipy.linalg.cho_factor(xx_scaled, lower=True)
     l_factor = jnp.tril(c_factor)
     chol_diag = jnp.diag(c_factor)
     max_diag = jnp.max(chol_diag)
-    l_fro_norm = jnp.sqrt(jnp.maximum(jnp.trace(xx_window), 0.0))
+    l_fro_norm = jnp.sqrt(jnp.maximum(jnp.trace(xx_scaled), 0.0))
     chol_valid = (
         inputs_finite
+        & diag_valid
         & jnp.all(jnp.isfinite(l_factor))
         & jnp.isfinite(max_diag)
         & jnp.isfinite(l_fro_norm)
@@ -154,17 +166,19 @@ def _solve_ols_moment_stats(
         & jnp.all(chol_diag > 1e-6 * l_fro_norm)
     )
 
-    # Solve (X'X) beta = X'y and (X'X) v = e_0 from the single Cholesky factor;
-    # only the (0, 0) entry of (X'X)^-1 is required for the first coefficient SE.
+    # Solve (D^-1 X'X D^-1) beta_scaled = D^-1 X'y and (D^-1 X'X D^-1) v = e_0
+    # from the single Cholesky factor. Because beta_scaled[0] = d_0 * beta[0]
+    # and (xx_scaled^-1)[0, 0] = d_0^2 * (X'X^-1)[0, 0], d_0 cancels identically
+    # in the t-statistic beta[0] / SE(beta[0]).
     e_0 = jnp.zeros((k, 1), dtype=xx_window.dtype).at[0, 0].set(1.0)
-    rhs = jnp.concatenate([xy_window, e_0], axis=1)
+    rhs = jnp.concatenate([xy_scaled, e_0], axis=1)
     sol = jax.scipy.linalg.cho_solve((c_factor, lower), rhs)
     beta = sol[:, :1]
     xx_inv_00 = sol[0, 1]
 
     term_1 = yy_val
-    term_2 = 2.0 * (beta.T @ xy_window)[0, 0]
-    term_3 = (beta.T @ (xx_window @ beta))[0, 0]
+    term_2 = 2.0 * (beta.T @ xy_scaled)[0, 0]
+    term_3 = (beta.T @ (xx_scaled @ beta))[0, 0]
     sse = jnp.maximum(term_1 - term_2 + term_3, 0.0)
     energy_scale = jnp.maximum(yy_val, jnp.maximum(yy_ref, 0.0))
 
@@ -392,32 +406,22 @@ def get_sadf_jax(
     if len(X_df) < min_length:
         return pd.Series(np.nan, index=series.index, dtype=np.float64)
 
-    # Centre and scale non-constant regressors and response to eliminate
-    # catastrophic cancellation in prefix-sum moments while preserving exact t-stats.
     X_np = X_df.to_numpy(dtype=np.float64, copy=True)
     y_np = y_df.to_numpy(dtype=np.float64, copy=True).reshape(-1, 1)
     has_const = "const" in X_df.columns
-
-    for j, col_name in enumerate(X_df.columns):
-        if col_name == "const":
-            continue
-        if has_const:
-            X_np[:, j] -= np.mean(X_np[:, j])
-            scale = float(np.std(X_np[:, j]))
-        else:
-            scale = float(np.sqrt(np.mean(X_np[:, j] ** 2)))
-        if scale > 1e-12:
-            X_np[:, j] /= scale
-
-    if has_const:
-        y_np -= np.mean(y_np)
-        y_scale = float(np.std(y_np))
-    else:
-        y_scale = float(np.sqrt(np.mean(y_np**2)))
-    if y_scale > 1e-12:
-        y_np /= y_scale
-
     use_abs_penalty = model.startswith("sm")
+
+    # Apply strictly causal bar-0 offset removal when an intercept is present to
+    # avoid DC-offset cancellation in prefix sums without any future lookahead.
+    if has_const:
+        for j, col_name in enumerate(X_df.columns):
+            if col_name != "const":
+                X_np[:, j] -= X_np[0, j]
+        # Level-based sub-martingale models have non-zero baseline levels in y;
+        # differenced ADF models already have zero-centred returns (and exact 0.0
+        # on halted bars), so y is left unshifted for them.
+        if use_abs_penalty:
+            y_np -= y_np[0, 0]
 
     # Run JAX kernel inside a local float64 context (no global x64 mutation)
     with jax.enable_x64():

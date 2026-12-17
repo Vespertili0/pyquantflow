@@ -682,6 +682,112 @@ class TestMaxWindowAndParity:
                 equal_nan=True,
             )
 
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "no_trend",
+            "linear",
+            "quadratic",
+            "sm_poly_1",
+            "sm_poly_2",
+            "sm_exp",
+            "sm_power",
+        ],
+    )
+    def test_strict_causality_prefix_invariance_under_future_bubble(self, model):
+        """
+        Appending a massive future bubble must not alter earlier SADF values
+        (no full-series mean/std lookahead scaling).
+        """
+        prefix_prices = _make_price_series(n_bars=60, seed=101)
+        rng = np.random.default_rng(202)
+        future_dates = pd.date_range(
+            prefix_prices.index[-1] + pd.Timedelta(hours=1),
+            periods=60,
+            freq="1h",
+            tz="UTC",
+        )
+        bubble_returns = np.linspace(0.05, 0.25, 60) + rng.normal(0.0, 0.15, 60)
+        future_prices = pd.Series(
+            prefix_prices.iloc[-1] * 100.0 * np.exp(np.cumsum(bubble_returns)),
+            index=future_dates,
+            name="Close",
+        )
+        extended_prices = pd.concat([prefix_prices, future_prices])
+
+        input_prefix = prefix_prices if model.startswith("sm") else np.log(prefix_prices)
+        input_extended = (
+            extended_prices if model.startswith("sm") else np.log(extended_prices)
+        )
+
+        res_prefix = get_sadf_jax(
+            input_prefix,
+            model=model,
+            lags=1,
+            min_length=15,
+            add_const=True,
+            max_window=25,
+        )
+        res_extended = get_sadf_jax(
+            input_extended,
+            model=model,
+            lags=1,
+            min_length=15,
+            add_const=True,
+            max_window=25,
+        )
+        np.testing.assert_allclose(
+            res_extended.loc[res_prefix.index].to_numpy(),
+            res_prefix.to_numpy(),
+            rtol=1e-9,
+            atol=1e-9,
+            equal_nan=True,
+        )
+
+        if model == "no_trend":
+            res_no_const_prefix = get_sadf_jax(
+                input_prefix,
+                model="no_trend",
+                lags=1,
+                min_length=15,
+                add_const=False,
+                max_window=25,
+            )
+            res_no_const_ext = get_sadf_jax(
+                input_extended,
+                model="no_trend",
+                lags=1,
+                min_length=15,
+                add_const=False,
+                max_window=25,
+            )
+            np.testing.assert_allclose(
+                res_no_const_ext.loc[res_no_const_prefix.index].to_numpy(),
+                res_no_const_prefix.to_numpy(),
+                rtol=1e-9,
+                atol=1e-9,
+                equal_nan=True,
+            )
+
+    @pytest.mark.parametrize("model", ["quadratic", "sm_poly_1", "sm_poly_2"])
+    def test_long_series_early_windows_remain_finite(self, model):
+        """
+        On a 10,000-bar hourly series with quadratic trend terms, causal
+        diagonal equilibration must keep early windows finite instead of NaN.
+        """
+        prices = _make_price_series(n_bars=10_000, seed=42)
+        input_series = prices if model.startswith("sm") else np.log(prices)
+
+        res = get_sadf_jax(
+            input_series,
+            model=model,
+            lags=1,
+            min_length=20,
+            add_const=True,
+            max_window=40,
+        )
+        assert np.all(np.isfinite(res.iloc[:50].to_numpy()))
+
 
 class TestSADFValidationAndHygiene:
     """Input validation and ``jax_enable_x64`` isolation tests."""
