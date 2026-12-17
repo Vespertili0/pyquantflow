@@ -660,10 +660,10 @@ def test_triple_barrier_non_datetime_index_and_numpy_input():
     TripleBarrierLabeler and apply_triple_barrier must handle NumPy arrays and
     RangeIndex Series without raising TypeError or corrupting t1 with NaT/int64.
     """
-    arr = np.array([100.0, 102.0, 105.0, 101.0, 99.0, 103.0, 104.0, 106.0, 102.0, 100.0])
-    labeler = TripleBarrierLabeler(
-        pt=1.0, sl=1.0, vertical_barrier_steps=3, vol_span=3
+    arr = np.array(
+        [100.0, 102.0, 105.0, 101.0, 99.0, 103.0, 104.0, 106.0, 102.0, 100.0]
     )
+    labeler = TripleBarrierLabeler(pt=1.0, sl=1.0, vertical_barrier_steps=3, vol_span=3)
     result = labeler.transform(arr)
 
     assert result["t1"].dtype == object
