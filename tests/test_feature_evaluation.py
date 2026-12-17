@@ -1672,6 +1672,47 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
         clusters = fc.cluster_correlation_matrix(mean_corr)
         self.assertEqual(clusters, {1: ["f1", "f2"]})
 
+    def test_importance_evaluator_weight_free_pipeline_warns_without_crashing(self):
+        from sklearn.neighbors import KNeighborsClassifier
+        from sklearn.pipeline import Pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        from pyquantflow.model.feature_evaluation import ImportanceEvaluator
+
+        rng = np.random.default_rng(77)
+        dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
+        X = pd.DataFrame(
+            {"f1": rng.normal(size=30), "f2": rng.normal(size=30)}, index=dates
+        )
+        y = pd.Series(rng.integers(0, 2, size=30), index=dates, name="target")
+        t1 = pd.Series(dates + pd.Timedelta(days=1), index=dates, name="t1")
+        sw = pd.Series(np.ones(30), index=dates, name="weight")
+
+        fc = FeatureClusterer()
+        ev = ImportanceEvaluator(
+            clusterer=fc,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            target_col="target",
+            weight_col="weight",
+            t1_col="t1",
+        )
+        pipe = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("knn", KNeighborsClassifier(n_neighbors=3)),
+            ]
+        )
+        with self.assertWarnsRegex(UserWarning, r"sample_weight"):
+            out = ev.evaluate(
+                X=X,
+                y=y,
+                regimes=pd.Series(0, index=dates),
+                estimator=pipe,
+                t1=t1,
+                sample_weight=sw,
+            )
+        self.assertFalse(out.empty)
+
 
 if __name__ == "__main__":
     unittest.main()

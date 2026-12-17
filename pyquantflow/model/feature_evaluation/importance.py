@@ -13,6 +13,7 @@ from sklearn.base import BaseEstimator, clone
 from sklearn.utils.class_weight import compute_sample_weight
 
 from pyquantflow.core.panel import slice_purged_train
+from pyquantflow.model.training import _build_sample_weight_fit_params
 
 from .clustering import FeatureClusterer
 
@@ -367,11 +368,9 @@ class ImportanceEvaluator:
                 if train_sw is not None:
                     if train_sw.sum() > 0:
                         train_sw = train_sw / train_sw.mean()
-                    if hasattr(estimator, "steps"):
-                        final_step = estimator.steps[-1][0]
-                        fit_params[f"{final_step}__sample_weight"] = train_sw
-                    else:
-                        fit_params["sample_weight"] = train_sw
+                    fit_params.update(
+                        _build_sample_weight_fit_params(estimator, train_sw)
+                    )
 
                 fold_sfi: dict[int, float] = {}
                 fold_mda: dict[int, float] = {}

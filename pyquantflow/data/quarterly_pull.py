@@ -10,7 +10,7 @@ import warnings
 import pandas as pd
 import yfinance as yf
 
-from pyquantflow.core.panel import normalise_utc_index
+from pyquantflow.core.panel import normalise_utc_index, normalise_utc_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ def fetch_quarterly_data(
     time_dict,
     period="quarterly",
     interval="1h",
+    min_start: pd.Timestamp | str | None = None,
 ) -> pd.DataFrame:
     """
     Fetch stock data from Yahoo Finance for specified quarters and years,
@@ -71,6 +72,11 @@ def fetch_quarterly_data(
         Chunking period (currently only ``"quarterly"`` is supported).
     interval : str, default="1h"
         Bar interval forwarded to ``yfinance.download``.
+    min_start : pd.Timestamp, str, or None, optional
+        Optional inclusive lower-bound timestamp/date. Quarters whose exclusive
+        end date is on or before ``min_start`` are skipped, and a straddling
+        first quarter's ``start`` date is clamped to ``min_start``'s UTC date
+        (``YYYY-MM-DD``).
 
     Returns
     -------
@@ -92,6 +98,12 @@ def fetch_quarterly_data(
     data_frames: list[pd.DataFrame] = []
     failed_chunks: list[tuple[int, int, str]] = []
 
+    min_start_date: str | None = None
+    if min_start is not None:
+        min_start_ts = normalise_utc_timestamp(min_start)
+        if not pd.isna(min_start_ts):
+            min_start_date = min_start_ts.strftime("%Y-%m-%d")
+
     for year, timeframes in time_dict.items():
         year_int = int(year)
         for t in timeframes:
@@ -101,11 +113,18 @@ def fetch_quarterly_data(
                 )
             start, end = all_period[t]
             end_year = year_int + 1 if t == 4 else year_int
+            chunk_start = f"{year_int}-{start}"
+            chunk_end = f"{end_year}-{end}"
+            if min_start_date is not None:
+                if chunk_end <= min_start_date:
+                    continue
+                if chunk_start < min_start_date:
+                    chunk_start = min_start_date
             try:
                 new = _download_chunk(
                     ticker=ticker,
-                    start=f"{year_int}-{start}",
-                    end=f"{end_year}-{end}",
+                    start=chunk_start,
+                    end=chunk_end,
                     interval=interval,
                 )
             except _DOWNLOAD_ERRORS as exc:

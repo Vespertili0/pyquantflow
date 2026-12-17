@@ -1632,6 +1632,28 @@ class TestPhase4DiagnosticsAuditFixes(unittest.TestCase):
         self.assertEqual(res.metadata["top_cluster_id"], -1)
         self.assertEqual(res.metadata["top_cluster_mda"], 0.0)
 
+    def test_feature_clusters_dict_input_with_unnamed_index_aggregates_cleanly(self):
+        corr_2 = pd.DataFrame(
+            [[1.0, 0.3], [0.3, 1.0]],
+            index=["f1", "f2"],
+            columns=["f1", "f2"],
+        )
+        sfi_0 = pd.DataFrame(
+            {"features": ["f1", "f2"], "sfi_mean": [0.2, 0.1], "sfi_std": [0.02, 0.01]}
+        )
+        mda_0 = pd.DataFrame({"mda_mean": [0.3, 0.15], "mda_std": [0.03, 0.02]})
+        sfi_1 = pd.DataFrame(
+            {"features": ["f1", "f2"], "sfi_mean": [0.25, 0.12], "sfi_std": [0.02, 0.01]}
+        )
+        mda_1 = pd.DataFrame({"mda_mean": [0.35, 0.18], "mda_std": [0.03, 0.02]})
+        regime_dict = {
+            0: {"SFI": sfi_0, "MDA": mda_0},
+            1: {"SFI": sfi_1, "MDA": mda_1},
+        }
+        res = plot_feature_clusters(regime_dict, corr_2, regime_id=None)
+        self.assertEqual(res.metadata["n_features"], 2)
+        self.assertEqual(res.metadata["n_clusters"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

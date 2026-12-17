@@ -27,6 +27,54 @@ def _resolve_metric_name(metric: Callable) -> str:
     return type(metric).__name__
 
 
+def _build_sample_weight_fit_params(
+    estimator: Any,
+    sample_weight: np.ndarray | None,
+    *,
+    warn_if_unsupported: bool = True,
+) -> dict[str, np.ndarray]:
+    """
+    Build ``sample_weight`` fit kwargs for a bare estimator or (possibly
+    nested) scikit-learn ``Pipeline``.
+
+    Inspects the terminal estimator's ``.fit`` signature and emits a
+    ``UserWarning`` (rather than raising ``TypeError`` or dropping weights
+    silently) when ``sample_weight`` is unsupported.
+    """
+    if sample_weight is None:
+        return {}
+
+    prefix_parts: list[str] = []
+    target = estimator
+    while hasattr(target, "steps") and target.steps:
+        step_name, target = target.steps[-1]
+        prefix_parts.append(str(step_name))
+
+    if target is None or not hasattr(target, "fit"):
+        return {}
+
+    fit_params = inspect.signature(target.fit).parameters
+    accepts_sw = "sample_weight" in fit_params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in fit_params.values()
+    )
+    if not accepts_sw:
+        if warn_if_unsupported:
+            warnings.warn(
+                f"Estimator {type(target).__name__} does not accept "
+                f"'sample_weight' in fit(); fitting without sample weights.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return {}
+
+    key = (
+        f"{'__'.join(prefix_parts)}__sample_weight"
+        if prefix_parts
+        else "sample_weight"
+    )
+    return {key: sample_weight}
+
+
 def _extract_1d_target(
     y: pd.Series | pd.DataFrame | np.ndarray,
 ) -> pd.Series | np.ndarray:
@@ -310,11 +358,9 @@ class HyperparameterOptimiser:
                     sw_sum = float(sample_weight.sum())
                     if sw_sum > 0.0:
                         sample_weight = sample_weight / sample_weight.mean()
-                    if hasattr(model, "steps"):
-                        final_step_name = model.steps[-1][0]
-                        fit_params[f"{final_step_name}__sample_weight"] = sample_weight
-                    else:
-                        fit_params["sample_weight"] = sample_weight
+                    fit_params.update(
+                        _build_sample_weight_fit_params(model, sample_weight)
+                    )
 
                 model.fit(X_train_fold, y_train_fold, **fit_params)
 

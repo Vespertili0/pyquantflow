@@ -748,21 +748,23 @@ class LabelPipeline:
     ) -> dict[str, np.ndarray]:
         if sample_weight is None:
             return {}
-        if hasattr(estimator, "steps") and estimator.steps:
-            final_name, final_estimator = estimator.steps[-1]
-            if final_estimator is None or not hasattr(final_estimator, "fit"):
-                return {}
-            fit_params = inspect.signature(final_estimator.fit).parameters
-            if "sample_weight" in fit_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in fit_params.values()
-            ):
-                return {f"{final_name}__sample_weight": sample_weight}
+        prefix_parts: list[str] = []
+        target: object = estimator
+        while hasattr(target, "steps") and target.steps:
+            step_name, target = target.steps[-1]
+            prefix_parts.append(str(step_name))
+        if target is None or not hasattr(target, "fit"):
             return {}
-        fit_params = inspect.signature(estimator.fit).parameters
+        fit_params = inspect.signature(target.fit).parameters
         if "sample_weight" in fit_params or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in fit_params.values()
         ):
-            return {"sample_weight": sample_weight}
+            key = (
+                f"{'__'.join(prefix_parts)}__sample_weight"
+                if prefix_parts
+                else "sample_weight"
+            )
+            return {key: sample_weight}
         return {}
 
     def add_model_predictions(

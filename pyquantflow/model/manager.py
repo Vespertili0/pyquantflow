@@ -24,6 +24,7 @@ except ImportError:
 from pyquantflow.core import QuantDataset, TrainTestSplit
 from pyquantflow.model.training import (
     HyperparameterOptimiser,
+    _build_sample_weight_fit_params,
     _extract_1d_target,
     _resolve_metric_name,
     _score_with_sample_weight,
@@ -470,11 +471,9 @@ class ClassifierEngine(BaseModelEngine):
         if sample_weight is not None:
             if float(sample_weight.sum()) > 0.0:
                 sample_weight = sample_weight / sample_weight.mean()
-            if hasattr(self.best_estimator_, "steps"):
-                final_step_name = self.best_estimator_.steps[-1][0]
-                fit_params[f"{final_step_name}__sample_weight"] = sample_weight
-            else:
-                fit_params["sample_weight"] = sample_weight
+            fit_params.update(
+                _build_sample_weight_fit_params(self.best_estimator_, sample_weight)
+            )
 
         X_tr_features = X_tr_df[resolved_features]
         X_te_features = X_te_df[resolved_features]

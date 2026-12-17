@@ -16,6 +16,9 @@ from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, fbeta_score, log_loss
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from pyquantflow.core import LabelSchema, QuantDataset, TrainTestSplit
 from pyquantflow.model.cross_validation import PurgedKFoldCV
@@ -386,3 +389,28 @@ class TestClassifierEngineHardening:
             assert runs.iloc[0]["metrics.log_loss"] == pytest.approx(0.5)
         finally:
             mlflow.set_tracking_uri(prev_uri)
+
+
+@pytest.mark.offline
+def test_classifier_engine_weight_free_pipeline_warns_instead_of_crashing():
+    ds = oracles.oracle_d_two_ticker_label_schemas(n_days=30).binary
+    split = TrainTestSplit(
+        train=ds.iloc[:40],
+        test=ds.iloc[40:],
+        cutoff_date=ds.timestamps.max(),
+    )
+    engine = ClassifierEngine(HyperparameterOptimiser("engine_knn_sw_warn"))
+    with pytest.warns(UserWarning, match="sample_weight"):
+        res = engine.run_pipeline(
+            split=split,
+            model_factory=lambda _t: Pipeline(
+                [
+                    ("scaler", StandardScaler()),
+                    ("knn", KNeighborsClassifier(n_neighbors=3)),
+                ]
+            ),
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            n_trials=1,
+        )
+    assert isinstance(res, PipelineResult)
+    assert "accuracy" in res.validation_metrics

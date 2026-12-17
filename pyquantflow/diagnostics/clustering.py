@@ -27,6 +27,26 @@ def _pooled_std(means: pd.Series, stds: pd.Series) -> float:
     return float(np.sqrt(max(0.0, float(np.mean(s**2)) + float(np.var(m, ddof=0)))))
 
 
+def _normalise_cluster_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Ensure ``cluster_id`` and ``features`` columns exist without duplicates."""
+    out = df.copy()
+    if "cluster_id" not in out.columns:
+        if (
+            "index" in out.columns
+            and "features" in out.columns
+            and pd.api.types.is_integer_dtype(out["index"])
+        ):
+            out = out.rename(columns={"index": "cluster_id"})
+        else:
+            out["cluster_id"] = np.arange(len(out))
+    if "features" not in out.columns:
+        if "index" in out.columns:
+            out = out.rename(columns={"index": "features"})
+        else:
+            out["features"] = out.index.astype(str)
+    return out
+
+
 def _aggregate_regimes(df_all: pd.DataFrame) -> pd.DataFrame:
     """
     Aggregates cluster importance across regimes without cross-regime cluster_id
@@ -44,9 +64,7 @@ def _aggregate_regimes(df_all: pd.DataFrame) -> pd.DataFrame:
             ]
         )
 
-    work = df_all.copy()
-    if "features" not in work.columns:
-        work["features"] = work["cluster_id"].astype(str)
+    work = _normalise_cluster_frame(df_all)
 
     # Canonicalise feature membership so permuted cluster_ids across regimes align cleanly
     work["_canonical_features"] = work["features"].apply(
@@ -150,20 +168,7 @@ def plot_feature_clusters(
             )
             df = _aggregate_regimes(df_all)
 
-    if "cluster_id" not in df.columns:
-        if (
-            "index" in df.columns
-            and "features" in df.columns
-            and pd.api.types.is_integer_dtype(df["index"])
-        ):
-            df = df.rename(columns={"index": "cluster_id"})
-        else:
-            df["cluster_id"] = np.arange(len(df))
-    if "features" not in df.columns:
-        if "index" in df.columns:
-            df = df.rename(columns={"index": "features"})
-        else:
-            df["features"] = df.index.astype(str)
+    df = _normalise_cluster_frame(df)
 
     # Build cluster assignments map
     cluster_assignments = {}

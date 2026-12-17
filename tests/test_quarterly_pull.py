@@ -173,6 +173,34 @@ class TestQuarterlyPull(unittest.TestCase):
         self.assertEqual(result.index[0], pd.Timestamp("2023-03-30 23:00:00+00:00"))
         self.assertEqual(result.index[1], pd.Timestamp("2023-04-03 00:00:00+00:00"))
 
+    @patch("pyquantflow.data.quarterly_pull.yf.download")
+    def test_fetch_quarterly_data_clamps_straddling_first_quarter_and_skips_prior(
+        self, mock_download
+    ):
+        """
+        When min_start is supplied, quarters ending on or before min_start must
+        be skipped and a straddling first quarter's start must be clamped.
+        """
+        dates_q4 = pd.date_range("2024-12-18", periods=2, freq="1h", tz="UTC")
+        dates_q1 = pd.date_range("2025-01-02", periods=2, freq="1h", tz="UTC")
+        mock_download.side_effect = [
+            pd.DataFrame({"Close": [10.0, 11.0]}, index=dates_q4),
+            pd.DataFrame({"Close": [12.0, 13.0]}, index=dates_q1),
+        ]
+
+        result = fetch_quarterly_data(
+            "BHP.AX",
+            {2024: [3, 4], 2025: [1]},
+            min_start="2024-12-18",
+        )
+
+        self.assertEqual(mock_download.call_count, 2)
+        self.assertEqual(mock_download.call_args_list[0].kwargs["start"], "2024-12-18")
+        self.assertEqual(mock_download.call_args_list[0].kwargs["end"], "2025-01-01")
+        self.assertEqual(mock_download.call_args_list[1].kwargs["start"], "2025-01-01")
+        self.assertEqual(mock_download.call_args_list[1].kwargs["end"], "2025-04-01")
+        self.assertEqual(len(result), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

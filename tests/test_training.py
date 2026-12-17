@@ -15,10 +15,16 @@ from sklearn.dummy import DummyClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score, log_loss, roc_auc_score
 from sklearn.model_selection import KFold
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from pyquantflow.core import LabelSchema, QuantDataset
 from pyquantflow.model.cross_validation import PurgedKFoldCV
-from pyquantflow.model.training import HyperparameterOptimiser
+from pyquantflow.model.training import (
+    HyperparameterOptimiser,
+    _build_sample_weight_fit_params,
+)
 from tests import oracles
 from tests.strategies import quant_dataset_strategy
 
@@ -399,3 +405,44 @@ class TestHyperparameterOptimiser:
             n_trials=1,
         )
         assert study.best_value == pytest.approx(float(np.mean(expected_scores)))
+
+    def test_weight_free_pipeline_warns_instead_of_crashing(self):
+        ds = oracles.oracle_d_two_ticker_label_schemas(n_days=20).binary
+        cv = PurgedKFoldCV(n_splits=2, embargo_pct=0.0)
+        nested_knn = Pipeline(
+            [
+                ("outer", StandardScaler()),
+                (
+                    "inner",
+                    Pipeline([("knn", KNeighborsClassifier(n_neighbors=3))]),
+                ),
+            ]
+        )
+        with pytest.warns(UserWarning, match="sample_weight"):
+            assert _build_sample_weight_fit_params(nested_knn, np.ones(5)) == {}
+
+        nested_lr = Pipeline(
+            [
+                ("outer", StandardScaler()),
+                ("inner", Pipeline([("lr", LogisticRegression())])),
+            ]
+        )
+        assert "inner__lr__sample_weight" in _build_sample_weight_fit_params(
+            nested_lr, np.ones(5)
+        )
+
+        opt = HyperparameterOptimiser(study_name="knn_sw_warn")
+        with pytest.warns(UserWarning, match="sample_weight"):
+            study = opt.run(
+                ds,
+                model_factory=lambda _t: Pipeline(
+                    [
+                        ("scaler", StandardScaler()),
+                        ("knn", KNeighborsClassifier(n_neighbors=3)),
+                    ]
+                ),
+                cv=cv,
+                metric=accuracy_score,
+                n_trials=1,
+            )
+        assert np.isfinite(study.best_value)

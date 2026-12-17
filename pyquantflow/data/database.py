@@ -73,6 +73,7 @@ class DatabaseManager:
             raise ValueError(
                 f"split_drift_tol must be finite and non-negative, got {split_drift_tol!r}."
             )
+        self._is_memory = is_memory
         self.conn = sqlite3.connect(db_path, uri=is_uri)
         self.create_tables()
 
@@ -88,8 +89,9 @@ class DatabaseManager:
 
     def create_tables(self):
         self.conn.execute("PRAGMA foreign_keys = ON;")
-        self.conn.execute("PRAGMA journal_mode = WAL;")
-        self.conn.execute("PRAGMA synchronous = NORMAL;")
+        if not getattr(self, "_is_memory", False):
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+            self.conn.execute("PRAGMA synchronous = NORMAL;")
 
         cursor = self.conn.cursor()
         cursor.execute("""
@@ -199,7 +201,7 @@ class DatabaseManager:
         """
         if interval == "1h":
             time_dict = self._build_quarterly_time_dict(start_ts)
-            df = fetch_quarterly_data(ticker, time_dict)
+            df = fetch_quarterly_data(ticker, time_dict, min_start=start_ts)
             if clip_to_start and df is not None and not df.empty:
                 failed_chunks = df.attrs.get("failed_chunks")
                 df = normalise_utc_index(df)

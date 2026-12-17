@@ -1444,6 +1444,9 @@ def test_add_ticker_default_1h_caps_lookback_to_729_days():
         2025: [1, 2, 3, 4],
         2026: [1, 2],
     }
+    assert mock_q.call_args.kwargs["min_start"] == pd.Timestamp(
+        "2024-06-16 12:00:00+00:00"
+    )
 
 
 @pytest.mark.offline
@@ -1467,6 +1470,11 @@ def test_database_manager_uri_in_memory_creates_no_files_on_disk(tmp_path, monke
     )
 
     with DatabaseManager(uri) as db1, DatabaseManager(uri) as db2:
+        assert db1._is_memory is True
+        assert (
+            str(db1.conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            == "memory"
+        )
         with patch("pyquantflow.data.database.yf.download", return_value=df):
             db1.add_ticker("URI.AX", start_date="2024-01-01", interval="1d")
         loaded = db2.get_data("URI.AX")
