@@ -39,7 +39,24 @@ def _enforce_offline_marker(
         yield
         return
 
-    def _blocked_socket(*args, **kwargs):
+    real_socket_connect = socket.socket.connect
+    real_socket_connect_ex = socket.socket.connect_ex
+
+    def _guarded_socket_connect(self, *args, **kwargs):
+        if getattr(self, "family", None) == getattr(socket, "AF_UNIX", -1):
+            return real_socket_connect(self, *args, **kwargs)
+        raise RuntimeError(
+            "Offline test violated network isolation by attempting socket access."
+        )
+
+    def _guarded_socket_connect_ex(self, *args, **kwargs):
+        if getattr(self, "family", None) == getattr(socket, "AF_UNIX", -1):
+            return real_socket_connect_ex(self, *args, **kwargs)
+        raise RuntimeError(
+            "Offline test violated network isolation by attempting socket access."
+        )
+
+    def _blocked_create_connection(*args, **kwargs):
         raise RuntimeError(
             "Offline test violated network isolation by attempting socket access."
         )
@@ -69,9 +86,9 @@ def _enforce_offline_marker(
                 )
         return real_open(file, *args, **kwargs)
 
-    monkeypatch.setattr(socket.socket, "connect", _blocked_socket)
-    monkeypatch.setattr(socket.socket, "connect_ex", _blocked_socket)
-    monkeypatch.setattr(socket, "create_connection", _blocked_socket)
+    monkeypatch.setattr(socket.socket, "connect", _guarded_socket_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _guarded_socket_connect_ex)
+    monkeypatch.setattr(socket, "create_connection", _blocked_create_connection)
     monkeypatch.setattr(sqlite3, "connect", _guarded_sqlite_connect)
     monkeypatch.setattr(builtins, "open", _guarded_open)
     monkeypatch.setattr(io, "open", _guarded_open)
