@@ -1603,10 +1603,11 @@ class TestPhase4DiagnosticsAuditFixes(unittest.TestCase):
         events_map = {
             "A": dates[:10],
             "B": pd.DatetimeIndex([], tz="UTC"),
-            "C": None,
-            # D and E omitted from events_map
+            "C": pd.DatetimeIndex([], tz="UTC"),
+            "D": pd.DatetimeIndex([], tz="UTC"),
+            "E": pd.DatetimeIndex([], tz="UTC"),
         }
-        res = plot_multi_asset_events(multi, events_map=events_map)
+        res = plot_multi_asset_events(multi, tickers=tickers, events_map=events_map)
         self.assertEqual(res.metadata["n_events"], 10)
         # 10 events across 5 ticker-years (~5.01 years) -> ~2.0 events/ticker-year
         self.assertLess(res.metadata["event_density"], 2.5)

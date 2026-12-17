@@ -1673,6 +1673,7 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
         self.assertEqual(clusters, {1: ["f1", "f2"]})
 
     def test_importance_evaluator_weight_free_pipeline_warns_without_crashing(self):
+        from sklearn.metrics import accuracy_score
         from sklearn.neighbors import KNeighborsClassifier
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import StandardScaler
@@ -1681,12 +1682,16 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
 
         rng = np.random.default_rng(77)
         dates = pd.date_range("2023-01-01", periods=30, freq="1D", tz="UTC")
-        X = pd.DataFrame(
-            {"f1": rng.normal(size=30), "f2": rng.normal(size=30)}, index=dates
+        df = pd.DataFrame(
+            {
+                "f1": rng.normal(size=30),
+                "f2": rng.normal(size=30),
+                "target": rng.integers(0, 2, size=30),
+                "t1": pd.Series(dates + pd.Timedelta(days=1), index=dates),
+                "weight": np.ones(30),
+            },
+            index=dates,
         )
-        y = pd.Series(rng.integers(0, 2, size=30), index=dates, name="target")
-        t1 = pd.Series(dates + pd.Timedelta(days=1), index=dates, name="t1")
-        sw = pd.Series(np.ones(30), index=dates, name="weight")
 
         fc = FeatureClusterer()
         ev = ImportanceEvaluator(
@@ -1703,15 +1708,14 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
             ]
         )
         with self.assertWarnsRegex(UserWarning, r"sample_weight"):
-            out = ev.evaluate(
-                X=X,
-                y=y,
-                regimes=pd.Series(0, index=dates),
+            out = ev.evaluate_importance(
+                df=df,
                 estimator=pipe,
-                t1=t1,
-                sample_weight=sw,
+                metric=accuracy_score,
+                needs_proba=False,
+                features=["f1", "f2"],
             )
-        self.assertFalse(out.empty)
+        self.assertTrue(len(out) > 0)
 
 
 if __name__ == "__main__":

@@ -48,7 +48,11 @@ def _enforce_offline_marker(
 
     def _guarded_sqlite_connect(database, *args, **kwargs):
         db_str = str(database)
-        if db_str == ":memory:" or db_str.startswith("file::memory:"):
+        if (
+            db_str == ":memory:"
+            or db_str.startswith("file::memory:")
+            or (db_str.startswith("file:") and "mode=memory" in db_str)
+        ):
             return real_sqlite_connect(database, *args, **kwargs)
         raise RuntimeError(
             f"Offline test violated DB isolation by opening disk SQLite DB: {db_str!r}"

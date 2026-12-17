@@ -393,14 +393,12 @@ class TestClassifierEngineHardening:
 
 @pytest.mark.offline
 def test_classifier_engine_weight_free_pipeline_warns_instead_of_crashing():
-    ds = oracles.oracle_d_two_ticker_label_schemas(n_days=30).binary
-    split = TrainTestSplit(
-        train=ds.iloc[:40],
-        test=ds.iloc[40:],
-        cutoff_date=ds.timestamps.max(),
-    )
+    split = TestClassifierEngineHardening._make_split()
     engine = ClassifierEngine(HyperparameterOptimiser("engine_knn_sw_warn"))
-    with pytest.warns(UserWarning, match="sample_weight"):
+    with (
+        patch.object(engine, "register_mlflow_evaluation"),
+        pytest.warns(UserWarning, match="sample_weight"),
+    ):
         res = engine.run_pipeline(
             split=split,
             model_factory=lambda _t: Pipeline(
@@ -410,7 +408,8 @@ def test_classifier_engine_weight_free_pipeline_warns_instead_of_crashing():
                 ]
             ),
             cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            metric=accuracy_score,
             n_trials=1,
         )
     assert isinstance(res, PipelineResult)
-    assert "accuracy" in res.validation_metrics
+    assert "accuracy_score" in res.validation_metrics

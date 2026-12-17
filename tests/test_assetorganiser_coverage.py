@@ -887,8 +887,8 @@ def test_build_fit_kwargs_and_add_model_predictions_skip_weights_for_weight_free
     dt_pipe = Pipeline(
         [("scaler", StandardScaler()), ("clf", DecisionTreeClassifier(random_state=0))]
     )
-    assert AssetOrganiser._build_fit_kwargs(knn_pipe, sw) == {}
-    assert "clf__sample_weight" in AssetOrganiser._build_fit_kwargs(dt_pipe, sw)
+    assert LabelPipeline._build_fit_kwargs(knn_pipe, sw) == {}
+    assert "clf__sample_weight" in LabelPipeline._build_fit_kwargs(dt_pipe, sw)
 
     dates = pd.date_range("2024-01-01", periods=40, freq="1D", tz="UTC")
     rng = np.random.default_rng(7)

@@ -217,36 +217,36 @@ def plot_multi_asset_events(
                 col=1,
             )
 
-        if is_dt_index:
-            total_calendar_years += _calendar_years_span(df_tk.index)
-
         if events_map is not None and ticker in events_map:
             events = events_map[ticker]
-            if events is not None and len(events) > 0:
-                n_events = len(events)
-                total_events += n_events
+            if events is not None:
+                if is_dt_index:
+                    total_calendar_years += _calendar_years_span(df_tk.index)
+                if len(events) > 0:
+                    n_events = len(events)
+                    total_events += n_events
 
-                price_col = "Close" if "Close" in df_tk.columns else df_tk.columns[0]
-                events_idx = (
-                    _extract_events_utc(events) if is_dt_index else pd.Index(events)
-                )
+                    price_col = "Close" if "Close" in df_tk.columns else df_tk.columns[0]
+                    events_idx = (
+                        _extract_events_utc(events) if is_dt_index else pd.Index(events)
+                    )
 
-                # Causal alignment (no lookahead to future bars)
-                y_vals = df_tk[price_col].reindex(events_idx, method="ffill")
+                    # Causal alignment (no lookahead to future bars)
+                    y_vals = df_tk[price_col].reindex(events_idx, method="ffill")
 
-                fig.add_trace(
-                    go.Scatter(
-                        x=events_idx,
-                        y=y_vals.values,
-                        mode="markers",
-                        marker_color=PALETTE["accent_1"],
-                        marker_symbol="line-ns-open",
-                        marker_size=12,
-                        name=f"{ticker} Events",
-                    ),
-                    row=row,
-                    col=1,
-                )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=events_idx,
+                            y=y_vals.values,
+                            mode="markers",
+                            marker_color=PALETTE["accent_1"],
+                            marker_symbol="line-ns-open",
+                            marker_size=12,
+                            name=f"{ticker} Events",
+                        ),
+                        row=row,
+                        col=1,
+                    )
 
     fig.update_layout(
         template="plotly_dark",
