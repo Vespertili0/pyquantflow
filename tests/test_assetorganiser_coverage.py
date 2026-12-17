@@ -912,7 +912,6 @@ def test_build_fit_kwargs_and_add_model_predictions_skip_weights_for_weight_free
         weight_col="sample_weight",
     )
     organiser.prepare_multi_asset_frame()
-    organiser.slice_train_test()
     cv = PurgedKFoldCV(n_splits=3, embargo_pct=0.0)
     organiser.add_model_predictions(
         knn_pipe,
