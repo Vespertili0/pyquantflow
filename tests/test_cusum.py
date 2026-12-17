@@ -348,3 +348,57 @@ class TestAssetOrganiserDownsampling:
         )
         with pytest.raises(TypeError):
             organiser.downsample_to_events(12345)
+
+
+def test_calibrate_cusum_alpha_uniqueness_handles_mismatched_timezones():
+    """
+    calibrate_cusum_alpha(..., objective='uniqueness') must normalise series and
+    t1 indices to UTC so tz-naive or non-UTC t1 inputs match UTC events cleanly.
+    """
+    prices = _synthetic_prices(200, seed=17)
+    returns = prices.pct_change().dropna()
+    horizon = 5
+    idx = returns.index
+    t1_utc = pd.Series(
+        [idx[min(i + horizon, len(idx) - 1)] for i in range(len(idx))],
+        index=idx,
+    )
+    t1_naive = pd.Series(
+        t1_utc.dt.tz_convert(None).to_numpy(),
+        index=idx.tz_convert(None),
+    )
+    t1_sydney = pd.Series(
+        t1_utc.dt.tz_convert("Australia/Sydney").to_numpy(),
+        index=idx.tz_convert("Australia/Sydney"),
+    )
+
+    alpha_utc = calibrate_cusum_alpha(
+        returns,
+        objective="uniqueness",
+        t1=t1_utc,
+        alpha_min=0.5,
+        alpha_max=3.0,
+        alpha_step=0.5,
+        span=20,
+    )
+    alpha_naive = calibrate_cusum_alpha(
+        returns,
+        objective="uniqueness",
+        t1=t1_naive,
+        alpha_min=0.5,
+        alpha_max=3.0,
+        alpha_step=0.5,
+        span=20,
+    )
+    alpha_sydney = calibrate_cusum_alpha(
+        returns,
+        objective="uniqueness",
+        t1=t1_sydney,
+        alpha_min=0.5,
+        alpha_max=3.0,
+        alpha_step=0.5,
+        span=20,
+    )
+
+    assert alpha_naive == pytest.approx(alpha_utc)
+    assert alpha_sydney == pytest.approx(alpha_utc)

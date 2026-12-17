@@ -188,6 +188,55 @@ class TestAlignAndFfillMultiAsset:
             tk_dates = aligned.xs(tk, level="ticker").index
             assert (tk_dates >= first_utc).all()
 
+    def test_align_and_ffill_flattens_ohl_to_close_on_gap_filled_bars(self):
+        dates = pd.date_range("2023-01-01", periods=3, freq="1D", tz="UTC")
+        rows_aaa = pd.DataFrame(
+            {
+                "datetime": [dates[0], dates[2]],
+                "ticker": "AAA",
+                "Open": [98.0, 103.0],
+                "High": [110.0, 108.0],
+                "Low": [92.0, 101.0],
+                "Close": [102.0, 105.0],
+                "Volume": [5000.0, 6000.0],
+            }
+        )
+        rows_bbb = pd.DataFrame(
+            {
+                "datetime": dates,
+                "ticker": "BBB",
+                "Open": [200.0, 201.0, 202.0],
+                "High": [205.0, 206.0, 207.0],
+                "Low": [195.0, 196.0, 197.0],
+                "Close": [202.0, 203.0, 204.0],
+                "Volume": [9000.0, 9100.0, 9200.0],
+            }
+        )
+        panel = pd.concat([rows_aaa, rows_bbb], ignore_index=True).set_index(
+            ["datetime", "ticker"]
+        )
+
+        aligned = align_and_ffill_multiasset(panel, max_ffill=2)
+        gap_bar = aligned.loc[(dates[1], "AAA")]
+        assert gap_bar["Close"] == pytest.approx(102.0)
+        assert gap_bar["Open"] == pytest.approx(102.0)
+        assert gap_bar["High"] == pytest.approx(102.0)
+        assert gap_bar["Low"] == pytest.approx(102.0)
+        assert gap_bar["Volume"] == pytest.approx(0.0)
+
+        # Observed bars must retain their original OHLC values untouched
+        assert aligned.loc[(dates[0], "AAA"), "High"] == pytest.approx(110.0)
+        assert aligned.loc[(dates[2], "AAA"), "Low"] == pytest.approx(101.0)
+
+        # Also verify flattening works without a Volume column and with lowercase OHLC
+        panel_lower_no_vol = panel.drop(columns=["Volume"]).rename(columns=str.lower)
+        aligned_lower = align_and_ffill_multiasset(panel_lower_no_vol, max_ffill=2)
+        gap_lower = aligned_lower.loc[(dates[1], "AAA")]
+        assert gap_lower["close"] == pytest.approx(102.0)
+        assert gap_lower["open"] == pytest.approx(102.0)
+        assert gap_lower["high"] == pytest.approx(102.0)
+        assert gap_lower["low"] == pytest.approx(102.0)
+
 
 class TestPipeIndicatorAndSafeStack:
     def test_generate_ema_ribbon_names(self):

@@ -15,6 +15,7 @@ import pandas as pd
 from jax import lax
 
 from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
+from pyquantflow.core.panel import normalise_utc_index
 
 
 def get_cusum_events(
@@ -315,11 +316,24 @@ def calibrate_cusum_alpha(
         raise ValueError("t1 is required when objective='uniqueness'.")
     from .sample_weights import get_sample_weights
 
+    series_idx = (
+        normalise_utc_index(series.index)
+        if not pd.api.types.is_numeric_dtype(series.index.dtype)
+        and not pd.api.types.is_bool_dtype(series.index.dtype)
+        else series.index
+    )
+    t1_norm = (
+        normalise_utc_index(t1)
+        if not pd.api.types.is_numeric_dtype(t1.index.dtype)
+        and not pd.api.types.is_bool_dtype(t1.index.dtype)
+        else t1
+    )
+
     best_alpha = alpha_min
     best_score = -1.0
 
     for i, row_mask in enumerate(event_mask):
-        event_times = series.index[row_mask]
+        event_times = series_idx[row_mask]
         n_events = len(event_times)
 
         # Floor penalty: fewer than 10 events → score of 0 to prevent
@@ -328,14 +342,14 @@ def calibrate_cusum_alpha(
             score = 0.0
         else:
             # Slice t1 to the CUSUM-selected events and compute effective sample size
-            t1_slice = t1.reindex(event_times)
+            t1_slice = t1_norm.reindex(event_times)
             # Drop any events without a valid barrier end-time
             t1_slice = t1_slice.dropna()
 
             if len(t1_slice) < 10:
                 score = 0.0
             else:
-                weights = get_sample_weights(t1_slice, bar_index=series.index)
+                weights = get_sample_weights(t1_slice, bar_index=series_idx)
                 score = float(weights.sum())
 
         if score > best_score:

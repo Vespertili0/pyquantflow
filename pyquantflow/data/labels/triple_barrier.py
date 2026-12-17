@@ -91,11 +91,16 @@ def apply_triple_barrier(
         else prices_arr
     )
 
+    is_dt_index = pd.api.types.is_datetime64_any_dtype(prices.index)
+
     if n == 0:
         return pd.DataFrame(
             {
                 "label": pd.Series(dtype=np.float64, index=prices.index),
-                "t1": pd.Series(dtype=prices.index.dtype, index=prices.index),
+                "t1": pd.Series(
+                    dtype=prices.index.dtype if is_dt_index else object,
+                    index=prices.index,
+                ),
                 "tbl_return": pd.Series(dtype=np.float64, index=prices.index),
             },
             index=prices.index,
@@ -164,7 +169,10 @@ def apply_triple_barrier(
     base_idx = np.arange(n)
     final_idx = base_idx + t1_offsets
 
-    t1_times = pd.Series(pd.NaT, index=prices.index, dtype=prices.index.dtype)
+    if is_dt_index:
+        t1_times = pd.Series(pd.NaT, index=prices.index, dtype=prices.index.dtype)
+    else:
+        t1_times = pd.Series(np.nan, index=prices.index, dtype=object)
     tbl_return = np.full(n, np.nan)
 
     valid_t1 = ~np.isnan(final_idx) & (final_idx < n)

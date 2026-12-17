@@ -24,6 +24,7 @@ from pyquantflow.data.labels import (
     get_sample_weights,
     trend_scanning,
 )
+from pyquantflow.data.sk_transformers import TripleBarrierLabeler
 
 pytestmark = pytest.mark.offline
 
@@ -652,3 +653,32 @@ class TestAssetOrganiserLabelsIntegration:
         assert len(organiser.multi_asset) == len_before
         assert "sample_weight" in organiser.multi_asset.columns
         assert organiser.multi_asset["sample_weight"].isna().sum() == 0
+
+
+def test_triple_barrier_non_datetime_index_and_numpy_input():
+    """
+    TripleBarrierLabeler and apply_triple_barrier must handle NumPy arrays and
+    RangeIndex Series without raising TypeError or corrupting t1 with NaT/int64.
+    """
+    arr = np.array([100.0, 102.0, 105.0, 101.0, 99.0, 103.0, 104.0, 106.0, 102.0, 100.0])
+    labeler = TripleBarrierLabeler(
+        pt=1.0, sl=1.0, vertical_barrier_steps=3, vol_span=3
+    )
+    result = labeler.transform(arr)
+
+    assert result["t1"].dtype == object
+    # Unresolved tail bars must be NaN, never int64 NaT (-9223372036854775808)
+    assert pd.isna(result["t1"].iloc[-1])
+    resolved = result["t1"].dropna()
+    assert len(resolved) > 0
+    assert all(isinstance(v, (int, np.integer)) and 0 <= v < len(arr) for v in resolved)
+
+    empty_series = pd.Series([], dtype=float)
+    empty_res = apply_triple_barrier(
+        prices=empty_series,
+        sl_col=pd.Series([], dtype=float),
+        tp_mult=1.0,
+        horizon=3,
+    )
+    assert empty_res.empty
+    assert empty_res["t1"].dtype == object

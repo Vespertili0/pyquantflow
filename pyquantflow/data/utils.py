@@ -116,8 +116,11 @@ def align_and_ffill_multiasset(
 
     Pre-IPO timestamps before a ticker's first observation are never backfilled,
     halted/delisted gaps beyond ``max_ffill`` are dropped rather than extended
-    indefinitely, and volume columns are set to ``0.0`` on newly introduced gap
-    bars instead of fabricating phantom liquidity by forward-filling.
+    indefinitely, volume columns are set to ``0.0`` on newly introduced gap
+    bars instead of fabricating phantom liquidity by forward-filling, and
+    ``Open``/``High``/``Low`` on gap-filled bars are flattened to the
+    forward-filled ``Close`` (when present) so halted bars do not retain the
+    prior session's intraday range.
     """
     if max_ffill is not None and max_ffill < 0:
         raise ValueError(f"max_ffill must be non-negative or None, got {max_ffill}.")
@@ -162,10 +165,25 @@ def align_and_ffill_multiasset(
     else:
         valid_rows = observed_sorted & aligned[vol_cols].notna().any(axis=1)
 
-    if vol_cols:
-        filled_gap_mask = valid_rows & (~observed_sorted)
-        if filled_gap_mask.any():
+    filled_gap_mask = valid_rows & (~observed_sorted)
+    if filled_gap_mask.any():
+        if vol_cols:
             aligned.loc[filled_gap_mask, vol_cols] = 0.0
+
+        close_col = next(
+            (c for c in ("Close", "close") if c in aligned.columns),
+            None,
+        )
+        if close_col is not None:
+            ohl_cols = [
+                c
+                for c in aligned.columns
+                if c in ("Open", "High", "Low", "open", "high", "low")
+            ]
+            for col in ohl_cols:
+                aligned.loc[filled_gap_mask, col] = aligned.loc[
+                    filled_gap_mask, close_col
+                ]
 
     aligned = aligned.loc[valid_rows]
     return aligned.sort_index(level=[time_level, ticker_level])
