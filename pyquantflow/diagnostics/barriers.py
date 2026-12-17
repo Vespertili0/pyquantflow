@@ -63,7 +63,7 @@ def plot_barrier_trajectories(
         Unit convention of ``vol_col``:
         - ``"price"``: price/dollar units (e.g. ATR); barriers are ``p_entry +/- mult * sigma``.
         - ``"return"``: fractional return units (e.g. EWMA std of ``pct_change()``);
-          barriers are ``p_entry * (1 +/- mult * sigma)``.
+          barriers are geometric ``p_entry * exp(+/- mult * sigma)``.
         - ``"auto"``: infers ``"price"`` when ``"atr"`` appears in ``vol_col.lower()``
           (and ``vol_col`` is present in ``df``), otherwise ``"return"``.
 
@@ -182,8 +182,8 @@ def plot_barrier_trajectories(
                 tp_level = p_entry + pt_mult * sig
                 sl_level = p_entry - sl_mult * sig
             else:
-                tp_level = p_entry * (1.0 + pt_mult * sig)
-                sl_level = p_entry * (1.0 - sl_mult * sig)
+                tp_level = p_entry * float(np.exp(pt_mult * sig))
+                sl_level = p_entry * float(np.exp(-sl_mult * sig))
 
             fig.add_trace(
                 go.Scatter(

@@ -1229,7 +1229,7 @@ class TestWave3JBarriersParity(unittest.TestCase):
                 vol_col="missing_vol",
             )
         expected_sig = close.pct_change().ewm(span=100).std().loc[dates[120]]
-        expected_tp = close.loc[dates[120]] * (1.0 + 2.0 * expected_sig)
+        expected_tp = close.loc[dates[120]] * float(np.exp(2.0 * expected_sig))
         # Trace 0 is path, trace 1 is TP dashed line
         tp_trace = res.figure.data[1]
         self.assertAlmostEqual(tp_trace.y[0], expected_tp, places=6)
@@ -1555,6 +1555,80 @@ class TestWave3JRendererAndExports(unittest.TestCase):
             self.assertNotIn("diagnostics", cls.__dict__)
             self.assertNotIn("plot_splits", cls.__dict__)
             self.assertNotIn("plot_cusum_events", cls.__dict__)
+
+
+class TestPhase4DiagnosticsAuditFixes(unittest.TestCase):
+    def test_barrier_trajectories_return_unit_uses_geometric_barriers(self):
+        dates = pd.date_range("2022-01-03", periods=20, freq="B", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "Close": np.full(20, 100.0),
+                "ret_vol": np.full(20, 0.6),  # sl_mult * vol = 1.2 > 1.0
+                "label": np.full(20, 2.0),
+                "t1": pd.Series(dates[np.minimum(np.arange(20) + 3, 19)], index=dates),
+            },
+            index=dates,
+        )
+        res = plot_barrier_trajectories(
+            df,
+            event_timestamps=dates[5:6],
+            pt_mult=2.0,
+            sl_mult=2.0,
+            horizon=5,
+            n_events=1,
+            vol_col="ret_vol",
+            vol_unit="return",
+        )
+        tp_trace = res.figure.data[1]
+        sl_trace = res.figure.data[2]
+        self.assertAlmostEqual(tp_trace.y[0], 100.0 * np.exp(1.2), places=6)
+        self.assertAlmostEqual(sl_trace.y[0], 100.0 * np.exp(-1.2), places=6)
+        self.assertGreater(sl_trace.y[0], 0.0)
+
+    def test_multi_asset_event_density_includes_zero_event_tickers(self):
+        dates = pd.date_range("2024-01-01", periods=366, freq="1D", tz="UTC")
+        tickers = ["A", "B", "C", "D", "E"]
+        frames = []
+        for tk in tickers:
+            frames.append(
+                pd.DataFrame(
+                    {
+                        "datetime": dates,
+                        "ticker": tk,
+                        "Close": np.linspace(100.0, 110.0, len(dates)),
+                    }
+                )
+            )
+        multi = pd.concat(frames, ignore_index=True).set_index(["datetime", "ticker"])
+        events_map = {
+            "A": dates[:10],
+            "B": pd.DatetimeIndex([], tz="UTC"),
+            "C": None,
+            # D and E omitted from events_map
+        }
+        res = plot_multi_asset_events(multi, events_map=events_map)
+        self.assertEqual(res.metadata["n_events"], 10)
+        # 10 events across 5 ticker-years (~5.01 years) -> ~2.0 events/ticker-year
+        self.assertLess(res.metadata["event_density"], 2.5)
+        self.assertGreater(res.metadata["event_density"], 1.5)
+
+    def test_feature_clusters_handles_single_feature_unnamed_index_and_all_nan_mda(self):
+        # 1. Single surviving feature + unnamed RangeIndex single-regime DataFrame
+        corr_1 = pd.DataFrame([[1.0]], index=["feat_a"], columns=["feat_a"])
+        df_unnamed = pd.DataFrame(
+            {
+                "features": ["feat_a"],
+                "sfi_mean": [0.2],
+                "sfi_std": [0.05],
+                "mda_mean": [np.nan],
+                "mda_std": [np.nan],
+            }
+        )
+        res = plot_feature_clusters(df_unnamed, corr_1)
+        self.assertEqual(res.metadata["n_features"], 1)
+        self.assertEqual(res.metadata["n_clusters"], 1)
+        self.assertEqual(res.metadata["top_cluster_id"], -1)
+        self.assertEqual(res.metadata["top_cluster_mda"], 0.0)
 
 
 if __name__ == "__main__":

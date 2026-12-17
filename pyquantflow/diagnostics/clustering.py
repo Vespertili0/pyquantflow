@@ -127,10 +127,6 @@ def plot_feature_clusters(
                 df = _aggregate_regimes(df_flat)
         else:
             df = regime_results.copy().reset_index()
-            if "index" in df.columns:
-                df = df.rename(columns={"index": "features"})
-            if "features" not in df.columns:
-                df["features"] = df.index.astype(str)
     else:
         if regime_id is not None:
             if regime_id not in regime_results:
@@ -154,6 +150,21 @@ def plot_feature_clusters(
             )
             df = _aggregate_regimes(df_all)
 
+    if "cluster_id" not in df.columns:
+        if (
+            "index" in df.columns
+            and "features" in df.columns
+            and pd.api.types.is_integer_dtype(df["index"])
+        ):
+            df = df.rename(columns={"index": "cluster_id"})
+        else:
+            df["cluster_id"] = np.arange(len(df))
+    if "features" not in df.columns:
+        if "index" in df.columns:
+            df = df.rename(columns={"index": "features"})
+        else:
+            df["features"] = df.index.astype(str)
+
     # Build cluster assignments map
     cluster_assignments = {}
     for _, row in df.iterrows():
@@ -163,21 +174,25 @@ def plot_feature_clusters(
             cluster_assignments[feat] = c_id
 
     # 2. Linkage Computation (preserve 1.0 diagonal on constant features before distance)
-    if linkage_matrix is None:
-        corr_clean = (
-            correlation_matrix.fillna(0.0)
-            .clip(-1.0, 1.0)
-            .to_numpy(dtype=float, copy=True)
-        )
-        np.fill_diagonal(corr_clean, 1.0)
-        dist = np.sqrt(np.maximum(0.0, 0.5 * (1.0 - corr_clean)))
-        np.fill_diagonal(dist, 0.0)
-        condensed = ssd.squareform(dist, checks=False)
-        linkage_matrix = sch.linkage(condensed, method=method)
+    n_corr = len(correlation_matrix)
+    if n_corr < 2:
+        leaves = list(range(n_corr))
+    else:
+        if linkage_matrix is None:
+            corr_clean = (
+                correlation_matrix.fillna(0.0)
+                .clip(-1.0, 1.0)
+                .to_numpy(dtype=float, copy=True)
+            )
+            np.fill_diagonal(corr_clean, 1.0)
+            dist = np.sqrt(np.maximum(0.0, 0.5 * (1.0 - corr_clean)))
+            np.fill_diagonal(dist, 0.0)
+            condensed = ssd.squareform(dist, checks=False)
+            linkage_matrix = sch.linkage(condensed, method=method)
 
-    # Get dendrogram leaf ordering
-    dendro = sch.dendrogram(linkage_matrix, no_plot=True)
-    leaves = dendro["leaves"]
+        # Get dendrogram leaf ordering
+        dendro = sch.dendrogram(linkage_matrix, no_plot=True)
+        leaves = dendro["leaves"]
 
     # Reorder correlation matrix
     ordered_labels = [correlation_matrix.columns[i] for i in leaves]
@@ -266,7 +281,7 @@ def plot_feature_clusters(
     )
 
     # Find top cluster
-    if len(df) > 0:
+    if len(df) > 0 and "mda_mean" in df.columns and df["mda_mean"].notna().any():
         top_idx = df["mda_mean"].idxmax()
         top_cluster_id = int(df.loc[top_idx, "cluster_id"])
         top_cluster_mda = float(df.loc[top_idx, "mda_mean"])

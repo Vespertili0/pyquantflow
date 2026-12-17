@@ -217,13 +217,14 @@ def plot_multi_asset_events(
                 col=1,
             )
 
+        if is_dt_index:
+            total_calendar_years += _calendar_years_span(df_tk.index)
+
         if events_map is not None and ticker in events_map:
             events = events_map[ticker]
             if events is not None and len(events) > 0:
                 n_events = len(events)
                 total_events += n_events
-                if is_dt_index:
-                    total_calendar_years += _calendar_years_span(df_tk.index)
 
                 price_col = "Close" if "Close" in df_tk.columns else df_tk.columns[0]
                 events_idx = (

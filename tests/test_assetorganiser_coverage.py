@@ -11,6 +11,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from sklearn.dummy import DummyClassifier
 from sklearn.model_selection import KFold
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
 from pyquantflow.core.panel import normalise_utc_index
@@ -869,3 +872,54 @@ class TestPostCutoffPerturbationInvariance:
             org_a.multi_asset_train["prim_pred"],
             org_b.multi_asset_train["prim_pred"],
         )
+
+
+def test_build_fit_kwargs_and_add_model_predictions_skip_weights_for_weight_free_pipeline():
+    """
+    _build_fit_kwargs must inspect the final estimator of a sklearn Pipeline and
+    skip sample_weight when the final step (e.g. KNeighborsClassifier) does not
+    accept it, preventing TypeError in add_model_predictions.
+    """
+    sw = np.ones(10, dtype=float)
+    knn_pipe = Pipeline(
+        [("scaler", StandardScaler()), ("knn", KNeighborsClassifier(n_neighbors=3))]
+    )
+    dt_pipe = Pipeline(
+        [("scaler", StandardScaler()), ("clf", DecisionTreeClassifier(random_state=0))]
+    )
+    assert AssetOrganiser._build_fit_kwargs(knn_pipe, sw) == {}
+    assert "clf__sample_weight" in AssetOrganiser._build_fit_kwargs(dt_pipe, sw)
+
+    dates = pd.date_range("2024-01-01", periods=40, freq="1D", tz="UTC")
+    rng = np.random.default_rng(7)
+    prices = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, len(dates))))
+    df = pd.DataFrame(
+        {
+            "Close": prices,
+            "feat1": rng.normal(0.0, 1.0, len(dates)),
+            "feat2": rng.normal(0.0, 1.0, len(dates)),
+            "label": rng.integers(0, 2, len(dates)),
+            "t1": pd.Series(dates + pd.Timedelta(days=1), index=dates),
+            "sample_weight": np.full(len(dates), 1.0),
+        },
+        index=dates,
+    )
+    df.index.name = "datetime"
+    organiser = AssetOrganiser(
+        data_map={"AAA": df},
+        cutoff_date=dates[25],
+        target_features=["label"],
+        weight_col="sample_weight",
+    )
+    organiser.prepare_multi_asset_frame()
+    organiser.slice_train_test()
+    cv = PurgedKFoldCV(n_splits=3, embargo_pct=0.0)
+    organiser.add_model_predictions(
+        knn_pipe,
+        features=["feat1", "feat2"],
+        prefix="knn_prim",
+        cv=cv,
+        weight_col="sample_weight",
+    )
+    assert "knn_prim_pred" in organiser.multi_asset_train.columns
+    assert "knn_prim_pred" in organiser.multi_asset_test.columns
