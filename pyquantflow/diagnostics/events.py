@@ -226,7 +226,9 @@ def plot_multi_asset_events(
                     n_events = len(events)
                     total_events += n_events
 
-                    price_col = "Close" if "Close" in df_tk.columns else df_tk.columns[0]
+                    price_col = (
+                        "Close" if "Close" in df_tk.columns else df_tk.columns[0]
+                    )
                     events_idx = (
                         _extract_events_utc(events) if is_dt_index else pd.Index(events)
                     )
