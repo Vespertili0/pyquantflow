@@ -1727,7 +1727,9 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
         rng = np.random.default_rng(101)
         dates = pd.date_range("2023-01-01", periods=20, freq="1D", tz="UTC")
         tickers = ["AAA", "BBB"]
-        midx = pd.MultiIndex.from_product([dates, tickers], names=["datetime", "ticker"])
+        midx = pd.MultiIndex.from_product(
+            [dates, tickers], names=["datetime", "ticker"]
+        )
         n = len(midx)
         df = pd.DataFrame(
             {
