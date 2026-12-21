@@ -216,6 +216,7 @@ class ImportanceEvaluator:
         cutoff_date: str | None = None,
         random_state: int | None = None,
         target_col: str | None = None,
+        t1_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         """
         Runs the Macro-Regime Loop with purged CV and per-fold causal clustering.
@@ -226,8 +227,10 @@ class ImportanceEvaluator:
                 "A cross-validator 'cv' must be provided to evaluate feature importance."
             )
 
+        active_t1_col = self.t1_col if t1_col is None else t1_col
+
         if cutoff_date is not None:
-            df, _ = slice_purged_train(df, cutoff_date, t1_col=self.t1_col)
+            df, _ = slice_purged_train(df, cutoff_date, t1_col=active_t1_col)
 
         active_target_col = self.target_col if target_col is None else target_col
         if active_target_col is None or active_target_col not in df.columns:
@@ -236,8 +239,8 @@ class ImportanceEvaluator:
             )
         if self.weight_col is not None and self.weight_col not in df.columns:
             raise KeyError(f"Weight column {self.weight_col!r} not found in DataFrame.")
-        if self.t1_col is not None and self.t1_col not in df.columns:
-            raise KeyError(f"Horizon column {self.t1_col!r} not found in DataFrame.")
+        if active_t1_col is not None and active_t1_col not in df.columns:
+            raise KeyError(f"Horizon column {active_t1_col!r} not found in DataFrame.")
 
         groupby_level = "ticker"
         all_features = list(features or []) + list(raw_features or [])
@@ -248,16 +251,24 @@ class ImportanceEvaluator:
 
         # 1. Macro-Regime Profiling & Asset Clustering (strictly on purged df)
         if isinstance(df.index, pd.MultiIndex) and groupby_level in df.index.names:
-            profiles = self.clusterer.compute_time_series_profiles(
-                df, all_features, groupby_level=groupby_level
+            numeric_profile_feats = (
+                df[all_features].select_dtypes(include=[np.number]).columns.tolist()
             )
-            entity_profiles = profiles.unstack(level="feature")
-            entity_profiles.columns = [
-                f"{col[0]}_{col[1]}" for col in entity_profiles.columns
-            ]
-            self.regime_clusters_ = self.clusterer.cluster_entities(
-                entity_profiles, method="euclidean"
-            )
+            if numeric_profile_feats:
+                profiles = self.clusterer.compute_time_series_profiles(
+                    df, numeric_profile_feats, groupby_level=groupby_level
+                )
+                entity_profiles = profiles.unstack(level="feature")
+                entity_profiles.columns = [
+                    f"{col[0]}_{col[1]}" for col in entity_profiles.columns
+                ]
+                self.regime_clusters_ = self.clusterer.cluster_entities(
+                    entity_profiles, method="euclidean"
+                )
+            else:
+                self.regime_clusters_ = {
+                    0: df.index.get_level_values(groupby_level).unique().tolist()
+                }
         else:
             self.regime_clusters_ = {0: [None]}
 
@@ -285,13 +296,13 @@ class ImportanceEvaluator:
             accepts_t1 = "t1" in split_params or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in split_params.values()
             )
-            if self.t1_col is not None:
+            if active_t1_col is not None:
                 if not accepts_t1:
                     raise TypeError(
-                        f"t1_col={self.t1_col!r} is configured, but {type(cv_eval).__name__}.split() "
+                        f"t1_col={active_t1_col!r} is configured, but {type(cv_eval).__name__}.split() "
                         "does not accept a 't1' parameter."
                     )
-                t1_regime = df_regime[self.t1_col]
+                t1_regime = df_regime[active_t1_col]
                 splits = list(cv_eval.split(df_regime, y, t1=t1_regime))
             else:
                 splits = list(cv_eval.split(df_regime, y))

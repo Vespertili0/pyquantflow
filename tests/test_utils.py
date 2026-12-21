@@ -307,3 +307,22 @@ class TestPipeIndicatorAndSafeStack:
         assert len(stacked) == 6
         assert np.isnan(stacked.loc[(dates[0], "AAA")])
         assert np.isnan(stacked.loc[(dates[1], "BBB")])
+
+    def test_align_and_ffill_multiasset_reorders_swapped_levels(self):
+        dates = pd.date_range("2023-01-01", periods=3, tz="UTC")
+        swapped_idx = pd.MultiIndex.from_product(
+            [["AAA", "BBB"], dates], names=["ticker", "datetime"]
+        )
+        df = pd.DataFrame(
+            {
+                "Close": [10.0, 11.0, 12.0, 20.0, 21.0, 22.0],
+                "Volume": [100.0, 110.0, 120.0, 200.0, 210.0, 220.0],
+            },
+            index=swapped_idx,
+        )
+        aligned = align_and_ffill_multiasset(df)
+        assert not aligned.empty
+        assert list(aligned.index.names) == ["datetime", "ticker"]
+        assert len(aligned) == 6
+        assert aligned.loc[(dates[1], "AAA"), "Close"] == 11.0
+        assert aligned.loc[(dates[2], "BBB"), "Close"] == 22.0

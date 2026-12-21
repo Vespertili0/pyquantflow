@@ -201,6 +201,15 @@ class DualGatePipelineFactory:
             t1_col=purged_t1_col,
             t1=purged_t1_series,
         )
+        if (
+            resolved_t1 is not None
+            and resolved_t1 not in train_merged_df.columns
+            and resolved_t1 in labeled_events_df.columns
+        ):
+            train_merged_df = train_merged_df.copy()
+            train_merged_df[resolved_t1] = labeled_events_df[resolved_t1].reindex(
+                train_merged_df.index
+            )
 
         selected_features = list(
             getattr(evaluator, "selected_features_", evaluator.features)
@@ -233,6 +242,11 @@ class DualGatePipelineFactory:
             features=selected_features,
             random_state=random_state,
             target_col=resolved_target,
+            t1_col=(
+                resolved_t1
+                if (resolved_t1 is not None and resolved_t1 in train_merged_df.columns)
+                else None
+            ),
         )
 
         # Commit the clean, stationary panel back into the organiser's state machine

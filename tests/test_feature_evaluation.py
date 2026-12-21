@@ -1717,6 +1717,60 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
             )
         self.assertTrue(len(out) > 0)
 
+    def test_importance_evaluator_multiindex_non_numeric_raw_features(self):
+        """Non-numeric raw_features must not crash tsfeatures macro-regime profiling."""
+        from sklearn.metrics import accuracy_score
+        from sklearn.neighbors import KNeighborsClassifier
+
+        from pyquantflow.model.feature_evaluation import ImportanceEvaluator
+
+        rng = np.random.default_rng(101)
+        dates = pd.date_range("2023-01-01", periods=20, freq="1D", tz="UTC")
+        tickers = ["AAA", "BBB"]
+        midx = pd.MultiIndex.from_product([dates, tickers], names=["datetime", "ticker"])
+        n = len(midx)
+        df = pd.DataFrame(
+            {
+                "f_num": rng.normal(size=n),
+                "raw_cat": rng.choice(["bull", "bear", "sideways"], size=n),
+                "target": rng.integers(0, 2, size=n),
+                "t1": pd.Series(
+                    midx.get_level_values("datetime") + pd.Timedelta(days=1),
+                    index=midx,
+                ),
+            },
+            index=midx,
+        )
+
+        fc = FeatureClusterer()
+        ev = ImportanceEvaluator(
+            clusterer=fc,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            target_col="target",
+            t1_col="t1",
+        )
+        # Mixed numeric + non-numeric raw_features
+        out_mixed = ev.evaluate_importance(
+            df=df,
+            estimator=KNeighborsClassifier(n_neighbors=3),
+            metric=accuracy_score,
+            needs_proba=False,
+            features=["f_num"],
+            raw_features=["raw_cat"],
+        )
+        self.assertTrue(len(out_mixed) > 0)
+
+        # Categorical-only raw_features (no numeric columns for tsfeatures)
+        out_cat_only = ev.evaluate_importance(
+            df=df,
+            estimator=KNeighborsClassifier(n_neighbors=3),
+            metric=accuracy_score,
+            needs_proba=False,
+            features=[],
+            raw_features=["raw_cat"],
+        )
+        self.assertEqual(list(out_cat_only.keys()), [0])
+
 
 if __name__ == "__main__":
     unittest.main()

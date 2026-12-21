@@ -66,7 +66,9 @@ class PanelBuilder:
         self.cutoff_date = cutoff_date
 
     def split_train_test(
-        self, multi_asset: pd.DataFrame | None
+        self,
+        multi_asset: pd.DataFrame | None,
+        t1_col: str | None = "t1",
     ) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
         """
         Chronologically split ``multi_asset`` at ``cutoff_date`` while purging
@@ -74,11 +76,13 @@ class PanelBuilder:
         """
         if multi_asset is None:
             return None, None
-        t1_col = "t1" if "t1" in multi_asset.columns else None
+        resolved_t1 = (
+            t1_col if (t1_col is not None and t1_col in multi_asset.columns) else None
+        )
         return slice_purged_train(
             multi_asset,
             cutoff_date=self.cutoff_date,
-            t1_col=t1_col,
+            t1_col=resolved_t1,
             na_t1_policy="drop",
         )
 
@@ -98,7 +102,7 @@ class PanelBuilder:
                 isinstance(multi_asset.index, pd.MultiIndex)
                 and "datetime" in multi_asset.index.names
             ) or isinstance(multi_asset.index, pd.DatetimeIndex):
-                return normalise_utc_index(multi_asset)
+                return normalise_utc_index(multi_asset).sort_index()
             return multi_asset.copy()
         return None
 
@@ -312,6 +316,8 @@ class EventFilter:
                 continue
 
             ticker_train_df = multi_asset_train.xs(tk, level="ticker")
+            if not ticker_train_df.index.is_monotonic_increasing:
+                ticker_train_df = ticker_train_df.sort_index()
             ticker_train_series = self._prepare_signal(
                 ticker_train_df[filter_col], filter_col, difference=difference
             )
@@ -351,6 +357,8 @@ class EventFilter:
         for tk in tickers:
             alpha = calibrated_alphas[tk]
             ticker_all_df = multi_asset.xs(tk, level="ticker")
+            if not ticker_all_df.index.is_monotonic_increasing:
+                ticker_all_df = ticker_all_df.sort_index()
             series_all = self._prepare_signal(
                 ticker_all_df[filter_col], filter_col, difference=difference
             )
@@ -401,6 +409,8 @@ class LabelPipeline:
 
         for tk in tickers:
             ticker_df = multi_utc.xs(tk, level="ticker")
+            if not ticker_df.index.is_monotonic_increasing:
+                ticker_df = ticker_df.sort_index()
             labels_df = self.label_factory.generate_labels(
                 ticker_df, price_col=price_col
             ).copy()
@@ -932,10 +942,13 @@ class LabelPipeline:
         y_train: pd.Series,
         y_test: pd.Series,
         label_schema: LabelSchema | str | None,
+        target_col: str | None = None,
     ) -> LabelSchema:
         if label_schema is not None:
             return LabelSchema(label_schema)
-        if isinstance(self.label_factory, TripleBarrierLabelFactory):
+        if isinstance(self.label_factory, TripleBarrierLabelFactory) and (
+            target_col is None or target_col == "label"
+        ):
             return LabelSchema.ORDINAL_TERNARY
 
         combined = pd.concat([y_train, y_test]).dropna()
@@ -1022,7 +1035,9 @@ class LabelPipeline:
             else None
         )
 
-        schema = self._resolve_label_schema(y_train, y_test, label_schema)
+        schema = self._resolve_label_schema(
+            y_train, y_test, label_schema, target_col=y_col
+        )
 
         train_ds = QuantDataset(
             X=train_df[clean_features],
@@ -1186,9 +1201,9 @@ class AssetOrganiser:
             ).unique()
         }
 
-    def _split_train_test(self) -> None:
+    def _split_train_test(self, t1_col: str | None = "t1") -> None:
         self.multi_asset_train, self.multi_asset_test = self._panel.split_train_test(
-            self.multi_asset
+            self.multi_asset, t1_col=t1_col
         )
 
     def prepare_multi_asset_frame(self) -> None:
@@ -1215,6 +1230,14 @@ class AssetOrganiser:
             self.prepare_multi_asset_frame()
         if not self._bar_indices:
             self._snapshot_continuous_panel(self.multi_asset)
+        if (
+            objective == "uniqueness"
+            and t1_col is not None
+            and t1_col != "t1"
+            and self.multi_asset is not None
+            and t1_col in self.multi_asset.columns
+        ):
+            self._split_train_test(t1_col=t1_col)
         self.multi_asset = self._events.filter_to_events(self.multi_asset, events)
         self._is_downsampled = True
         self._split_train_test()
@@ -1241,6 +1264,14 @@ class AssetOrganiser:
             self.prepare_multi_asset_frame()
         if not self._bar_indices:
             self._snapshot_continuous_panel(self.multi_asset)
+        if (
+            objective == "uniqueness"
+            and t1_col is not None
+            and t1_col != "t1"
+            and self.multi_asset is not None
+            and t1_col in self.multi_asset.columns
+        ):
+            self._split_train_test(t1_col=t1_col)
 
         filtered_multi_asset, events_map, calibrated_alphas = self._events.cusum_filter(
             self.multi_asset,
@@ -1348,7 +1379,14 @@ class AssetOrganiser:
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
-        if self.multi_asset_train is None or self.multi_asset_test is None:
+        if (
+            t1_col is not None
+            and t1_col != "t1"
+            and self.multi_asset is not None
+            and t1_col in self.multi_asset.columns
+        ):
+            self._split_train_test(t1_col=t1_col)
+        elif self.multi_asset_train is None or self.multi_asset_test is None:
             self._split_train_test()
         self.multi_asset = self._labels.add_model_predictions(
             self.multi_asset,
@@ -1380,9 +1418,20 @@ class AssetOrganiser:
         """
         if self.multi_asset_train is None or self.multi_asset_test is None:
             self.prepare_multi_asset_frame()
+        if (
+            t1_col is not None
+            and t1_col != "t1"
+            and self.multi_asset is not None
+            and t1_col in self.multi_asset.columns
+        ):
+            train_df, test_df = self._panel.split_train_test(
+                self.multi_asset, t1_col=t1_col
+            )
+        else:
+            train_df, test_df = self.multi_asset_train, self.multi_asset_test
         return self._labels.get_classifierengine_payload(
-            self.multi_asset_train,
-            self.multi_asset_test,
+            train_df,
+            test_df,
             features,
             tickers=tickers,
             label_schema=label_schema,

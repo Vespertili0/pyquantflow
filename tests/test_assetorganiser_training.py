@@ -292,3 +292,114 @@ class TestAssetOrganiserTrainingPropertyBased:
         assert len(split.train.X) == len(split.train.y)
         assert len(split.test.X) == len(split.test.y)
         assert (split.train.t1 < split.cutoff_date).all()
+
+
+@pytest.mark.offline
+class TestAssetOrganiserBlockingFixes:
+    def test_resolve_label_schema_respects_custom_target_col_with_triple_barrier(self):
+        from pyquantflow.core import LabelSchema
+        from pyquantflow.data.labels import TripleBarrierLabelFactory
+
+        dates = pd.date_range("2023-01-01", periods=10, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        df = pd.DataFrame(
+            {
+                "f1": np.linspace(1.0, 2.0, 10),
+                "label": [0, 1, 2, 0, 1, 2, 0, 1, 2, 0],
+                "meta_label": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+                "t1": dates + pd.Timedelta(days=1),
+                "weight": np.ones(10),
+            },
+            index=midx,
+        )
+        org = AssetOrganiser(
+            multi_asset=df,
+            cutoff_date=dates[6],
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(),
+        )
+        meta_split = org.get_classifierengine_payload(
+            features=["f1"], target_col="meta_label"
+        )
+        assert meta_split.train.label_schema is LabelSchema.BINARY
+
+        primary_split = org.get_classifierengine_payload(
+            features=["f1"], target_col="label"
+        )
+        assert primary_split.train.label_schema is LabelSchema.ORDINAL_TERNARY
+
+    def test_unsorted_multi_asset_sorted_in_prepare_and_continuous_labels(self):
+        from pyquantflow.data.labels import TripleBarrierLabelFactory
+
+        dates = pd.date_range("2023-01-01", periods=20, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA", "BBB"]], names=["datetime", "ticker"]
+        )
+        rng = np.random.default_rng(11)
+        df = pd.DataFrame(
+            {
+                "Close": 100.0 + np.cumsum(rng.normal(0.0, 0.5, len(midx))),
+                "High": 101.0 + np.cumsum(rng.normal(0.0, 0.5, len(midx))),
+                "Low": 99.0 + np.cumsum(rng.normal(0.0, 0.5, len(midx))),
+            },
+            index=midx,
+        )
+        # Shuffle chronologically
+        shuffled = df.iloc[rng.permutation(len(df))]
+        org = AssetOrganiser(
+            multi_asset=shuffled,
+            cutoff_date=dates[12],
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=3),
+        )
+        assert org.multi_asset is not None
+        assert org.multi_asset.index.is_monotonic_increasing
+        org.apply_continuous_labels(price_col="Close")
+        t0 = org.multi_asset.index.get_level_values("datetime")
+        assert (org.multi_asset["t1"] >= t0).all()
+
+    def test_custom_t1_col_purges_train_across_split_oof_and_payload(self):
+        from sklearn.linear_model import LogisticRegression
+        from pyquantflow.model.cross_validation import PurgedKFoldCV
+
+        dates = pd.date_range("2023-01-01", periods=16, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        # Set custom_t1 so the last 2 training bars leak past cutoff_date
+        cutoff = dates[10]
+        custom_t1 = dates + pd.Timedelta(days=1)
+        custom_t1_arr = custom_t1.to_numpy().copy()
+        custom_t1_arr[8] = dates[11].to_datetime64()
+        custom_t1_arr[9] = dates[12].to_datetime64()
+
+        rng = np.random.default_rng(7)
+        df = pd.DataFrame(
+            {
+                "f1": rng.normal(size=len(midx)),
+                "f2": rng.normal(size=len(midx)),
+                "target": [0, 1] * 8,
+                "custom_t1": pd.DatetimeIndex(custom_t1_arr, tz="UTC"),
+                "weight": np.ones(len(midx)),
+            },
+            index=midx,
+        )
+        org = AssetOrganiser(
+            multi_asset=df,
+            cutoff_date=cutoff,
+            target_features=["target"],
+            weight_col="weight",
+        )
+        org.add_model_predictions(
+            model=LogisticRegression(),
+            features=["f1", "f2"],
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            t1_col="custom_t1",
+        )
+        split = org.get_classifierengine_payload(
+            features=["f1", "f2"], t1_col="custom_t1"
+        )
+        assert (split.train.t1 < split.cutoff_date).all()
+        assert len(split.train) == 8

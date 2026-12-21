@@ -169,7 +169,21 @@ def align_and_ffill_multiasset(
     if df.empty:
         return df.copy()
 
+    if not isinstance(df.index, pd.MultiIndex) or df.index.nlevels != 2:
+        raise ValueError(
+            "align_and_ffill_multiasset requires a 2-level MultiIndex "
+            f"with '{time_level}' and '{ticker_level}'."
+        )
+    if not {time_level, ticker_level}.issubset(set(df.index.names)):
+        raise ValueError(
+            f"MultiIndex must contain levels '{time_level}' and '{ticker_level}'; "
+            f"got {list(df.index.names)}."
+        )
+
     work = df.copy()
+    if list(work.index.names) != [time_level, ticker_level]:
+        work = work.reorder_levels([time_level, ticker_level])
+
     time_vals = work.index.get_level_values(time_level)
     if not isinstance(time_vals, pd.DatetimeIndex):
         work = normalise_utc_index(work, datetime_level=time_level)

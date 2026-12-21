@@ -35,11 +35,17 @@ def _report_error(message: str) -> None:
 
 
 def is_safe_path(path_str: str, base_dir: Path | None = None) -> bool:
-    """Check whether a requested path resolves inside ``base_dir``."""
+    """Check whether a requested file path resolves strictly inside ``base_dir``."""
+    if not isinstance(path_str, str):
+        return False
+    stripped = path_str.strip()
+    if not stripped or stripped == ":memory:" or stripped.lower().startswith("file:"):
+        return False
+
     root = BASE_DIR if base_dir is None else Path(base_dir).resolve()
     try:
-        requested_path = Path(path_str).resolve()
-        return requested_path.is_relative_to(root)
+        requested_path = Path(stripped).resolve()
+        return requested_path != root and requested_path.is_relative_to(root)
     except (OSError, ValueError, RuntimeError) as exc:
         logger.warning("Path validation failed for '%s': %s", path_str, exc)
         return False
@@ -48,14 +54,18 @@ def is_safe_path(path_str: str, base_dir: Path | None = None) -> bool:
 def get_db_connection(
     db_path: str, base_dir: Path | None = None
 ) -> sqlite3.Connection | None:
-    """Create a SQLite database connection after validating the path."""
+    """Create a read-only SQLite database connection after validating the path."""
     if not is_safe_path(db_path, base_dir=base_dir):
         _report_error(f"Refused to open database outside workspace root: {db_path}")
         return None
+    resolved = Path(db_path.strip()).resolve()
+    if not resolved.is_file():
+        _report_error(f"Database file does not exist: {resolved}")
+        return None
     try:
-        return sqlite3.connect(db_path)
+        return sqlite3.connect(f"{resolved.as_uri()}?mode=ro", uri=True)
     except Exception as exc:
-        logger.exception("Failed to connect to database at %s", db_path)
+        logger.exception("Failed to connect to database at %s", resolved)
         _report_error(
             f"Error connecting to database ({db_path}): {type(exc).__name__}: {exc}"
         )

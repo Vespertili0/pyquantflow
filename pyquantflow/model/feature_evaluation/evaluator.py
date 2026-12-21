@@ -323,6 +323,7 @@ class FeatureEvaluator:
         cutoff_date: str | None = None,
         random_state: int | None = None,
         target_col: str | None = None,
+        t1_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         """
         Evaluate Gate 2 out-of-sample Clustered MDA and SFI importance per regime.
@@ -375,6 +376,7 @@ class FeatureEvaluator:
             cutoff_date=cutoff_date,
             random_state=random_state,
             target_col=target_col,
+            t1_col=t1_col,
         )
 
 

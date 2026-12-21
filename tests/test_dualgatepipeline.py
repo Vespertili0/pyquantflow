@@ -358,6 +358,42 @@ class TestDualGatePipeline(unittest.TestCase):
         self.assertNotIn("const_drop", " ".join(imp1["features"].astype(str).tolist()))
         pd.testing.assert_frame_equal(imp1, imp2)
 
+    def test_gate2_forwards_t1_when_evaluator_t1_col_is_none(self):
+        """DualGatePipelineFactory must forward resolved_t1 to Gate 2 even when evaluator.t1_col is None."""
+        from pyquantflow.data.labels import TrendScanningLabelFactory
+
+        observed_t1_in_cv: list[bool] = []
+
+        class SpyPurgedCV(PurgedKFoldCV):
+            def split(self, X, y=None, groups=None, t1=None):
+                observed_t1_in_cv.append(t1 is not None)
+                return super().split(X, y=y, groups=groups, t1=t1)
+
+        label_factory = TrendScanningLabelFactory(
+            windows=[5, 10, 20],
+            bins=[-2.0, 2.0],
+        )
+        ao = AssetOrganiser(
+            data_map={k: v.copy() for k, v in self.clean_daily_map.items()},
+            cutoff_date="2023-07-01",
+            target_features=["label"],
+            weight_col="weight",
+            label_factory=label_factory,
+        )
+        ev = FeatureEvaluator(
+            features=["feat1"],
+            target_col="label",
+            weight_col="weight",
+            t1_col=None,
+            cv=SpyPurgedCV(n_splits=2, embargo_pct=0.01),
+            ffd_thres=1e-2,
+            memory_threshold=0.05,
+        )
+        factory = DualGatePipelineFactory(price_col="Close", filter_col="Close")
+        factory.execute(organiser=ao, evaluator=ev, target_events_train=80, t1_col="t1")
+        self.assertTrue(observed_t1_in_cv)
+        self.assertTrue(all(observed_t1_in_cv))
+
 
 if __name__ == "__main__":
     unittest.main()
