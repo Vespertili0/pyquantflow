@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 200" width="220" height="200" role="img" aria-label="pyquantflow icon">
+  <defs>
+    <mask id="knockout">
+      <rect width="220" height="200" fill="white" />
+      <polyline
+        points="10,162 74,98 106,126 184,52"
+        fill="none"
+        stroke="black"
+        stroke-width="20"
+        stroke-linecap="square"
+        stroke-linejoin="miter"
+        stroke-miterlimit="10"
+      />
+    </mask>
+  </defs>
+
+  <!-- Ascending bars with transparent knockout channel -->
+  <g mask="url(#knockout)">
+    <rect x="16" y="92" width="42" height="96" fill="#0B162C" />
+    <rect x="72" y="54" width="42" height="100" fill="#178A86" />
+    <rect x="128" y="16" width="42" height="106" fill="#4AB8E8" />
+  </g>
+
+  <!-- Pullback zigzag trend line and arrowhead -->
+  <polyline
+    points="14,158 74,98 106,126 184,52"
+    fill="none"
+    stroke="#0B162C"
+    stroke-width="10"
+    stroke-linecap="butt"
+    stroke-linejoin="miter"
+    stroke-miterlimit="10"
+  />
+  <polygon points="204,34 166,42 192,70" fill="#0B162C" />
+</svg>
