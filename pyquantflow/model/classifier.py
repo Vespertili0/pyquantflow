@@ -1,3 +1,5 @@
+"""Meta-label derivation, inference-only combiners, and baseline classifiers."""
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -30,6 +32,7 @@ def derive_meta_labels(
         Ground-truth primary target labels conforming to ``label_schema``.
     label_schema : LabelSchema or str, default LabelSchema.BINARY
         Explicit supervised label encoding schema:
+
         - ``BINARY`` (``{0, 1}``): marks ``(oof == 1) & (y == 1)`` as ``1``.
         - ``SIGNED_TERNARY`` (``{-1, 0, 1}``): marks accurate directional trades
           ``((oof == 1) & (y == 1)) | ((oof == -1) & (y == -1))`` as ``1``;
@@ -71,9 +74,10 @@ def derive_meta_labels(
 
 class BaseQuantClassifier(ABC, BaseEstimator, ClassifierMixin, TransformerMixin):
     """
-    Abstract Base Class for quantitative classifiers used in the pipeline.
-    Ensures that any custom classifier implements the necessary scikit-learn
-    compatible interfaces, predicting probabilities and transforming data.
+    Abstract base class for quantitative classifiers used in the pipeline.
+
+    Ensures that custom classifiers implement scikit-learn-compatible
+    ``fit``, ``transform``, ``predict``, and ``predict_proba`` interfaces.
     """
 
     @abstractmethod
@@ -83,19 +87,19 @@ class BaseQuantClassifier(ABC, BaseEstimator, ClassifierMixin, TransformerMixin)
         y: pd.Series | pd.DataFrame,
         sample_weight: np.ndarray | None = None,
     ) -> BaseQuantClassifier:
-        pass
+        """Fit the classifier on training features and targets."""
 
     @abstractmethod
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        pass
+        """Return ``X`` enriched with model predictions and auxiliary outputs."""
 
     @abstractmethod
     def predict(self, X: pd.DataFrame) -> np.ndarray:
-        pass
+        """Predict discrete class labels for ``X``."""
 
     @abstractmethod
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
-        pass
+        """Predict class probabilities for ``X``."""
 
 
 class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixin):
@@ -184,12 +188,14 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
 
     @property
     def classes_(self) -> np.ndarray:
+        """Canonical sorted class labels permitted by ``label_schema``."""
         self._validate_fitted()
         schema = self._resolve_label_schema()
         return np.array(sorted(schema.allowed_values), dtype=int)
 
     @property
     def n_features_in_(self) -> int:
+        """Count of unique features consumed across primary and secondary models."""
         self._validate_fitted()
         unique_feats = list(
             dict.fromkeys([*self.primary_features, *self.secondary_features])
@@ -422,6 +428,7 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
         return X_out
 
     def predict(self, X: pd.DataFrame | QuantDataset) -> np.ndarray:
+        """Predict meta-gated discrete decisions conforming to ``label_schema``."""
         self._validate_fitted()
         schema = self._resolve_label_schema()
         X_df = self._extract_dataframe(X)
@@ -437,6 +444,7 @@ class PrimarySecondaryClassifier(BaseEstimator, ClassifierMixin, TransformerMixi
         return self._combine_decisions(primary_preds, sec_preds, schema)
 
     def predict_proba(self, X: pd.DataFrame | QuantDataset) -> np.ndarray:
+        """Predict calibrated class probability matrix gated by the secondary model."""
         self._validate_fitted()
         schema = self._resolve_label_schema()
         X_df = self._extract_dataframe(X)
@@ -465,6 +473,12 @@ class IchimokuBaselineClassifier(BaseEstimator, ClassifierMixin):
 
     Implements the scikit-learn estimator API so it can be evaluated inside
     ``StrategyLab`` cross-validation loops exactly like an ML model.
+
+    Parameters
+    ----------
+    regime_col : str or int, default "ichimoku_regime"
+        Column name or integer position holding pre-computed Ichimoku regime
+        signals.
     """
 
     def __init__(self, regime_col: str | int = "ichimoku_regime") -> None:

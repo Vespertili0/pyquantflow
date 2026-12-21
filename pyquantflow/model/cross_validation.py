@@ -1,3 +1,5 @@
+"""Temporal purged and combinatorial purged cross-validators for panel FinML data."""
+
 import math
 from collections.abc import Generator
 from itertools import combinations

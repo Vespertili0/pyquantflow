@@ -27,6 +27,27 @@ _OHLCV_COLUMNS = ("Open", "High", "Low", "Close", "Volume")
 
 
 class DatabaseManager:
+    """
+    SQLite manager for local-first OHLCV market data persistence.
+
+    Stores ticker metadata in ``tickers`` and historical OHLCV bars with
+    canonical UTC ISO-8601 timestamps in ``price_data``, reconciling
+    corporate-action split seams atomically via SQLite savepoints.
+
+    Parameters
+    ----------
+    db_path : str, default "stocks.db"
+        Filesystem path, SQLite URI, or ``":memory:"`` for the market database.
+    split_drift_tol : float, default 1e-4
+        Maximum relative Close-price drift tolerated across overlapping refresh
+        bars before triggering an atomic full-history re-fetch.
+
+    Raises
+    ------
+    ValueError
+        If ``split_drift_tol`` is non-finite or negative.
+    """
+
     _DEFAULT_INTERVAL = "1h"
     _SPLIT_DRIFT_TOL = 1e-4
     _HOURLY_LOOKBACK_DAYS = 729
@@ -88,6 +109,7 @@ class DatabaseManager:
         return ts.isoformat(sep=" ")
 
     def create_tables(self):
+        """Create the ``tickers`` and ``price_data`` tables and supporting index."""
         self.conn.execute("PRAGMA foreign_keys = ON;")
         if not getattr(self, "_is_memory", False):
             self.conn.execute("PRAGMA journal_mode = WAL;")
@@ -729,6 +751,21 @@ class DatabaseManager:
         self.conn.executemany(self._SQL_INSERT_PRICE_DATA, data_to_insert)
 
     def get_data(self, ticker):
+        """
+        Load stored OHLCV history for ``ticker`` as a UTC-indexed DataFrame.
+
+        Parameters
+        ----------
+        ticker : str
+            Ticker symbol registered in the ``tickers`` table.
+
+        Returns
+        -------
+        pd.DataFrame
+            Chronologically sorted OHLCV DataFrame indexed by UTC
+            ``datetime`` with columns ``['Open', 'High', 'Low', 'Close', 'Volume']``,
+            or an empty DataFrame if ``ticker`` is not found.
+        """
         cursor = self.conn.cursor()
         cursor.execute(self._SQL_SELECT_TICKER, (ticker,))
         row = cursor.fetchone()

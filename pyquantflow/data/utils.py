@@ -13,22 +13,39 @@ def pipe_indicator(
     df: pd.DataFrame, indicator, input_map, output_names, **kwargs
 ) -> pd.DataFrame:
     """
-    A Pandas pipe-compatible function to calculate indicators and inject them
-    back into the DataFrame.
+    A pandas ``pipe``-compatible helper to calculate indicators and inject them
+    back into a DataFrame.
 
-    Args:
-        df (pd.DataFrame): The input DataFrame.
-        indicator (callable): The indicator function (e.g., ICHIMOKU or talib.RSI).
-        input_map (dict or list):
-            - If dict: maps function arguments to DF column names. e.g. {'high': 'High', 'low': 'Low'}
-            - If list/tuple: maps positional function arguments to DF column names. e.g. ['Close']
-        output_names (str or list): Names for the resulting columns.
-            - If the function returns a tuple, provide a list of names matching tuple length.
-            - Use None in the list to skip specific return values.
-        **kwargs: Static arguments passed to the indicator function (e.g., timeperiod=14).
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input OHLCV or feature DataFrame (not mutated in place).
+    indicator : callable
+        Indicator function (e.g. ``ICHIMOKU``, ``ROGERSATCHELL``, or ``talib.RSI``).
+    input_map : dict or list or tuple
+        - If ``dict``: maps function keyword arguments to DataFrame column names
+          (e.g. ``{"high": "High", "low": "Low"}``).
+        - If ``list`` or ``tuple``: maps positional function arguments to
+          DataFrame column names (e.g. ``["Close"]``).
+    output_names : str or list[str | None]
+        Column name(s) for the resulting outputs. When ``indicator`` returns a
+        tuple, provide a list matching the tuple length; use ``None`` to skip
+        specific return positions.
+    **kwargs
+        Static keyword arguments forwarded to ``indicator`` (e.g. ``timeperiod=14``).
 
-    Returns:
-        pd.DataFrame: The DataFrame with new indicator columns.
+    Returns
+    -------
+    pd.DataFrame
+        Copy of ``df`` containing the newly computed indicator columns.
+
+    Raises
+    ------
+    TypeError
+        If ``input_map`` is not a ``dict``, ``list``, or ``tuple``.
+    ValueError
+        If a returned ``pd.Series`` index does not match ``df.index`` or if
+        ``output_names`` length mismatches the returned tuple.
     """
     df = df.copy()
 
@@ -121,6 +138,30 @@ def align_and_ffill_multiasset(
     ``Open``/``High``/``Low`` on gap-filled bars are flattened to the
     forward-filled ``Close`` (when present) so halted bars do not retain the
     prior session's intraday range.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Multi-asset panel DataFrame indexed by ``(time_level, ticker_level)``.
+    time_level : str, default "datetime"
+        Name of the datetime index level.
+    ticker_level : str, default "ticker"
+        Name of the asset identifier index level.
+    max_ffill : int or None, default 5
+        Maximum consecutive missing bars to forward-fill per ticker (``None``
+        for unbounded fill).
+    volume_cols : Sequence[str], default ("Volume", "volume")
+        Column names treated as volume and zero-filled on synthetic gap bars.
+
+    Returns
+    -------
+    pd.DataFrame
+        Aligned and sorted multi-asset DataFrame.
+
+    Raises
+    ------
+    ValueError
+        If ``max_ffill`` is negative.
     """
     if max_ffill is not None and max_ffill < 0:
         raise ValueError(f"max_ffill must be non-negative or None, got {max_ffill}.")
@@ -191,7 +232,19 @@ def align_and_ffill_multiasset(
 
 def generate_ema_ribbon_names(prefix: str = "EMAR", M: int = 10) -> list[str]:
     """
-    Generate dynamic column headers for the EMA_RIBBON feature outputs.
+    Generate dynamic column headers for the ``EMA_RIBBON`` feature outputs.
+
+    Parameters
+    ----------
+    prefix : str, default "EMAR"
+        Column name prefix applied to every ribbon feature.
+    M : int, default 10
+        Number of EMA periods supplied to ``EMA_RIBBON``.
+
+    Returns
+    -------
+    list[str]
+        Ordered column names matching the tuple returned by ``EMA_RIBBON``.
     """
     names = [f"{prefix}_RS_VOL"]
     names.extend([f"{prefix}_MICRO_{i}v{i + 1}" for i in range(1, M)])
@@ -212,6 +265,18 @@ def safe_stack(df: pd.DataFrame, level: str = "ticker") -> pd.Series | pd.DataFr
     """
     Safely stack a DataFrame level across pandas versions while retaining
     missing cold-start values without triggering ``FutureWarning``.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame with multi-level columns.
+    level : str, default "ticker"
+        Column level name to stack into the row index.
+
+    Returns
+    -------
+    pd.Series or pd.DataFrame
+        Stacked pandas object preserving ``NaN`` cold-start rows.
     """
     try:
         return df.stack(level=level, future_stack=True)

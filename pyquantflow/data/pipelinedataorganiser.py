@@ -14,9 +14,30 @@ from .labels import BaseLabelFactory
 
 class PipelineDataOrganiser:
     """
-    .. deprecated::
+    Deprecated thin wrapper around [`AssetOrganiser`][pyquantflow.data.assetorganiser.AssetOrganiser].
+
+    Warnings
+    --------
+    DeprecationWarning
         ``PipelineDataOrganiser`` is deprecated and will be removed in a future
-        release. Use :class:`pyquantflow.data.AssetOrganiser` directly.
+        release. Use [`AssetOrganiser`][pyquantflow.data.assetorganiser.AssetOrganiser]
+        directly.
+
+    Parameters
+    ----------
+    data_map : dict[str, pd.DataFrame] or None, default None
+        Mapping from ticker symbol to OHLCV DataFrame.
+    cutoff_date : str or pd.Timestamp or None, default None
+        Chronological train/test split boundary.
+    target_features : list[str] or None, default None
+        Target column names managed by the organiser.
+    weight_col : str or None, default None
+        Optional sample-weight column name (defaults to ``"weight"``).
+    multi_asset : pd.DataFrame or None, default None
+        Pre-assembled multi-asset panel DataFrame (mutually exclusive with
+        ``data_map``).
+    label_factory : BaseLabelFactory or None, default None
+        Label and sample-weight factory used during pipeline execution.
     """
 
     def __init__(

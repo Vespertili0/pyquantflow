@@ -1,3 +1,5 @@
+"""Event-driven batch backtesting engine and pooled statistical aggregation."""
+
 import logging
 import warnings
 from datetime import UTC, datetime
@@ -86,19 +88,34 @@ def _compute_pooled_equity_metrics(
     equity_curves: list[pd.Series],
     periods_per_year: float | None = None,
 ) -> dict[str, float]:
-    """Compute genuine pooled portfolio metrics from aligned per-asset equity curves.
+    """
+    Compute genuine pooled portfolio metrics from aligned per-asset equity curves.
 
     Uses forward-fill only (never backfilling pre-inception dates) and computes
     capital-weighted active-asset step returns across overlapping timestamps.
 
-    Args:
-        equity_curves: Per-asset equity curve series.
-        periods_per_year: Optional explicit annualisation factor for Sharpe and Sortino
-            ratios. When ``None``, inferred empirically as ``len(returns) / years`` over
-            the active NAV timestamp span (falling back to ``252.0`` for non-datetime
-            or zero-span indices). Note that empirical inference can over-annualise very
-            short intraday or intra-week windows (for example, a 1-day ``1h`` slice or a
-            5-day Mon-Fri slice); pass ``periods_per_year`` explicitly in those cases.
+    Parameters
+    ----------
+    equity_curves : list[pd.Series]
+        Per-asset equity curve series.
+    periods_per_year : float or None, default None
+        Optional explicit annualisation factor for Sharpe and Sortino ratios.
+        When ``None``, inferred empirically as ``len(returns) / years`` over
+        the active NAV timestamp span (falling back to ``252.0`` for non-datetime
+        or zero-span indices). Note that empirical inference can over-annualise very
+        short intraday or intra-week windows (for example, a 1-day ``1h`` slice or a
+        5-day Mon-Fri slice); pass ``periods_per_year`` explicitly in those cases.
+
+    Returns
+    -------
+    dict[str, float]
+        Pooled ``Return [%]``, ``Max. Drawdown [%]``, and (when definable)
+        ``Sharpe Ratio``, ``Sortino Ratio``, ``CAGR [%]``, and ``Calmar Ratio``.
+
+    Raises
+    ------
+    ValueError
+        If ``periods_per_year`` is non-finite or non-positive.
     """
     if periods_per_year is not None and (
         not np.isfinite(periods_per_year) or periods_per_year <= 0.0
@@ -210,16 +227,21 @@ def aggregate_batch_statistics(
        valid ``_equity_curve`` series are available for every valid asset; otherwise
        non-additive fields are omitted.
 
-    Args:
-        individual_results: Mapping from ticker symbol to per-asset stats dictionary.
-        periods_per_year: Optional explicit annualisation factor forwarded to pooled
-            Sharpe and Sortino calculations. When ``None``, inferred empirically from
-            the active NAV timestamp span (note that very short intraday or intra-week
-            windows may over-annualise; pass an explicit value when needed).
+    Parameters
+    ----------
+    individual_results : dict[str, dict[str, Any]]
+        Mapping from ticker symbol to per-asset stats dictionary.
+    periods_per_year : float or None, default None
+        Optional explicit annualisation factor forwarded to pooled Sharpe and
+        Sortino calculations. When ``None``, inferred empirically from the
+        active NAV timestamp span (note that very short intraday or intra-week
+        windows may over-annualise; pass an explicit value when needed).
 
-    Returns:
-        Dictionary of pooled and valid aggregate batch statistics, or ``{}`` when no
-        valid asset results exist.
+    Returns
+    -------
+    dict[str, Any]
+        Dictionary of pooled and valid aggregate batch statistics, or ``{}``
+        when no valid asset results exist.
     """
     valid_stats = [
         stats
@@ -396,19 +418,20 @@ def aggregate_batch_statistics(
 
 
 class BatchBacktester:
-    """Manage and execute event-driven backtests across a batch of assets.
+    """
+    Manage and execute event-driven backtests across a batch of assets.
 
-    Integrates with ``AssetOrganiser``, raw pandas DataFrames, or ticker-to-DataFrame
-    dictionaries, and persists results and execution metadata via
-    ``BacktestDatabaseManager``.
+    Integrates with ``AssetOrganiser``, raw pandas DataFrames, or
+    ticker-to-DataFrame dictionaries, and persists results and execution
+    metadata via ``BacktestDatabaseManager``.
+
+    Parameters
+    ----------
+    results_db_path : str, default "backtest_results.db"
+        File path (or ``":memory:"``) for the SQLite results database.
     """
 
     def __init__(self, results_db_path: str = "backtest_results.db") -> None:
-        """Initialise the BatchBacktester.
-
-        Args:
-            results_db_path: File path (or ``":memory:"``) for the SQLite results database.
-        """
         self.results_db = BacktestDatabaseManager(results_db_path)
         self.results: dict[str, Any] | None = None
         self.strategy_class: type | None = None
@@ -487,7 +510,40 @@ class BatchBacktester:
         finalize_trades: bool = True,
         **strategy_params: Any,
     ) -> dict[str, Any]:
-        """Run a single-asset backtest without mutating the caller's DataFrame."""
+        """
+        Run a single-asset backtest without mutating the caller's DataFrame.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            OHLCV DataFrame containing ``Open``, ``High``, ``Low``, ``Close``,
+            and ``Volume`` columns.
+        strategy_class : type
+            Uninstantiated ``backtesting.Strategy`` subclass.
+        cash : float, default 10_000.0
+            Initial portfolio cash.
+        commission : float or tuple[float, float], default 0.0
+            Commission rate (fraction or fixed-plus-relative tuple).
+        spread : float, default 0.0
+            Relative bid-ask spread applied to fills.
+        trade_on_close : bool, default False
+            Fill orders at the signal bar close rather than next bar open.
+        finalize_trades : bool, default True
+            Close open positions at the final bar.
+        **strategy_params : Any
+            Optional ``margin`` argument (default ``1.0``) and strategy
+            parameters forwarded to ``Backtest.run()``.
+
+        Returns
+        -------
+        dict[str, Any]
+            ``backtesting.py`` results converted via ``stats.to_dict()``.
+
+        Raises
+        ------
+        ValueError
+            If required OHLCV columns are missing.
+        """
         self._validate_data(df)
         # Copy first so the caller's DataFrame and index remain strictly immutable
         working_df = normalise_utc_index(df.copy())
@@ -529,31 +585,53 @@ class BatchBacktester:
         periods_per_year: float | None = None,
         **strategy_params: Any,
     ) -> dict[str, Any]:
-        """Run backtests across a collection of tickers and compute pooled statistics.
+        """
+        Run backtests across a collection of tickers and compute pooled statistics.
 
-        Args:
-            strategy_class: Uninstantiated ``backtesting.Strategy`` subclass.
-            data: Raw ``pd.DataFrame`` or mapping of ticker symbols to DataFrames.
-            asset_organiser: ``AssetOrganiser`` instance containing ``multi_asset_test``.
-            symbols: ``"all"`` to evaluate every available ticker, or a ticker / list of
-                tickers to filter.
-            cash: Initial capital allocated per asset.
-            commission: Explicit commission rate (float fraction or fixed+relative tuple).
-                Defaults to ``0.0``.
-            spread: Relative bid-ask spread applied to executions. Defaults to ``0.0``.
-            trade_on_close: Fill orders at current bar close rather than next bar open.
-            finalize_trades: Close open positions at the final bar.
-            strict_cadence: If ``True``, raise ``ValueError`` instead of warning when
-                CUSUM/irregular bar cadence is detected for bar-count strategies.
-            periods_per_year: Optional explicit annualisation factor forwarded to pooled
-                Sharpe and Sortino calculations. When ``None``, inferred empirically from
-                the active NAV timestamp span.
-            **strategy_params: Keyword arguments forwarded to the strategy.
+        Parameters
+        ----------
+        strategy_class : type
+            Uninstantiated ``backtesting.Strategy`` subclass.
+        data : pd.DataFrame or dict[str, pd.DataFrame] or None, default None
+            Raw DataFrame or mapping of ticker symbols to DataFrames.
+        asset_organiser : AssetOrganiser or None, default None
+            ``AssetOrganiser`` instance containing ``multi_asset_test``.
+        symbols : str or list[str] or None, default "all"
+            ``"all"`` to evaluate every available ticker, or a ticker / list of
+            tickers to filter.
+        cash : float, default 10_000.0
+            Initial capital allocated per asset.
+        commission : float or tuple[float, float], default 0.0
+            Explicit commission rate (float fraction or fixed+relative tuple).
+        spread : float, default 0.0
+            Relative bid-ask spread applied to executions.
+        trade_on_close : bool, default False
+            Fill orders at current bar close rather than next bar open.
+        finalize_trades : bool, default True
+            Close open positions at the final bar.
+        strict_cadence : bool, default False
+            If ``True``, raise ``ValueError`` instead of warning when
+            CUSUM/irregular bar cadence is detected for bar-count strategies.
+        periods_per_year : float or None, default None
+            Optional explicit annualisation factor forwarded to pooled Sharpe
+            and Sortino calculations. When ``None``, inferred empirically from
+            the active NAV timestamp span.
+        **strategy_params : Any
+            Keyword arguments forwarded to the strategy.
 
-        Returns:
-            Flat dictionary of pooled/aggregate metrics (always consistent across empty
-            and non-empty runs). Full per-asset and aggregate results are also stored in
-            ``self.results``.
+        Returns
+        -------
+        dict[str, Any]
+            Flat dictionary of pooled/aggregate metrics (always consistent
+            across empty and non-empty runs). Full per-asset and aggregate
+            results are also stored in ``self.results``.
+
+        Raises
+        ------
+        ValueError
+            If both ``data`` and ``asset_organiser`` are supplied, ``data`` has
+            an unsupported type, or ``strict_cadence=True`` encounters irregular
+            bar spacing.
         """
         self.strategy_class = strategy_class
         self._last_execution_metadata = {
@@ -678,18 +756,24 @@ class BatchBacktester:
         return self.results["average_metrics"]
 
     def save_batch_results(self, batch_run_name: str | None = None) -> str | None:
-        """Persist valid batch backtest results and execution metadata atomically to SQLite.
+        """
+        Persist valid batch backtest results and execution metadata atomically to SQLite.
 
-        Error entries are excluded from database persistence. If any serialisation or
-        database error occurs mid-batch, the entire ``batch_run_name`` transaction is
-        rolled back.
+        Error entries are excluded from database persistence. If any
+        serialisation or database error occurs mid-batch, the entire
+        ``batch_run_name`` transaction is rolled back.
 
-        Args:
-            batch_run_name: Optional explicit unique run name. When omitted, a UTC
-                microsecond-timestamped identifier is generated automatically.
+        Parameters
+        ----------
+        batch_run_name : str or None, default None
+            Optional explicit unique run name. When omitted, a UTC
+            microsecond-timestamped identifier is generated automatically.
 
-        Returns:
-            The persisted ``batch_run_name``, or ``None`` if no results are available.
+        Returns
+        -------
+        str or None
+            The persisted ``batch_run_name``, or ``None`` if no results are
+            available.
         """
         if not self.results_db or not self.results or not self.strategy_class:
             logger.info("No results to save.")

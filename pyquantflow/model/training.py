@@ -1,3 +1,5 @@
+"""Optuna-backed hyperparameter optimisation with purged cross-validation support."""
+
 from __future__ import annotations
 
 import copy
@@ -143,6 +145,21 @@ class HyperparameterOptimiser:
     Supports early pruning of poorly performing cross-validation folds, typed
     ``QuantDataset`` inputs, per-call ``t1`` horizon routing without mutating
     the cross-validator, and isolated Optuna studies by default.
+
+    Parameters
+    ----------
+    study_name : str
+        Name assigned to the underlying Optuna study.
+    storage_uri : str or None, default None
+        Optional Optuna storage URI (e.g. SQLite path) for persistent studies.
+    direction : str, default "maximize"
+        Optimisation direction (``"maximize"`` or ``"minimize"``).
+    sampler : optuna.samplers.BaseSampler or None, default None
+        Optional Optuna sampler. Defaults to ``TPESampler(seed=42)``.
+    pruner : optuna.pruners.BasePruner or None, default None
+        Optional Optuna fold pruner.
+    resume : bool, default False
+        When ``True``, load an existing study matching ``study_name`` if present.
     """
 
     def __init__(
@@ -193,10 +210,64 @@ class HyperparameterOptimiser:
         """
         Execute the hyperparameter optimisation loop using ``self.study``.
 
-        Accepts either a :class:`~pyquantflow.core.QuantDataset` (first
-        positional argument or ``dataset=...``) or legacy ``(X, y, features, ...)``
-        arguments. Routes ``t1`` per call into ``cv.split(..., t1=resolved_t1)``
-        without mutating ``cv.t1``.
+        Accepts either a [`QuantDataset`][pyquantflow.core.dataset.QuantDataset]
+        (first positional argument or ``dataset=...``) or legacy
+        ``(X, y, features, ...)`` arguments. Routes ``t1`` per call into
+        ``cv.split(..., t1=resolved_t1)`` without mutating ``cv.t1``.
+
+        Parameters
+        ----------
+        X_or_dataset : QuantDataset or pd.DataFrame or np.ndarray or None, default None
+            Primary input dataset or feature matrix.
+        y : pd.Series or np.ndarray or pd.DataFrame or None, default None
+            Target labels when passing raw ``X``.
+        features : Sequence[str] or None, default None
+            Ordered feature column names to select.
+        model_factory : Callable[[optuna.Trial], Any] or None, default None
+            Callable returning an unfitted scikit-learn-compatible estimator for
+            a given Optuna trial.
+        cv : BaseCrossValidator or None, default None
+            Cross-validator producing ``(train_idx, val_idx)`` splits.
+        weight_col : str or None, default None
+            Sample-weight column name for legacy DataFrame inputs.
+        t1_col : str or None, default None
+            Horizon column name for legacy DataFrame inputs.
+        t1 : pd.Series or None, default None
+            Explicit horizon resolution timestamps overriding ``dataset.t1`` or
+            ``t1_col``.
+        metric : Callable, default sklearn.metrics.f1_score
+            Evaluation metric optimised across cross-validation folds.
+        n_trials : int, default 50
+            Maximum number of Optuna trials to execute.
+        timeout : int or None, default None
+            Optional wall-clock timeout in seconds.
+        metric_kwargs : dict[str, Any] or None, default None
+            Extra keyword arguments forwarded to ``metric``.
+        needs_proba : bool, default False
+            When ``True``, score predicted probabilities instead of hard labels.
+        balance_classes : bool, default False
+            When ``True``, multiply sample weights by balanced class weights.
+        dataset : QuantDataset or None, default None
+            Keyword-only alias for passing a typed ``QuantDataset``.
+        X : pd.DataFrame or np.ndarray or None, default None
+            Keyword-only alias for passing a raw feature matrix.
+
+        Returns
+        -------
+        optuna.Study
+            The updated Optuna study containing completed and pruned trials.
+
+        Raises
+        ------
+        ValueError
+            If zero or multiple primary inputs are supplied, required arguments
+            are missing, or the CV splitter yields zero folds.
+        KeyError
+            If requested feature, weight, or horizon columns are absent.
+        TypeError
+            If ``t1`` is supplied with a CV splitter whose ``split()`` does not
+            accept ``t1``, or ``needs_proba=True`` on an estimator lacking
+            ``predict_proba()``.
         """
         metric_kwargs = metric_kwargs or {}
 

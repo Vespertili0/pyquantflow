@@ -1,3 +1,5 @@
+"""Half-open ``(t0, t1]`` sample concurrency and return-weighted uniqueness."""
+
 import numpy as np
 import pandas as pd
 

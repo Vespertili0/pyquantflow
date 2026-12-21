@@ -50,12 +50,9 @@ def ROLL_MEASURE(
     Estimates the effective bid-ask spread from the serial covariance of
     price changes:
 
-    .. math::
+    ``spread_t = 2 * sqrt(max(-Cov(ΔP_t, ΔP_{t-1}), 0))``
 
-        \\text{spread}_t = 2 \\sqrt{\\max(-\\text{Cov}(\\Delta P_t,
-        \\Delta P_{t-1}),\\ 0)}
-
-    where :math:`\\Delta P_t = P_t - P_{t-1}` is the price change.
+    where ``ΔP_t = P_t - P_{t-1}`` is the price change.
 
     Parameters
     ----------
@@ -72,6 +69,11 @@ def ROLL_MEASURE(
         Estimated bid-ask spread series. Same length as input.
         Cold-start (first ``window + 1``) indices are ``np.nan``.
         Values that would produce a positive serial covariance are clamped to ``0``.
+
+    Raises
+    ------
+    ValueError
+        If ``window < 2``.
     """
     if window < 2:
         raise ValueError("'window' must be at least 2.")

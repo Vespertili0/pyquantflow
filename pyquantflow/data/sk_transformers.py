@@ -1,3 +1,5 @@
+"""Scikit-learn-compatible transformers and forward-looking labeller wrappers."""
+
 from collections.abc import Sequence
 
 import numpy as np

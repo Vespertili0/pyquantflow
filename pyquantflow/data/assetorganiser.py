@@ -389,6 +389,7 @@ class LabelPipeline:
     def apply_continuous_labels(
         self, multi_asset: pd.DataFrame | None, price_col: str = "Close"
     ) -> pd.DataFrame:
+        """Apply ``label_factory.generate_labels`` independently per ticker and join results."""
         if multi_asset is None:
             raise ValueError("multi_asset is not initialised.")
         if self.label_factory is None:
@@ -501,6 +502,7 @@ class LabelPipeline:
         continuous_prices: dict[str, pd.Series] | None = None,
         bar_indices: dict[str, pd.Index] | None = None,
     ) -> pd.DataFrame:
+        """Compute half-open ``(t0, t1]`` sample uniqueness weights per ticker and join them."""
         if multi_asset is None:
             raise ValueError("Multi-asset DataFrame not initialised.")
         if self.label_factory is None:
@@ -633,6 +635,7 @@ class LabelPipeline:
         displacement: int = 26,
         continuous_panel: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
+        """Compute Ichimoku Cloud regimes per ticker and attach ``ichimoku_regime``."""
         if mode not in ("standard", "confirmed", "strict"):
             raise ValueError(
                 f"Unsupported mode '{mode}'. Choose from 'standard', 'confirmed', or 'strict'."
@@ -1041,6 +1044,27 @@ class LabelPipeline:
 class AssetOrganiser:
     """
     Organises and prepares multi-asset panel data for quantitative ML pipelines.
+
+    Enforces explicit ``PipelineStage`` lifecycle transitions, UTC index
+    normalisation, purged ``t1 < cutoff_date`` slicing, purged out-of-fold
+    primary prediction bridging, and typed ``TrainTestSplit`` construction.
+
+    Parameters
+    ----------
+    data_map : dict[str, pd.DataFrame] or None, default None
+        Mapping from ticker symbol to OHLCV DataFrame (mutually exclusive with
+        ``multi_asset``).
+    cutoff_date : str or pd.Timestamp or None, default None
+        Chronological train/test split boundary normalised to UTC.
+    target_features : list[str] or None, default None
+        Target column names managed across labelling and payload extraction.
+    weight_col : str or None, default None
+        Sample-weight column name (defaults to ``"weight"``).
+    multi_asset : pd.DataFrame or None, default None
+        Pre-assembled multi-asset ``MultiIndex(['datetime', 'ticker'])`` panel
+        (mutually exclusive with ``data_map``).
+    label_factory : BaseLabelFactory or None, default None
+        Concrete labelling and sample-weighting factory.
     """
 
     def __init__(
@@ -1094,6 +1118,7 @@ class AssetOrganiser:
 
     @property
     def cutoff_date(self) -> str | pd.Timestamp:
+        """Chronological train/test split boundary."""
         return self._cutoff_date
 
     @cutoff_date.setter
@@ -1105,6 +1130,7 @@ class AssetOrganiser:
 
     @property
     def target_features(self) -> list[str]:
+        """Target column names managed by the organiser."""
         return list(self._target_features)
 
     @target_features.setter
@@ -1114,6 +1140,7 @@ class AssetOrganiser:
 
     @property
     def label_factory(self) -> BaseLabelFactory | None:
+        """Active label and sample-weight factory."""
         return self._label_factory
 
     @label_factory.setter
@@ -1123,6 +1150,7 @@ class AssetOrganiser:
 
     @property
     def weight_col(self) -> str:
+        """Sample-weight column name."""
         return self._weight_col
 
     @weight_col.setter
@@ -1164,6 +1192,7 @@ class AssetOrganiser:
         )
 
     def prepare_multi_asset_frame(self) -> None:
+        """Assemble, align, UTC-normalise, and chronologically split the panel."""
         if self.data_map is not None:
             self.multi_asset = self._panel.prepare(self.data_map, self.multi_asset)
             self._snapshot_continuous_panel(self.multi_asset)

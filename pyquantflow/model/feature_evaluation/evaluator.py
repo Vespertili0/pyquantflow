@@ -65,6 +65,38 @@ class FeatureEvaluator:
     """
     A pipeline manager for financial feature diagnosis, transformation,
     clustering, and out-of-sample evaluation.
+
+    Parameters
+    ----------
+    features : list[str]
+        Feature column names processed through the FFD + z-score transform path
+        and Gate 1 memory screening.
+    target_col : str or None, default None
+        Supervised target column name retained alongside features.
+    weight_col : str or None, default None
+        Optional sample-weight column name.
+    t1_col : str or None, default None
+        Optional horizon timestamp column name used for purging.
+    cv : BaseEstimator or None, default None
+        Purged cross-validator used during Gate 2 importance evaluation.
+    significance_level : float, default DEFAULT_FFD_SIGNIFICANCE_LEVEL
+        ADF p-value threshold for stationary FFD screening.
+    freq : int, default 1
+        Seasonal frequency passed to ``tsfeatures`` profiling.
+    memory_threshold : float, default 0.10
+        Minimum Fisher-z aggregated ``|ACF1|`` required to pass Gate 1.
+    raw_features : list[str] or None, default None
+        Disjoint column names passed directly to Gate 2 without transformation.
+    d_grid : Sequence[float] or np.ndarray or None, default DEFAULT_FFD_D_GRID
+        Candidate fractional differencing orders evaluated during fitting.
+    rolling_z_window : int, default DEFAULT_ROLLING_Z_WINDOW
+        Window length for causal rolling z-score standardisation.
+    ffd_thres : float, default DEFAULT_FFD_THRES
+        Weight truncation cutoff for FFD kernels.
+    z_mode : str, default "rolling"
+        Standardisation mode forwarded to ``StationaryTransformer``.
+    random_state : int or None, default 42
+        Random seed used during Gate 2 permutation importance.
     """
 
     def __init__(
@@ -125,6 +157,7 @@ class FeatureEvaluator:
 
     @property
     def importance_df(self):
+        """Flattened DataFrame of Gate 2 MDA/SFI importance metrics."""
         return self._importance.importance_df
 
     @importance_df.setter
@@ -133,6 +166,7 @@ class FeatureEvaluator:
 
     @property
     def regime_clusters_(self):
+        """Per-regime feature cluster assignments recorded during Gate 2."""
         return self._importance.regime_clusters_
 
     def compute_time_series_profiles(
@@ -141,6 +175,7 @@ class FeatureEvaluator:
         columns: list[str],
         groupby_level: str | None = "ticker",
     ) -> pd.DataFrame:
+        """Delegate time-series meta-feature profiling to ``FeatureClusterer``."""
         return self._clusterer.compute_time_series_profiles(df, columns, groupby_level)
 
     @staticmethod
@@ -272,6 +307,7 @@ class FeatureEvaluator:
         method: str = "correlation",
         n_clusters: int | None = None,
     ) -> dict[int, list[str | int]]:
+        """Delegate hierarchical entity or feature clustering to ``FeatureClusterer``."""
         return self._clusterer.cluster_entities(data, method, n_clusters)
 
     def evaluate_importance(
@@ -288,6 +324,39 @@ class FeatureEvaluator:
         random_state: int | None = None,
         target_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
+        """
+        Evaluate Gate 2 out-of-sample Clustered MDA and SFI importance per regime.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Stationary panel (typically produced by ``fit_transform_features``).
+        estimator : BaseEstimator
+            Scikit-learn-compatible estimator cloned per fold and regime.
+        metric : Callable
+            Scoring callable evaluated on out-of-fold predictions.
+        metric_kwargs : dict or None, default None
+            Extra keyword arguments forwarded to ``metric``.
+        balance_classes : bool, default True
+            When ``True``, apply balanced class weights inside folds.
+        greater_is_better : bool, default True
+            Direction flag distinguishing scores (``True``) from losses (``False``).
+        needs_proba : bool, default True
+            When ``True``, score predicted probabilities instead of discrete labels.
+        features : list[str] or None, default None
+            Override feature list (defaults to ``self.selected_features_``).
+        cutoff_date : str or None, default None
+            Optional chronological guard preventing evaluation past cutoff.
+        random_state : int or None, default None
+            Optional seed overriding ``self.random_state``.
+        target_col : str or None, default None
+            Optional override for ``self.target_col``.
+
+        Returns
+        -------
+        dict[int, dict[str, pd.DataFrame]]
+            Mapping from macro-regime ID to ``{"MDA": DataFrame, "SFI": DataFrame}``.
+        """
         active_features = (
             list(features)
             if features is not None

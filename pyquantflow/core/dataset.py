@@ -287,26 +287,32 @@ class QuantDataset:
 
     @property
     def index(self) -> pd.Index:
+        """Row index shared across ``X``, ``y``, ``t1``, and ``sample_weight``."""
         return self.X.index
 
     @property
     def feature_names(self) -> tuple[str, ...]:
+        """Ordered tuple of feature column names in ``X``."""
         return tuple(self.X.columns)
 
     @property
     def n_samples(self) -> int:
+        """Number of observations (rows) in the dataset."""
         return len(self.X)
 
     @property
     def n_features(self) -> int:
+        """Number of feature columns in ``X``."""
         return self.X.shape[1]
 
     @property
     def iloc(self) -> _ILocIndexer:
+        """Positional indexer slicing all aligned fields atomically."""
         return _ILocIndexer(self)
 
     @property
     def loc(self) -> _LocIndexer:
+        """Label-based indexer slicing all aligned fields atomically."""
         return _LocIndexer(self)
 
     @classmethod
@@ -321,7 +327,38 @@ class QuantDataset:
         label_schema: LabelSchema | str | None = None,
         reserved_columns: frozenset[str] = RESERVED_METADATA_COLUMNS,
     ) -> QuantDataset:
-        """Construct a validated ``QuantDataset`` by extracting typed views from a DataFrame."""
+        """
+        Construct a validated ``QuantDataset`` by extracting typed views from a DataFrame.
+
+        Parameters
+        ----------
+        df : pd.DataFrame
+            Source DataFrame containing feature and optional metadata columns.
+        feature_cols : Sequence[str]
+            Ordered feature column names extracted into ``X``.
+        target_col : str or None, default None
+            Optional target column name extracted into ``y``.
+        t1_col : str or None, default None
+            Optional horizon timestamp column name extracted into ``t1``.
+        weight_col : str or None, default None
+            Optional sample-weight column name extracted into ``sample_weight``.
+        label_schema : LabelSchema or str or None, default None
+            Explicit label schema (required when ``target_col`` is provided).
+        reserved_columns : frozenset[str], default RESERVED_METADATA_COLUMNS
+            Column names prohibited from appearing inside ``X.columns``.
+
+        Returns
+        -------
+        QuantDataset
+            Validated immutable dataset container.
+
+        Raises
+        ------
+        TypeError
+            If ``df`` is not a ``pd.DataFrame``.
+        KeyError
+            If any requested column in ``feature_cols`` is absent from ``df``.
+        """
         if not isinstance(df, pd.DataFrame):
             raise TypeError(f"df must be a pd.DataFrame, got {type(df).__name__}.")
 
@@ -374,6 +411,17 @@ def _normalise_index_for_overlap(index: pd.Index) -> pd.Index:
 class TrainTestSplit:
     """
     Immutable, leakage-verified train/test pair of ``QuantDataset`` instances.
+
+    Parameters
+    ----------
+    train : QuantDataset
+        Non-empty training partition.
+    test : QuantDataset
+        Hold-out test partition sharing identical ``feature_names`` and
+        ``label_schema`` with ``train``.
+    cutoff_date : pd.Timestamp or str or None, default None
+        Optional chronological boundary enforcing ``train < cutoff_date``,
+        ``train.t1 < cutoff_date``, and ``test >= cutoff_date`` in UTC.
     """
 
     train: QuantDataset

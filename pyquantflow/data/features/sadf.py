@@ -1,3 +1,5 @@
+"""JAX-accelerated Supremum Augmented Dickey-Fuller (SADF) bubble detector."""
+
 import functools
 
 import jax

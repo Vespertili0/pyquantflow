@@ -1,3 +1,5 @@
+"""TA-Lib-style technical, volatility, and orthogonal alpha indicator functions."""
+
 import numpy as np
 import pandas as pd
 from scipy.stats import rankdata
@@ -63,6 +65,23 @@ def ICHIMOKU(
     Enforces exact index alignment for ``pd.Series`` inputs and isolates tickers
     via ``apply_by_ticker`` on ``MultiIndex`` panels so rolling windows and
     displacements never bleed across assets.
+
+    Parameters
+    ----------
+    high : np.ndarray or pd.Series
+        High price series.
+    low : np.ndarray or pd.Series
+        Low price series matching ``high``.
+    close : np.ndarray or pd.Series or None, default None
+        Optional close series retained for TA-Lib signature compatibility.
+    tenkan_period : int, default 9
+        Rolling window for Tenkan-sen (conversion line).
+    kijun_period : int, default 26
+        Rolling window for Kijun-sen (base line).
+    senkou_b_period : int, default 52
+        Rolling window for Senkou Span B.
+    displacement : int, default 26
+        Causal shift applied to live-aligned spans (must be non-negative).
 
     Returns
     -------
@@ -399,6 +418,22 @@ def EMA_RIBBON(
     ``high >= low``, and explicit minimum length ``len(close) > W_start``,
     preserves post-warm-up interior ``NaN``s, and isolates tickers via
     ``apply_by_ticker`` for ``MultiIndex`` inputs.
+
+    Parameters
+    ----------
+    open, high, low, close : np.ndarray or pd.Series
+        Strictly positive OHLC series of identical length (and index for pandas
+        inputs).
+    timeperiods : tuple[int, ...], default (10, 20, ..., 100)
+        At least two strictly positive EMA spans.
+    rs_period : int, default 14
+        Rogers-Satchell volatility window used for spread normalisation.
+
+    Returns
+    -------
+    tuple[np.ndarray, ...]
+        Volatility, micro-spreads, macro-spread, shape moments, consensus rank,
+        and ribbon velocities aligned to the input length.
     """
     if not timeperiods or len(timeperiods) < 2:
         raise ValueError("'timeperiods' must contain at least 2 positive periods.")
@@ -464,6 +499,23 @@ def FRACTIONAL_DIFF(
 
     Operates in explicit mode (``d`` provided) or screening mode (``d=None``),
     isolating tickers via ``apply_by_ticker`` on ``MultiIndex`` panels.
+
+    Parameters
+    ----------
+    close : np.ndarray or pd.Series
+        Raw price or log-price series (supports ``MultiIndex`` panels).
+    d : float or None, default None
+        Fixed differencing order, or ``None`` to run ADF stationarity screening.
+    thres : float, default DEFAULT_FFD_THRES
+        Weight cutoff threshold for FFD kernel truncation.
+    significance_level : float, default DEFAULT_FFD_SIGNIFICANCE_LEVEL
+        Maximum ADF p-value accepted during screening mode.
+
+    Returns
+    -------
+    np.ndarray or pd.Series
+        Fractionally differentiated output matching the input container type
+        and length.
     """
     from pyquantflow.data.features.fractional_differentiation import adf_screened_ffd
 
@@ -502,6 +554,22 @@ def SADF_JAX(
     ``'linear'``, ``'quadratic'``). Linear-level ``'sm_poly_1'`` is passed directly
     without logarithmic transformation, while ``'sm_poly_2'``, ``'sm_exp'``, and
     ``'sm_power'`` perform validated log transforms inside ``get_sadf_jax``.
+
+    Parameters
+    ----------
+    close : np.ndarray or pd.Series
+        Price series (must be strictly positive for log-transformed models).
+    model : str, default "linear"
+        SADF regression specification passed to ``get_sadf_jax``.
+    lags : int, default 1
+        Number of lagged difference terms included in the ADF regression.
+    min_length : int, default 20
+        Minimum expanding-window length required before emitting statistics.
+
+    Returns
+    -------
+    np.ndarray or pd.Series
+        SADF statistic series aligned to the input container type and length.
     """
     from pyquantflow.data.features.sadf import get_sadf_jax
 

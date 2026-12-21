@@ -1,3 +1,5 @@
+"""JAX-accelerated OLS Trend Scanning labelling."""
+
 from collections.abc import Sequence
 from functools import partial
 

@@ -16,3 +16,5 @@ mlflow.db
 .pytest_cache/
 .python-version
 notebooks/
+site/
+.venv/

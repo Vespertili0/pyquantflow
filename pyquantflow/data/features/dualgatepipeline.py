@@ -1,3 +1,5 @@
+"""Two-track Dual-Gate pipeline synchronising continuous features and discrete events."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -16,7 +18,17 @@ from pyquantflow.model.feature_evaluation import FeatureEvaluator
 class DualGatePipelineFactory:
     """
     Orchestrates the synchronisation and execution of the Two-Track Dual-Gate pipeline.
+
     Handles continuous feature evaluation alongside discrete price-action labelling.
+
+    Parameters
+    ----------
+    price_col : str, default "Close"
+        Name of the column containing price data for labelling.
+    filter_col : str, default "Close"
+        Name of the column used for event filtering (e.g. CUSUM).
+    vol_col : str or None, default None
+        Optional pre-calculated volatility column name.
     """
 
     def __init__(
@@ -25,18 +37,6 @@ class DualGatePipelineFactory:
         filter_col: str = "Close",
         vol_col: str | None = None,
     ):
-        """
-        Initialises the DualGatePipelineFactory.
-
-        Parameters
-        ----------
-        price_col : str, default "Close"
-            Name of the column containing price data for labelling.
-        filter_col : str, default "Close"
-            Name of the column used for event filtering (e.g., CUSUM).
-        vol_col : Optional[str], default None
-            Optional pre-calculated volatility column name.
-        """
         self.price_col = price_col
         self.filter_col = filter_col
         self.vol_col = vol_col
@@ -62,9 +62,50 @@ class DualGatePipelineFactory:
         random_state: int = 42,
     ) -> tuple[AssetOrganiser, pd.DataFrame | None]:
         """
-        Executes the Two-Track pipeline: continuous transformations, discrete event
-        downsampling, alignment merge, Gate 1 memory validation, and purged Gate 2
-        importance evaluation.
+        Execute the Two-Track Dual-Gate pipeline end-to-end.
+
+        Runs continuous feature transformations, discrete CUSUM event
+        down-sampling, alignment merge, Gate 1 memory validation, and purged
+        Gate 2 importance evaluation, committing surviving stationary features
+        back to ``organiser``.
+
+        Parameters
+        ----------
+        organiser : AssetOrganiser
+            Panel organiser managing Track A labelling and event sampling.
+        evaluator : FeatureEvaluator
+            Dual-Gate evaluator managing Track B transforms and importance.
+        target_events_train : int or dict[str, int] or None, default None
+            Target training event budget forwarded to ``build_learning_pipeline``.
+        target_labels : list[str] or None, default None
+            Metadata columns joined from Track A back onto Track B.
+        span : int, default 50
+            EWMA volatility span for CUSUM calibration.
+        estimator : BaseEstimator or None, default None
+            Optional Gate 2 estimator (defaults to ``HistGradientBoostingClassifier``).
+        balance_classes : bool, default True
+            Apply balanced class weights during Gate 2 evaluation.
+        greater_is_better : bool, default False
+            Direction flag matching ``metric`` (must be ``False`` for ``log_loss``).
+        needs_proba : bool, default True
+            Whether ``metric`` consumes probabilities (must be ``True`` for ``log_loss``).
+        objective : str, default "budget"
+            CUSUM alpha calibration objective (``"budget"`` or ``"uniqueness"``).
+        t1_col : str or None, default None
+            Horizon column name used for purging.
+        alpha_min, alpha_max, alpha_step : float
+            Grid bounds and step size for CUSUM alpha search.
+        metric : Callable or None, default None
+            Gate 2 scoring callable (defaults to ``sklearn.metrics.log_loss``).
+        metric_kwargs : dict or None, default None
+            Extra keyword arguments forwarded to ``metric``.
+        random_state : int, default 42
+            Seed for Gate 2 estimator and permutation importance.
+
+        Returns
+        -------
+        tuple[AssetOrganiser, pd.DataFrame | None]
+            Updated ``organiser`` and Gate 2 ``importance_df``.
         """
         resolved_metric = log_loss if metric is None else metric
         if resolved_metric is log_loss:

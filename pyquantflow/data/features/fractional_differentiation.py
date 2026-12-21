@@ -1,3 +1,5 @@
+"""Fixed-Width Window Fractional Differentiation (FFD) and ADF stationarity screening."""
+
 import numpy as np
 import pandas as pd
 

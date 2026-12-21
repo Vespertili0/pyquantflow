@@ -1,3 +1,5 @@
+"""Model lifecycle orchestration, hold-out validation, and MLflow registration."""
+
 from __future__ import annotations
 
 import logging
@@ -35,7 +37,24 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class PipelineResult:
-    """Immutable result container emitted by :meth:`ClassifierEngine.run_pipeline`."""
+    """
+    Immutable result container emitted by
+    [`ClassifierEngine.run_pipeline`][pyquantflow.model.manager.ClassifierEngine.run_pipeline].
+
+    Attributes
+    ----------
+    best_estimator : Any
+        Estimator re-instantiated with ``best_params`` and fitted on the full
+        training set.
+    best_params : dict[str, Any]
+        Optimal hyperparameters selected by the Optuna study.
+    best_cv_score : float
+        Cross-validation objective score achieved by ``best_params``.
+    validation_metrics : dict[str, float]
+        Hold-out test-set evaluation metrics keyed by metric name.
+    study : optuna.Study
+        Completed Optuna study instance containing trial history.
+    """
 
     best_estimator: Any
     best_params: dict[str, Any]
@@ -47,7 +66,8 @@ class PipelineResult:
 class BaseModelEngine(ABC):
     """
     Abstract base class for model lifecycle management.
-    Enforces a structure for validation and registration.
+
+    Enforces a structure for validation and experiment-tracker registration.
     """
 
     @abstractmethod
@@ -76,10 +96,17 @@ class BaseModelEngine(ABC):
 class ClassifierEngine(BaseModelEngine):
     """
     Orchestrates the full ML pipeline:
-    1. Hyperparameter Optimisation (via :class:`HyperparameterOptimiser`)
-    2. Retraining best model on the full training set
-    3. Evaluation on hold-out test set
-    4. Optional MLflow registration
+
+    1. Hyperparameter optimisation via
+       [`HyperparameterOptimiser`][pyquantflow.model.training.HyperparameterOptimiser].
+    2. Retraining the best model on the full training set.
+    3. Evaluation on the hold-out test set.
+    4. Optional MLflow registration with ``skops`` serialisation.
+
+    Parameters
+    ----------
+    optimiser : HyperparameterOptimiser
+        Configured Optuna optimiser used during hyperparameter search.
     """
 
     def __init__(self, optimiser: HyperparameterOptimiser) -> None:
@@ -96,7 +123,41 @@ class ClassifierEngine(BaseModelEngine):
         needs_proba: bool = False,
         sample_weight: np.ndarray | pd.Series | None = None,
     ) -> dict[str, float]:
-        """Compute the metric score on hold-out data."""
+        """
+        Compute the metric score on hold-out data.
+
+        Parameters
+        ----------
+        model : Any
+            Fitted estimator supporting ``predict`` (and ``predict_proba`` when
+            ``needs_proba=True``).
+        X : QuantDataset or pd.DataFrame or np.ndarray
+            Hold-out features or typed dataset container.
+        y : pd.Series or pd.DataFrame or np.ndarray or None, default None
+            Hold-out target labels. Optional when ``X`` is a ``QuantDataset``
+            containing ``y``.
+        metric : Callable, default sklearn.metrics.f1_score
+            Scoring callable accepting ``(y_true, y_pred, ...)``.
+        metric_kwargs : dict[str, Any] or None, default None
+            Extra keyword arguments forwarded to ``metric``.
+        needs_proba : bool, default False
+            When ``True``, evaluate ``metric`` on predicted probabilities rather
+            than discrete class predictions.
+        sample_weight : np.ndarray or pd.Series or None, default None
+            Optional sample weights applied when ``metric`` accepts them.
+
+        Returns
+        -------
+        dict[str, float]
+            Single-entry mapping from resolved metric name to score.
+
+        Raises
+        ------
+        ValueError
+            If target ``y`` is missing.
+        TypeError
+            If ``needs_proba=True`` and ``model`` lacks ``predict_proba()``.
+        """
         metric_kwargs = metric_kwargs or {}
 
         if isinstance(X, QuantDataset):
@@ -191,7 +252,32 @@ class ClassifierEngine(BaseModelEngine):
         evaluator_config: dict[str, Any] | None = None,
         skops_trusted_types: list[str] | None = None,
     ) -> None:
-        """Register the model, parameters, and hold-out evaluation to MLflow if available."""
+        """
+        Register the model, parameters, and hold-out evaluation to MLflow if available.
+
+        Parameters
+        ----------
+        model : Any
+            Fitted estimator serialised via ``skops``.
+        params : dict[str, Any]
+            Model hyperparameters to log.
+        metrics : dict[str, float]
+            Validation metrics to log.
+        experiment_name : str or None, default None
+            Optional MLflow experiment name.
+        run_name : str or None, default None
+            Optional MLflow run name.
+        X : QuantDataset or pd.DataFrame or np.ndarray or None, default None
+            Optional hold-out features used for signature inference and evaluation.
+        y : pd.Series or pd.DataFrame or np.ndarray or None, default None
+            Optional hold-out target labels for evaluation.
+        tags : dict[str, str] or None, default None
+            Optional MLflow run tags.
+        evaluator_config : dict[str, Any] or None, default None
+            Configuration forwarded to ``mlflow.models.evaluate``.
+        skops_trusted_types : list[str] or None, default None
+            Additional fully qualified type names added to the ``skops`` allow-list.
+        """
         if evaluator_config is None:
             evaluator_config = {
                 "log_explainer": False,
@@ -317,11 +403,74 @@ class ClassifierEngine(BaseModelEngine):
         X_train: pd.DataFrame | np.ndarray | None = None,
     ) -> PipelineResult:
         """
-        Execute the full ML pipeline and return a :class:`PipelineResult`.
+        Execute the full ML pipeline and return a
+        [`PipelineResult`][pyquantflow.model.manager.PipelineResult].
 
-        Accepts either a :class:`~pyquantflow.core.TrainTestSplit` (as first
-        positional argument or ``split=...``) or legacy ``(X_train, y_train,
-        X_test, y_test, features, ...)`` inputs.
+        Accepts either a [`TrainTestSplit`][pyquantflow.core.dataset.TrainTestSplit]
+        (as first positional argument or ``split=...``) or legacy
+        ``(X_train, y_train, X_test, y_test, features, ...)`` inputs.
+
+        Parameters
+        ----------
+        split_or_X_train : TrainTestSplit or pd.DataFrame or np.ndarray or None, default None
+            Primary train/test split container or legacy training feature matrix.
+        y_train : pd.Series or pd.DataFrame or np.ndarray or None, default None
+            Training targets for legacy array/DataFrame inputs.
+        X_test : pd.DataFrame or np.ndarray or None, default None
+            Test features for legacy inputs.
+        y_test : pd.Series or pd.DataFrame or np.ndarray or None, default None
+            Test targets for legacy inputs.
+        features : Sequence[str] or None, default None
+            Ordered feature column names to use.
+        model_factory : Callable[[optuna.Trial], Any] or None, default None
+            Factory producing an unfitted estimator per Optuna trial.
+        cv : BaseCrossValidator or None, default None
+            Cross-validator passed to ``HyperparameterOptimiser.run()``.
+        weight_col : str or None, default None
+            Sample-weight column name for legacy DataFrame inputs.
+        t1_col : str or None, default None
+            Horizon column name for legacy DataFrame inputs.
+        t1_train : pd.Series or None, default None
+            Explicit training horizon timestamps.
+        t1_test : pd.Series or None, default None
+            Reserved parameter for callers supplying split-level horizons.
+        metric : Callable, default sklearn.metrics.f1_score
+            Metric optimised in CV and evaluated on the hold-out test set.
+        n_trials : int, default 50
+            Maximum Optuna trials to execute.
+        timeout : int or None, default None
+            Optional wall-clock timeout in seconds.
+        metric_kwargs : dict[str, Any] or None, default None
+            Extra keyword arguments forwarded to ``metric``.
+        experiment_name : str or None, default None
+            Optional MLflow experiment name.
+        run_name : str or None, default None
+            Optional MLflow run name.
+        tags : dict[str, str] or None, default None
+            Optional MLflow run tags.
+        balance_classes : bool, default False
+            When ``True``, multiply sample weights by balanced class weights.
+        needs_proba : bool, default False
+            When ``True``, score predicted probabilities instead of discrete labels.
+        skops_trusted_types : list[str] or None, default None
+            Additional ``skops`` trusted types for MLflow logging.
+        split : TrainTestSplit or None, default None
+            Keyword-only alias for passing a typed ``TrainTestSplit``.
+        X_train : pd.DataFrame or np.ndarray or None, default None
+            Keyword-only alias for passing legacy training features.
+
+        Returns
+        -------
+        PipelineResult
+            Immutable summary containing ``best_estimator``, ``best_params``,
+            ``best_cv_score``, ``validation_metrics``, and ``study``.
+
+        Raises
+        ------
+        ValueError
+            If inputs are ambiguous or required parameters are missing.
+        RuntimeError
+            If zero Optuna trials complete or ``model_factory`` returns ``None``.
         """
         supplied = [
             name

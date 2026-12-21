@@ -1,3 +1,5 @@
+"""Intrabar-aware Triple-Barrier labelling with conservative tie-breaking."""
+
 import numpy as np
 import pandas as pd
 

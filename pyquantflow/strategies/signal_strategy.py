@@ -1,3 +1,5 @@
+"""Causal event-to-bar signal projection and execution adapter for ``backtesting.py``."""
+
 from typing import Any
 
 import numpy as np
@@ -20,7 +22,8 @@ def project_signals_to_bars(
     sl_col: str | None = None,
     tolerance: pd.Timedelta | None = None,
 ) -> pd.DataFrame:
-    """Project sparse event-indexed ML signals causally onto continuous OHLCV bars.
+    """
+    Project sparse event-indexed ML signals causally onto continuous OHLCV bars.
 
     Each event at timestamp ``t_e`` is projected onto the earliest continuous bar
     ``t_b >= t_e`` (never backwards onto ``t_b < t_e``), preventing lookahead bias.
@@ -29,22 +32,42 @@ def project_signals_to_bars(
 
     Neither ``continuous_ohlcv`` nor ``event_signals`` is mutated.
 
-    Args:
-        continuous_ohlcv: Continuous OHLCV DataFrame indexed by timestamps.
-        event_signals: Sparse event DataFrame (e.g. from
-            ``PrimarySecondaryClassifier.transform()``) or Series of decisions.
-        label_schema: ``LabelSchema`` governing neutral and actionable values.
-        decision_col: Column name containing discrete trading decisions.
-        proba_col: Optional column name containing secondary meta-probabilities.
-        t1_col: Optional column name containing vertical-barrier timestamps.
-        tp_col: Optional column name containing per-event take-profit prices/fractions.
-        sl_col: Optional column name containing per-event stop-loss prices/fractions.
-        tolerance: Optional maximum forward delay ``t_b - t_e`` allowed when snapping
-            an off-grid event timestamp to the next continuous bar.
+    Parameters
+    ----------
+    continuous_ohlcv : pd.DataFrame
+        Continuous OHLCV DataFrame indexed by timestamps.
+    event_signals : pd.DataFrame or pd.Series
+        Sparse event DataFrame (e.g. from
+        ``PrimarySecondaryClassifier.transform()``) or Series of decisions.
+    label_schema : LabelSchema or str, default LabelSchema.BINARY
+        ``LabelSchema`` governing neutral and actionable values.
+    decision_col : str, default "final_decision"
+        Column name containing discrete trading decisions.
+    proba_col : str, default "secondary_proba"
+        Optional column name containing secondary meta-probabilities.
+    t1_col : str or None, default "t1"
+        Optional column name containing vertical-barrier timestamps.
+    tp_col : str or None, default None
+        Optional column name containing per-event take-profit prices/fractions.
+    sl_col : str or None, default None
+        Optional column name containing per-event stop-loss prices/fractions.
+    tolerance : pd.Timedelta or None, default None
+        Optional maximum forward delay ``t_b - t_e`` allowed when snapping an
+        off-grid event timestamp to the next continuous bar.
 
-    Returns:
-        A new UTC-indexed DataFrame containing all columns of ``continuous_ohlcv``
-        plus the causally projected signal columns.
+    Returns
+    -------
+    pd.DataFrame
+        A new UTC-indexed DataFrame containing all columns of
+        ``continuous_ohlcv`` plus the causally projected signal columns.
+
+    Raises
+    ------
+    TypeError
+        If ``continuous_ohlcv`` or ``event_signals`` lacks a datetime-compatible
+        index.
+    ValueError
+        If ``decision_col`` is absent from ``event_signals``.
     """
     schema = LabelSchema(label_schema)
     ohlcv = normalise_utc_index(continuous_ohlcv.copy()).sort_index()
@@ -161,13 +184,38 @@ def _decision_to_direction(decision: Any, schema: LabelSchema) -> int:
 
 
 class SignalStrategy(Strategy):
-    """Causal event-driven strategy adapter consuming projected ML signals.
+    """
+    Causal event-driven strategy adapter consuming projected ML signals.
 
     Consumes columns emitted by ``PrimarySecondaryClassifier.transform()`` after
     causal projection onto continuous OHLCV bars via ``project_signals_to_bars()``.
     Supports ``BINARY``, ``SIGNED_TERNARY``, and ``ORDINAL_TERNARY`` label schemas,
     optional ``secondary_proba`` gating/sizing, and optional Triple-Barrier TP/SL and
     vertical-barrier (``t1`` / ``max_holding_bars``) exits.
+
+    Attributes
+    ----------
+    label_schema : LabelSchema or str, default "binary"
+        Schema governing neutral and actionable trade directions.
+    decision_col : str, default "final_decision"
+        Column name holding discrete projected trade decisions.
+    proba_col : str, default "secondary_proba"
+        Column name holding optional secondary meta-probabilities.
+    t1_col : str, default "t1"
+        Column name holding optional vertical-barrier exit timestamps.
+    long_only : bool, default True
+        When ``True``, short signals close open longs without opening shorts.
+    min_proba : float, default 0.0
+        Minimum ``secondary_proba`` required to open a new position.
+    use_proba_sizing : bool, default False
+        When ``True``, size orders as a fraction of equity equal to clipped
+        ``secondary_proba``.
+    tp_pct : float or None, default None
+        Optional take-profit fraction relative to fill price.
+    sl_pct : float or None, default None
+        Optional stop-loss fraction relative to fill price.
+    max_holding_bars : int or None, default None
+        Optional maximum holding period in bars before forced exit.
     """
 
     label_schema: LabelSchema | str = LabelSchema.BINARY.value
@@ -182,6 +230,7 @@ class SignalStrategy(Strategy):
     max_holding_bars: int | None = None
 
     def init(self) -> None:
+        """Validate projected signal columns and cache execution arrays."""
         self._schema = LabelSchema(self.label_schema)
         df = self.data.df
         if self.decision_col not in df.columns:
@@ -275,6 +324,7 @@ class SignalStrategy(Strategy):
                     trade.sl = entry_price * (1.0 + sl_pct)
 
     def next(self) -> None:
+        """Enforce vertical barriers, anchor TP/SL levels, and act on bar signals."""
         bar_idx = len(self.data) - 1
         current_time = (
             self._bar_times.iloc[bar_idx]

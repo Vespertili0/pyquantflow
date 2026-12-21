@@ -1,3 +1,5 @@
+"""SQLite persistence manager for backtest metrics and execution metadata."""
+
 import datetime as dt
 import json
 import logging
@@ -70,7 +72,14 @@ def _deserialise_value(value: Any) -> Any:
 
 
 class BacktestDatabaseManager:
-    """SQLite persistence manager for backtest metrics and execution metadata."""
+    """
+    SQLite persistence manager for backtest metrics and execution metadata.
+
+    Parameters
+    ----------
+    db_path : str, default "backtest_results.db"
+        Filesystem path, SQLite URI, or ``":memory:"`` for the results database.
+    """
 
     _DEFAULT_BUSY_TIMEOUT_MS = 5000
 
@@ -173,18 +182,24 @@ class BacktestDatabaseManager:
         metadata: dict[str, Any] | None = None,
         commit: bool = True,
     ) -> None:
-        """Save a single backtest result and optional execution metadata to SQLite.
+        """
+        Save a single backtest result and optional execution metadata to SQLite.
 
-        Args:
-            ticker: The asset ticker symbol.
-            result_dict: Dictionary containing backtest metrics. Keys prefixed with
-                ``_`` (internal objects such as ``_trades``) are stripped.
-            batch_run_name: Unique identifier for the batch run.
-            metadata: Optional dictionary of execution parameters (e.g. ``cash``,
-                ``commission``, ``spread``, ``trade_on_close``).
-            commit: Whether to commit the SQLite transaction immediately. Pass
-                ``False`` when batching writes inside an explicit ``with self.conn:``
-                transaction block.
+        Parameters
+        ----------
+        ticker : str
+            Asset ticker symbol.
+        result_dict : dict[str, Any]
+            Dictionary containing backtest metrics. Keys prefixed with ``_``
+            (internal objects such as ``_trades``) are stripped.
+        batch_run_name : str
+            Unique identifier for the batch run.
+        metadata : dict[str, Any] or None, default None
+            Optional dictionary of execution parameters (e.g. ``cash``,
+            ``commission``, ``spread``, ``trade_on_close``).
+        commit : bool, default True
+            Whether to commit the SQLite transaction immediately. Pass ``False``
+            when batching writes inside an explicit ``with self.conn:`` block.
         """
         cursor = self.conn.cursor()
 
@@ -220,14 +235,19 @@ class BacktestDatabaseManager:
             self.conn.commit()
 
     def load_results(self, batch_run_name: str | None = None) -> list[dict[str, Any]]:
-        """Load persisted backtest results with typed metric and metadata deserialisation.
+        """
+        Load persisted backtest results with typed metric and metadata deserialisation.
 
-        Args:
-            batch_run_name: Optional batch run identifier to filter rows.
+        Parameters
+        ----------
+        batch_run_name : str or None, default None
+            Optional batch run identifier to filter rows.
 
-        Returns:
-            List of dictionaries with keys ``id``, ``ticker``, ``batch_run_name``,
-            ``metrics``, and ``metadata``.
+        Returns
+        -------
+        list[dict[str, Any]]
+            List of dictionaries with keys ``id``, ``ticker``,
+            ``batch_run_name``, ``metrics``, and ``metadata``.
         """
         cursor = self.conn.cursor()
         if batch_run_name is not None:

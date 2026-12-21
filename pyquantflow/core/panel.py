@@ -40,7 +40,24 @@ def _reject_numeric_timestamp_values(values: pd.Index | pd.Series) -> None:
 
 
 def normalise_utc_timestamp(value: object) -> pd.Timestamp:
-    """Convert a scalar timestamp-like value to a UTC-aware ``pd.Timestamp``."""
+    """
+    Convert a scalar timestamp-like value to a UTC-aware ``pd.Timestamp``.
+
+    Parameters
+    ----------
+    value : object
+        Timestamp-like scalar (``str``, ``datetime``, ``pd.Timestamp``, or NA).
+
+    Returns
+    -------
+    pd.Timestamp
+        UTC-normalised timestamp, or ``pd.NaT`` when ``value`` is missing.
+
+    Raises
+    ------
+    TypeError
+        If ``value`` is a numeric or boolean scalar.
+    """
     if pd.isna(value):
         return pd.NaT  # type: ignore[return-value]
     if isinstance(value, (bool, np.bool_, int, np.integer, float, np.floating)):
@@ -57,6 +74,22 @@ def normalise_utc_timestamps(values: pd.Series | pd.Index) -> pd.Series:
     """
     Normalise a Series or Index of timestamps to ``datetime64[ns, UTC]``,
     preserving ``NaT`` entries and index alignment.
+
+    Parameters
+    ----------
+    values : pd.Series or pd.Index
+        Input sequence of datetime-like values.
+
+    Returns
+    -------
+    pd.Series
+        UTC-normalised timestamp series aligned to ``values.index``.
+
+    Raises
+    ------
+    TypeError
+        If ``values`` is not a ``pd.Series``/``pd.Index`` or contains numeric
+        or boolean elements.
     """
     if isinstance(values, pd.Series):
         idx = values.index
@@ -147,6 +180,25 @@ def normalise_utc_index(
     Handles tz-naive DatetimeIndex, tz-aware DatetimeIndex (e.g.
     ``Australia/Sydney``, ``America/New_York``), mixed-offset DST object
     arrays (strings or Timestamp objects), and MultiIndex panels.
+
+    Parameters
+    ----------
+    obj : pd.Index or pd.DataFrame or pd.Series
+        Object whose index (or datetime MultiIndex level) is normalised to UTC.
+    datetime_level : str or int, default "datetime"
+        Name or position of the datetime level when ``obj`` has a ``MultiIndex``.
+
+    Returns
+    -------
+    pd.Index or pd.DataFrame or pd.Series
+        Copy/index of the same container type with UTC-normalised timestamps.
+
+    Raises
+    ------
+    TypeError
+        If ``obj`` is not a pandas Index, Series, or DataFrame.
+    ValueError
+        If ``datetime_level`` is missing from a ``MultiIndex``.
     """
     if isinstance(obj, pd.MultiIndex):
         dt_pos = _resolve_level_position(obj, datetime_level, "datetime")
@@ -182,6 +234,34 @@ def apply_by_ticker(
 
     Exceptions raised by ``func`` propagate immediately; this primitive never
     catches failures to fall back to 1D concatenation across tickers.
+
+    Parameters
+    ----------
+    data : pd.DataFrame or pd.Series
+        MultiIndex panel or single-asset datetime-indexed object.
+    func : Callable
+        Callback receiving a single-asset slice and returning a pandas
+        ``DataFrame`` or ``Series``.
+    ticker_level : str or int, default "ticker"
+        Name or position of the ticker level in a ``MultiIndex``.
+    datetime_level : str or int, default "datetime"
+        Name or position of the datetime level in a ``MultiIndex``.
+    sort_chronologically : bool, default True
+        Sort each ticker slice and the concatenated output chronologically.
+    allow_duplicates : bool, default False
+        When ``False``, raise ``ValueError`` on duplicate index entries.
+
+    Returns
+    -------
+    pd.DataFrame or pd.Series
+        Reassembled output preserving original ``MultiIndex`` level names.
+
+    Raises
+    ------
+    TypeError
+        If ``data`` or callback return value is not a ``DataFrame`` or ``Series``.
+    ValueError
+        If required levels are missing/identical or duplicate timestamps exist.
     """
     if not isinstance(data, (pd.DataFrame, pd.Series)):
         raise TypeError(
@@ -266,6 +346,30 @@ def align_t1_to_X(
 
     Fails fast with ``ValueError`` on non-unique or ambiguous indices rather
     than falling back to positional ``iloc[:len(X)]`` slicing.
+
+    Parameters
+    ----------
+    X : pd.DataFrame or pd.Series
+        Feature matrix or series defining the target alignment index.
+    t1 : pd.Series or str or None
+        Series of horizon timestamps, column name inside ``X``, or ``None``
+        (which emits an all-``NaT`` UTC series).
+    datetime_level : str or int, default "datetime"
+        Datetime level name or position when aligning ``MultiIndex`` objects.
+
+    Returns
+    -------
+    pd.Series
+        UTC ``datetime64[ns, UTC]`` series named ``"t1"`` aligned to ``X.index``.
+
+    Raises
+    ------
+    TypeError
+        If ``X`` or ``t1`` has an unsupported type.
+    KeyError
+        If ``t1`` is a column name missing from ``X``.
+    ValueError
+        If indices are non-unique or incompatible for unambiguous alignment.
     """
     if not isinstance(X, (pd.DataFrame, pd.Series)):
         raise TypeError(
@@ -411,6 +515,7 @@ def slice_purged_train(
     ``cutoff_date``.
 
     Rules:
+
     - Training entries must satisfy ``dt < cutoff_date``.
     - Test entries satisfy ``dt >= cutoff_date``.
     - When horizon timestamps are active (via ``t1`` or ``t1_col``), training
@@ -419,6 +524,38 @@ def slice_purged_train(
     - Raises ``ValueError`` if the required ``"datetime"`` index level is
       missing or if the purged training split is empty (never falls back to
       returning ``(df, df)``).
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Input DataFrame indexed by ``DatetimeIndex`` or a ``MultiIndex``
+        containing ``datetime_level``.
+    cutoff_date : str or pd.Timestamp
+        Chronological split boundary normalised to UTC.
+    t1_col : str or None, default "t1"
+        Horizon column name used for purging when ``t1`` is not passed explicitly.
+        Set to ``None`` to disable horizon purging.
+    t1 : pd.Series or None, default None
+        Optional explicit horizon series aligned via ``align_t1_to_X``.
+    datetime_level : str or int, default "datetime"
+        Datetime level name or position for ``MultiIndex`` inputs.
+    na_t1_policy : {"drop", "raise", "keep"}, default "drop"
+        Policy governing training rows whose ``t1`` timestamp is ``NaT``.
+
+    Returns
+    -------
+    tuple[pd.DataFrame, pd.DataFrame]
+        Pair ``(train_df, test_df)`` with horizon leakage purged from ``train_df``.
+
+    Raises
+    ------
+    TypeError
+        If ``df`` is not a ``pd.DataFrame``.
+    KeyError
+        If ``t1_col`` is specified but absent from ``df``.
+    ValueError
+        If ``na_t1_policy`` is invalid, ``datetime_level`` is missing, or the
+        purged training partition is empty.
     """
     if not isinstance(df, pd.DataFrame):
         raise TypeError(
