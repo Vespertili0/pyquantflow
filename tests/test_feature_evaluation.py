@@ -1749,6 +1749,7 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
             clusterer=fc,
             cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
             target_col="target",
+            weight_col=None,
             t1_col="t1",
         )
         # Mixed numeric + non-numeric raw_features
