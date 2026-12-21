@@ -1,6 +1,6 @@
 [project]
 name = "pyquantflow"
-version = "0.4.4"
+version = "0.5.0"
 description = "A robust stock analysis and backtesting framework."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -19,10 +19,22 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-orchestrator = ["prefect"]
+orchestrator = [
+    "prefect",
+    "dagshub",
+]
+dashboard = [
+    "streamlit",
+    "altair",
+]
+docs = [
+    "mkdocs-material>=9.5",
+    "mkdocstrings[python]>=0.25",
+]
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.100.0",
     "pytest>=9.1.0",
     "pytest-cov>=6.0.0",
     "ruff>=0.15.20",

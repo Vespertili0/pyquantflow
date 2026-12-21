@@ -1,7 +1,11 @@
+"""Abstract and concrete label factory implementations for FinML pipelines."""
+
 from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
+
+from pyquantflow.core.defaults import DEFAULT_VOLATILITY_SPAN
 
 from .sample_weights import get_sample_weights
 from .trend_scanning import trend_scanning
@@ -10,8 +14,8 @@ from .triple_barrier import apply_triple_barrier
 
 class BaseLabelFactory(ABC):
     """
-    Abstract Base Class defining the contract for all labelling and
-    sample weighting factories.
+    Abstract base class defining the contract for all labelling and
+    sample-weighting factories.
     """
 
     @abstractmethod
@@ -19,35 +23,41 @@ class BaseLabelFactory(ABC):
         self, ticker_df: pd.DataFrame, price_col: str = "Close"
     ) -> pd.DataFrame:
         """
-        Generates labels and resolution timestamps (t1) from a ticker's DataFrame.
+        Generate labels and resolution timestamps (``t1``) from a ticker's DataFrame.
 
         Parameters
         ----------
         ticker_df : pd.DataFrame
-            DataFrame containing the price data and any pre-computed features.
-            The index must be a DatetimeIndex.
-        price_col : str, default='close'
-            The column name representing the price series.
+            DataFrame containing price data and any pre-computed features.
+            The index must be a ``DatetimeIndex``.
+        price_col : str, default "Close"
+            Column name representing the price series.
 
         Returns
         -------
         pd.DataFrame
-            DataFrame containing at least:
-            - 'label': The categorical or continuous label.
-            - 't1': The timestamp when the label was resolved.
+            DataFrame containing at least ``"label"`` and ``"t1"``.
         """
 
     @abstractmethod
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
         """
-        Calculates sample uniqueness or concurrency-adjusted weights.
+        Calculate sample uniqueness or concurrency-adjusted weights.
 
         Parameters
         ----------
         t1 : pd.Series
-            Resolution timestamps (index must be DatetimeIndex).
-        returns : pd.Series
+            Resolution timestamps (index must be ``DatetimeIndex``).
+        returns : pd.Series or None, default None
             Returns corresponding to the entry timestamps.
+        bar_index : pd.Index or None, default None
+            Underlying continuous price bar index for discrete half-open
+            ``(t0, t1]`` concurrency calculation.
 
         Returns
         -------
@@ -58,7 +68,18 @@ class BaseLabelFactory(ABC):
 
 class TripleBarrierLabelFactory(BaseLabelFactory):
     """
-    Concrete factory implementing the Triple Barrier labelling method.
+    Concrete factory implementing the geometric Triple-Barrier labelling method.
+
+    Parameters
+    ----------
+    pt_mult : float, default 1.0
+        Multiplier for the take-profit barrier.
+    sl_mult : float, default 1.0
+        Multiplier for the stop-loss barrier.
+    horizon : int, default 10
+        Maximum number of bars to hold before timeout (vertical barrier).
+    vol_span : int, default DEFAULT_VOLATILITY_SPAN
+        EWMA span used to calculate dynamic return volatility.
     """
 
     def __init__(
@@ -66,18 +87,8 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
         pt_mult: float = 1.0,
         sl_mult: float = 1.0,
         horizon: int = 10,
-        vol_span: int = 100,
+        vol_span: int = DEFAULT_VOLATILITY_SPAN,
     ):
-        """
-        Initialises the TripleBarrierLabelFactory.
-
-        Args:
-            pt_mult (float): Multiplier for the take-profit barrier.
-            sl_mult (float): Multiplier for the stop-loss barrier.
-            horizon (int): The maximum number of bars to hold before timeout (vertical barrier).
-            vol_span (int): The EWMA span used to calculate dynamic volatility if `sl_col`
-                            is not pre-computed in the DataFrame.
-        """
         self.pt_mult = pt_mult
         self.sl_mult = sl_mult
         self.horizon = horizon
@@ -86,24 +97,88 @@ class TripleBarrierLabelFactory(BaseLabelFactory):
     def generate_labels(
         self, ticker_df: pd.DataFrame, price_col: str = "Close"
     ) -> pd.DataFrame:
-        prices = ticker_df[price_col]
+        """
+        Compute geometric Triple-Barrier labels for a single ticker DataFrame.
 
-        # Determine Stop-Loss dynamically based on volatility
+        Parameters
+        ----------
+        ticker_df : pd.DataFrame
+            Single-asset OHLCV DataFrame (uses ``High``/``Low`` when present
+            for intrabar barrier evaluation).
+        price_col : str, default "Close"
+            Price column used as the entry and volatility anchor.
+
+        Returns
+        -------
+        pd.DataFrame
+            DataFrame with columns ``['label', 't1', 'tbl_return']``.
+        """
+        prices = ticker_df[price_col]
         vol = prices.pct_change().ewm(span=self.vol_span).std()
-        sl_col = prices - prices * vol * self.sl_mult
+        # Geometric (log-normal) barriers ensure SL remains strictly positive
+        # even under extreme volatility where sl_mult * vol >= 1.0.
+        sl_col = prices * np.exp(-vol * self.sl_mult)
+        tp_col = prices * np.exp(vol * self.pt_mult)
+
+        high_col = None
+        low_col = None
+        for col in ["High", "high"]:
+            if col in ticker_df.columns:
+                high_col = ticker_df[col]
+                break
+        for col in ["Low", "low"]:
+            if col in ticker_df.columns:
+                low_col = ticker_df[col]
+                break
 
         labels_df = apply_triple_barrier(
-            prices=prices, sl_col=sl_col, tp_mult=self.pt_mult, horizon=self.horizon
+            prices=prices,
+            sl_col=sl_col,
+            tp_mult=self.pt_mult,
+            horizon=self.horizon,
+            tp_col=tp_col,
+            high_col=high_col,
+            low_col=low_col,
         )
         return labels_df
 
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
-        return get_sample_weights(t1=t1, returns=returns)
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
+        """
+        Calculate half-open ``(t0, t1]`` sample uniqueness weights.
+
+        Parameters
+        ----------
+        t1 : pd.Series
+            Resolution timestamps indexed by event entry timestamp ``t0``.
+        returns : pd.Series or None, default None
+            Optional returns series used for return-magnitude weighting.
+        bar_index : pd.Index or None, default None
+            Optional continuous price bar index.
+
+        Returns
+        -------
+        pd.Series
+            UTC-indexed sample weights.
+        """
+        return get_sample_weights(t1=t1, returns=returns, bar_index=bar_index)
 
 
 class TrendScanningLabelFactory(BaseLabelFactory):
     """
     Concrete factory implementing the Trend Scanning labelling method.
+
+    Parameters
+    ----------
+    windows : list[int] or int or None, default None
+        Look-forward window sizes to scan (defaults to ``[5, 10, 20, 40, 80, 120]``).
+    bins : list[float] or np.ndarray or None, default None
+        Bin boundaries passed to ``np.digitize`` to categorise ``t_value`` into
+        discrete labels (defaults to ``[-10.0, 12.0]``).
     """
 
     def __init__(
@@ -111,13 +186,6 @@ class TrendScanningLabelFactory(BaseLabelFactory):
         windows: list[int] | int | None = None,
         bins: list[float] | np.ndarray | None = None,
     ):
-        """
-        Initialises the TrendScanningLabelFactory.
-
-        Args:
-            windows (list | int | None): Look-forward window sizes to scan.
-            bins (list | np.ndarray | None): Bin boundaries for np.digitize to categorise trends.
-        """
         if windows is None:
             windows = [5, 10, 20, 40, 80, 120]
         if bins is None:
@@ -125,12 +193,27 @@ class TrendScanningLabelFactory(BaseLabelFactory):
         if isinstance(windows, int):
             self.windows = [windows]
         else:
-            self.windows = windows
-        self.bins = bins
+            self.windows = list(windows)
+        self.bins = list(bins) if isinstance(bins, list) else bins
 
     def generate_labels(
         self, ticker_df: pd.DataFrame, price_col: str = "Close"
     ) -> pd.DataFrame:
+        """
+        Compute digitised Trend Scanning labels and horizons for a ticker.
+
+        Parameters
+        ----------
+        ticker_df : pd.DataFrame
+            Single-asset DataFrame containing ``price_col``.
+        price_col : str, default "Close"
+            Price column scanned across look-forward OLS windows.
+
+        Returns
+        -------
+        pd.DataFrame
+            DataFrame containing ``'t_value'``, ``'t1'``, and digitised ``'label'``.
+        """
         prices = ticker_df[price_col]
 
         labels_df = trend_scanning(series=prices, windows=self.windows)
@@ -147,5 +230,27 @@ class TrendScanningLabelFactory(BaseLabelFactory):
 
         return labels_df
 
-    def generate_weights(self, t1: pd.Series, returns: pd.Series) -> pd.Series:
-        return get_sample_weights(t1=t1, returns=returns)
+    def generate_weights(
+        self,
+        t1: pd.Series,
+        returns: pd.Series | None = None,
+        bar_index: pd.Index | None = None,
+    ) -> pd.Series:
+        """
+        Calculate half-open ``(t0, t1]`` sample uniqueness weights.
+
+        Parameters
+        ----------
+        t1 : pd.Series
+            Resolution timestamps indexed by event entry timestamp ``t0``.
+        returns : pd.Series or None, default None
+            Optional returns series used for return-magnitude weighting.
+        bar_index : pd.Index or None, default None
+            Optional continuous price bar index.
+
+        Returns
+        -------
+        pd.Series
+            UTC-indexed sample weights.
+        """
+        return get_sample_weights(t1=t1, returns=returns, bar_index=bar_index)
