@@ -1230,14 +1230,6 @@ class AssetOrganiser:
             self.prepare_multi_asset_frame()
         if not self._bar_indices:
             self._snapshot_continuous_panel(self.multi_asset)
-        if (
-            objective == "uniqueness"
-            and t1_col is not None
-            and t1_col != "t1"
-            and self.multi_asset is not None
-            and t1_col in self.multi_asset.columns
-        ):
-            self._split_train_test(t1_col=t1_col)
         self.multi_asset = self._events.filter_to_events(self.multi_asset, events)
         self._is_downsampled = True
         self._split_train_test()
