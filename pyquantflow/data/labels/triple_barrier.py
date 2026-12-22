@@ -128,10 +128,12 @@ def apply_triple_barrier(
     tp_mask = forward_highs >= tp_arr[:, None]
     sl_mask[:, 0] = False
     tp_mask[:, 0] = False
-    # Zero-width or inverted barriers (e.g. halted/flat bars with 0.0 volatility)
-    # must not trigger spurious bar +1 hits; let them fall through to timeout.
-    sl_mask[sl_arr >= prices_arr, :] = False
-    tp_mask[tp_arr <= prices_arr, :] = False
+    # Zero-width, inverted, or incomplete barriers/entry prices (NaN price, SL, or TP)
+    # must not trigger spurious hits; invalid entries remain NaN/NaT while valid
+    # zero-width/inverted barriers fall through to timeout.
+    invalid_entry = np.isnan(prices_arr) | np.isnan(sl_arr) | np.isnan(tp_arr)
+    sl_mask[invalid_entry | (sl_arr >= prices_arr), :] = False
+    tp_mask[invalid_entry | (tp_arr <= prices_arr), :] = False
 
     # np.argmax returns the first True index (returns 0 if all are False)
     sl_hit_idx = np.argmax(sl_mask, axis=1)
@@ -160,9 +162,7 @@ def apply_triple_barrier(
     t1_offsets[tp_wins] = tp_first_touch[tp_wins]
 
     # Condition C: Timeout (Vertical Barrier)
-    full_window = (
-        (np.arange(n) + horizon < n) & (~np.isnan(sl_arr)) & (~np.isnan(tp_arr))
-    )
+    full_window = (np.arange(n) + horizon < n) & (~invalid_entry)
     timeout_mask = (~sl_hit_occurred) & (~tp_hit_occurred) & full_window
     labels[timeout_mask] = 1
     t1_offsets[timeout_mask] = horizon
@@ -186,8 +186,8 @@ def apply_triple_barrier(
     valid_labels = labels[valid_t1]
     is_sl = valid_labels == 0.0
     is_tp = valid_labels == 2.0
-    exit_prices[is_sl] = np.minimum(exit_prices[is_sl], sl_arr[valid_t1][is_sl])
-    exit_prices[is_tp] = np.maximum(exit_prices[is_tp], tp_arr[valid_t1][is_tp])
+    exit_prices[is_sl] = np.fmin(exit_prices[is_sl], sl_arr[valid_t1][is_sl])
+    exit_prices[is_tp] = np.fmax(exit_prices[is_tp], tp_arr[valid_t1][is_tp])
     tbl_return[valid_t1] = (exit_prices / prices_arr[valid_t1]) - 1.0
 
     return pd.DataFrame(

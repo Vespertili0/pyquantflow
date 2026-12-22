@@ -217,6 +217,7 @@ class ImportanceEvaluator:
         random_state: int | None = None,
         target_col: str | None = None,
         t1_col: str | None = None,
+        weight_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         """
         Runs the Macro-Regime Loop with purged CV and per-fold causal clustering.
@@ -233,12 +234,15 @@ class ImportanceEvaluator:
             df, _ = slice_purged_train(df, cutoff_date, t1_col=active_t1_col)
 
         active_target_col = self.target_col if target_col is None else target_col
+        active_weight_col = self.weight_col if weight_col is None else weight_col
         if active_target_col is None or active_target_col not in df.columns:
             raise KeyError(
                 f"Target column {active_target_col!r} not found in DataFrame."
             )
-        if self.weight_col is not None and self.weight_col not in df.columns:
-            raise KeyError(f"Weight column {self.weight_col!r} not found in DataFrame.")
+        if active_weight_col is not None and active_weight_col not in df.columns:
+            raise KeyError(
+                f"Weight column {active_weight_col!r} not found in DataFrame."
+            )
         if active_t1_col is not None and active_t1_col not in df.columns:
             raise KeyError(f"Horizon column {active_t1_col!r} not found in DataFrame.")
 
@@ -354,16 +358,16 @@ class ImportanceEvaluator:
 
                 fit_params: dict[str, Any] = {}
                 val_sample_weight = (
-                    df_regime[self.weight_col]
+                    df_regime[active_weight_col]
                     .iloc[val_idx]
                     .to_numpy(dtype=float, copy=True)
-                    if self.weight_col is not None
+                    if active_weight_col is not None
                     else None
                 )
 
-                if self.weight_col is not None:
+                if active_weight_col is not None:
                     train_sw: np.ndarray | None = (
-                        df_regime[self.weight_col]
+                        df_regime[active_weight_col]
                         .iloc[train_idx]
                         .to_numpy(dtype=float, copy=True)
                     )

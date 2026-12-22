@@ -636,3 +636,334 @@ def test_signal_strategy_next_open_with_spread_anchors_tp_to_adjusted_entry_pric
     # Bar 6 High=105.5 exceeds unadjusted 105.0 but stays below spread-adjusted 106.05
     assert trade["ExitBar"] == 7
     assert trade["ExitPrice"] == pytest.approx(expected_entry * 1.05)
+
+
+def test_signal_strategy_trade_on_close_with_spread_ge_tp_pct_anchors_to_adjusted_price():
+    """trade_on_close=True with spread >= tp_pct must anchor TP/SL to broker spread-adjusted fill price."""
+    dates = pd.date_range("2023-01-01", periods=8, freq="D", tz="UTC")
+    # Long case: entry = 100 * 1.01 = 101.0; TP = 101.0 * 1.005 = 101.505; SL = 101.0 * 0.99 = 99.99
+    ohlcv_long = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 101.0, 101.0, 101.0],
+            "High": [100.5, 100.5, 100.5, 100.5, 100.5, 102.0, 101.2, 101.2],
+            "Low": [99.5, 99.5, 99.5, 99.5, 99.5, 100.2, 100.5, 100.5],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 101.5, 101.0, 101.0],
+            "Volume": np.full(8, 1000.0),
+        },
+        index=dates,
+    )
+    events_long = pd.DataFrame(
+        {"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]])
+    )
+    proj_long = project_signals_to_bars(
+        ohlcv_long, events_long, label_schema=LabelSchema.BINARY
+    )
+    bt_long = Backtest(
+        proj_long,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        spread=0.01,
+        trade_on_close=True,
+        finalize_trades=True,
+    )
+    stats_long = bt_long.run(label_schema=LabelSchema.BINARY, tp_pct=0.005, sl_pct=0.01)
+    assert len(stats_long._trades) == 1
+    tr_long = stats_long._trades.iloc[0]
+    assert tr_long["EntryPrice"] == pytest.approx(100.0 * 1.01)
+    assert tr_long["TP"] == pytest.approx(101.0 * 1.005)
+    assert tr_long["SL"] == pytest.approx(101.0 * 0.99)
+
+    # Short case: entry = 100 * 0.99 = 99.0; TP = 99.0 * 0.995 = 98.505; SL = 99.0 * 1.01 = 99.99
+    ohlcv_short = pd.DataFrame(
+        {
+            "Open": [100.0, 100.0, 100.0, 100.0, 100.0, 99.0, 99.0, 99.0],
+            "High": [100.5, 100.5, 100.5, 100.5, 100.5, 99.8, 99.5, 99.5],
+            "Low": [99.5, 99.5, 99.5, 99.5, 99.5, 98.0, 98.8, 98.8],
+            "Close": [100.0, 100.0, 100.0, 100.0, 100.0, 98.5, 99.0, 99.0],
+            "Volume": np.full(8, 1000.0),
+        },
+        index=dates,
+    )
+    events_short = pd.DataFrame(
+        {"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]])
+    )
+    proj_short = project_signals_to_bars(
+        ohlcv_short, events_short, label_schema=LabelSchema.SIGNED_TERNARY
+    )
+    bt_short = Backtest(
+        proj_short,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        spread=0.01,
+        trade_on_close=True,
+        finalize_trades=True,
+    )
+    stats_short = bt_short.run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.005,
+        sl_pct=0.01,
+    )
+    assert len(stats_short._trades) == 1
+    tr_short = stats_short._trades.iloc[0]
+    assert tr_short["EntryPrice"] == pytest.approx(100.0 * 0.99)
+    assert tr_short["TP"] == pytest.approx(99.0 * 0.995)
+    assert tr_short["SL"] == pytest.approx(99.0 * 1.01)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"tp_pct": 0.0},
+        {"tp_pct": -0.05},
+        {"sl_pct": 0.0},
+        {"sl_pct": -0.05},
+        {"tp_pct": float("nan")},
+        {"sl_pct": float("inf")},
+        {"tp_pct": True},
+        {"sl_pct": True},
+        {"sl_pct": 1.0, "long_only": True},
+        {"tp_pct": 1.0, "long_only": False},
+    ],
+)
+def test_signal_strategy_rejects_invalid_tp_sl_pct(kwargs):
+    """Invalid tp_pct/sl_pct parameters must fail fast with ValueError in init()."""
+    ohlcv = _make_trending_ohlcv(10)
+    events = pd.DataFrame(
+        {"final_decision": [1]}, index=pd.DatetimeIndex([ohlcv.index[3]])
+    )
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+    bt = Backtest(projected, SignalStrategy, cash=10_000.0, finalize_trades=True)
+    with pytest.raises(ValueError):
+        bt.run(label_schema=LabelSchema.BINARY, **kwargs)
+
+
+def test_signal_strategy_allows_tp_pct_ge_1_when_long_only():
+    """tp_pct >= 1.0 is valid when long_only=True because long TP stays strictly positive."""
+    ohlcv = _make_trending_ohlcv(12)
+    events = pd.DataFrame(
+        {"final_decision": [1]}, index=pd.DatetimeIndex([ohlcv.index[3]])
+    )
+    projected = project_signals_to_bars(ohlcv, events, label_schema=LabelSchema.BINARY)
+    bt = Backtest(projected, SignalStrategy, cash=10_000.0, finalize_trades=True)
+    stats = bt.run(label_schema=LabelSchema.BINARY, long_only=True, tp_pct=1.5)
+    assert len(stats._trades) == 1
+
+
+def test_signal_strategy_next_open_fill_bar_intrabar_sl_and_tp_breaches():
+    """Under trade_on_close=False, intrabar SL/TP breaches on fill bar t+1 close immediately."""
+    dates = pd.date_range("2023-01-01", periods=10, freq="D", tz="UTC")
+
+    # 1. Long SL breached on fill bar 5 (Low=90 <= SL=95), then price rallies to 120
+    ohlcv_sl = pd.DataFrame(
+        {
+            "Open": [100.0] * 6 + [102.0, 110.0, 120.0, 120.0],
+            "High": [101.0] * 5 + [103.0, 112.0, 122.0, 122.0, 122.0],
+            "Low": [99.0] * 5 + [90.0, 101.0, 109.0, 119.0, 119.0],
+            "Close": [100.0] * 5 + [102.0, 110.0, 120.0, 120.0, 120.0],
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    proj_sl = project_signals_to_bars(
+        ohlcv_sl,
+        pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]])),
+        label_schema=LabelSchema.BINARY,
+    )
+    stats_sl = Backtest(
+        proj_sl,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(label_schema=LabelSchema.BINARY, tp_pct=0.10, sl_pct=0.05)
+    assert len(stats_sl._trades) == 1
+    assert stats_sl._trades.iloc[0]["EntryBar"] == 5
+    assert stats_sl._trades.iloc[0]["ExitBar"] == 6
+
+    # 2. Long TP breached on fill bar 5 (High=106 >= TP=105), then price collapses
+    ohlcv_tp = pd.DataFrame(
+        {
+            "Open": [100.0] * 6 + [100.0, 80.0, 70.0, 70.0],
+            "High": [101.0] * 5 + [106.0, 101.0, 82.0, 72.0, 72.0],
+            "Low": [99.0] * 5 + [99.0, 79.0, 69.0, 69.0, 69.0],
+            "Close": [100.0] * 5 + [100.0, 80.0, 70.0, 70.0, 70.0],
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    proj_tp = project_signals_to_bars(
+        ohlcv_tp,
+        pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]])),
+        label_schema=LabelSchema.BINARY,
+    )
+    stats_tp = Backtest(
+        proj_tp,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.10)
+    assert len(stats_tp._trades) == 1
+    assert stats_tp._trades.iloc[0]["EntryBar"] == 5
+    assert stats_tp._trades.iloc[0]["ExitBar"] == 6
+
+    # 3. Short SL breached on fill bar 5 (High=106 >= SL=105)
+    ohlcv_short_sl = pd.DataFrame(
+        {
+            "Open": [100.0] * 6 + [99.0, 90.0, 85.0, 85.0],
+            "High": [101.0] * 5 + [106.0, 100.0, 91.0, 86.0, 86.0],
+            "Low": [99.0] * 5 + [98.0, 89.0, 84.0, 84.0, 84.0],
+            "Close": [100.0] * 5 + [99.0, 90.0, 85.0, 85.0, 85.0],
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    proj_short_sl = project_signals_to_bars(
+        ohlcv_short_sl,
+        pd.DataFrame({"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]])),
+        label_schema=LabelSchema.SIGNED_TERNARY,
+    )
+    stats_short_sl = Backtest(
+        proj_short_sl,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.10,
+        sl_pct=0.05,
+    )
+    assert len(stats_short_sl._trades) == 1
+    assert stats_short_sl._trades.iloc[0]["EntryBar"] == 5
+    assert stats_short_sl._trades.iloc[0]["ExitBar"] == 6
+
+    # 4. Short simultaneous SL+TP breach on fill bar 5 closes immediately on bar 6
+    ohlcv_both = pd.DataFrame(
+        {
+            "Open": [100.0] * 6 + [100.0, 100.0, 100.0, 100.0],
+            "High": [101.0] * 5 + [108.0, 101.0, 101.0, 101.0, 101.0],
+            "Low": [99.0] * 5 + [92.0, 99.0, 99.0, 99.0, 99.0],
+            "Close": [100.0] * 10,
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    proj_both = project_signals_to_bars(
+        ohlcv_both,
+        pd.DataFrame({"final_decision": [-1]}, index=pd.DatetimeIndex([dates[4]])),
+        label_schema=LabelSchema.SIGNED_TERNARY,
+    )
+    stats_both = Backtest(
+        proj_both,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(
+        label_schema=LabelSchema.SIGNED_TERNARY,
+        long_only=False,
+        tp_pct=0.05,
+        sl_pct=0.05,
+    )
+    assert len(stats_both._trades) == 1
+    assert stats_both._trades.iloc[0]["EntryBar"] == 5
+    assert stats_both._trades.iloc[0]["ExitBar"] == 6
+
+
+def test_signal_strategy_anchors_tp_sl_before_vertical_barrier_exit():
+    """_anchor_open_trades_tp_sl must run before max_holding_bars=1 / t1<=bar_{t+1} exits."""
+    dates = pd.date_range("2023-01-01", periods=10, freq="D", tz="UTC")
+    # Quiet fill bar (no breach)
+    ohlcv_quiet = pd.DataFrame(
+        {
+            "Open": [100.0] * 10,
+            "High": [101.0] * 10,
+            "Low": [99.0] * 10,
+            "Close": [100.0] * 10,
+            "Volume": np.full(10, 1000.0),
+        },
+        index=dates,
+    )
+    # 1. max_holding_bars=1 without breach -> TP/SL populated on closed trade
+    proj_mh = project_signals_to_bars(
+        ohlcv_quiet,
+        pd.DataFrame({"final_decision": [1]}, index=pd.DatetimeIndex([dates[4]])),
+        label_schema=LabelSchema.BINARY,
+    )
+    stats_mh = Backtest(
+        proj_mh,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(
+        label_schema=LabelSchema.BINARY,
+        tp_pct=0.05,
+        sl_pct=0.05,
+        max_holding_bars=1,
+    )
+    assert len(stats_mh._trades) == 1
+    tr_mh = stats_mh._trades.iloc[0]
+    assert tr_mh["EntryBar"] == 5
+    assert tr_mh["ExitBar"] == 6
+    assert tr_mh["TP"] == pytest.approx(105.0)
+    assert tr_mh["SL"] == pytest.approx(95.0)
+
+    # 2. t1 == dates[5] without breach -> TP/SL populated on closed trade
+    proj_t1 = project_signals_to_bars(
+        ohlcv_quiet,
+        pd.DataFrame(
+            {"final_decision": [1], "t1": [dates[5]]},
+            index=pd.DatetimeIndex([dates[4]]),
+        ),
+        label_schema=LabelSchema.BINARY,
+        t1_col="t1",
+    )
+    stats_t1 = Backtest(
+        proj_t1,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.05)
+    assert len(stats_t1._trades) == 1
+    tr_t1 = stats_t1._trades.iloc[0]
+    assert tr_t1["EntryBar"] == 5
+    assert tr_t1["ExitBar"] == 6
+    assert tr_t1["TP"] == pytest.approx(105.0)
+    assert tr_t1["SL"] == pytest.approx(95.0)
+
+    # 3. t1 == dates[5] WITH fill-bar breach -> closes cleanly once on bar 6
+    ohlcv_breach = ohlcv_quiet.copy()
+    ohlcv_breach.loc[dates[5], "Low"] = 90.0
+    proj_breach = project_signals_to_bars(
+        ohlcv_breach,
+        pd.DataFrame(
+            {"final_decision": [1], "t1": [dates[5]]},
+            index=pd.DatetimeIndex([dates[4]]),
+        ),
+        label_schema=LabelSchema.BINARY,
+        t1_col="t1",
+    )
+    stats_breach = Backtest(
+        proj_breach,
+        SignalStrategy,
+        cash=10_000.0,
+        commission=0.0,
+        trade_on_close=False,
+        finalize_trades=True,
+    ).run(label_schema=LabelSchema.BINARY, tp_pct=0.05, sl_pct=0.05)
+    assert len(stats_breach._trades) == 1
+    assert stats_breach._trades.iloc[0]["EntryBar"] == 5
+    assert stats_breach._trades.iloc[0]["ExitBar"] == 6

@@ -125,18 +125,18 @@ class FeatureEvaluator:
                 f"features and raw_features must be disjoint; overlapping columns: {sorted(overlap)}."
             )
 
-        self.target_col = target_col
-        self.weight_col = weight_col
-        self.t1_col = t1_col
-        self.cv = cv
+        self._target_col = target_col
+        self._weight_col = weight_col
+        self._t1_col = t1_col
+        self._cv = cv
         self.significance_level = significance_level
-        self.freq = freq
+        self._freq = freq
         self.memory_threshold = memory_threshold
         self.d_grid = d_grid
         self.rolling_z_window = rolling_z_window
         self.ffd_thres = ffd_thres
         self.z_mode = z_mode
-        self.random_state = random_state
+        self._random_state = random_state
 
         self.stationary_transformer = StationaryTransformer(
             d_grid=self.d_grid,
@@ -145,15 +145,81 @@ class FeatureEvaluator:
             ffd_thres=self.ffd_thres,
             z_mode=self.z_mode,
         )
-        self._clusterer = FeatureClusterer(freq=self.freq)
+        self._clusterer = FeatureClusterer(freq=self._freq)
         self._importance = ImportanceEvaluator(
             clusterer=self._clusterer,
-            cv=self.cv,
-            target_col=self.target_col,
-            weight_col=self.weight_col,
-            t1_col=self.t1_col,
-            random_state=self.random_state,
+            cv=self._cv,
+            target_col=self._target_col,
+            weight_col=self._weight_col,
+            t1_col=self._t1_col,
+            random_state=self._random_state,
         )
+
+    @property
+    def cv(self):
+        """Purged cross-validator used during Gate 2 importance evaluation."""
+        return self._cv
+
+    @cv.setter
+    def cv(self, value) -> None:
+        self._cv = value
+        if hasattr(self, "_importance"):
+            self._importance.cv = value
+
+    @property
+    def target_col(self):
+        """Supervised target column name retained alongside features."""
+        return self._target_col
+
+    @target_col.setter
+    def target_col(self, value) -> None:
+        self._target_col = value
+        if hasattr(self, "_importance"):
+            self._importance.target_col = value
+
+    @property
+    def weight_col(self):
+        """Optional sample-weight column name."""
+        return self._weight_col
+
+    @weight_col.setter
+    def weight_col(self, value) -> None:
+        self._weight_col = value
+        if hasattr(self, "_importance"):
+            self._importance.weight_col = value
+
+    @property
+    def t1_col(self):
+        """Optional horizon timestamp column name used for purging."""
+        return self._t1_col
+
+    @t1_col.setter
+    def t1_col(self, value) -> None:
+        self._t1_col = value
+        if hasattr(self, "_importance"):
+            self._importance.t1_col = value
+
+    @property
+    def random_state(self):
+        """Random seed used during Gate 2 permutation importance."""
+        return self._random_state
+
+    @random_state.setter
+    def random_state(self, value) -> None:
+        self._random_state = value
+        if hasattr(self, "_importance"):
+            self._importance.random_state = value
+
+    @property
+    def freq(self):
+        """Seasonal frequency passed to ``tsfeatures`` profiling."""
+        return self._freq
+
+    @freq.setter
+    def freq(self, value) -> None:
+        self._freq = value
+        if hasattr(self, "_clusterer"):
+            self._clusterer.freq = value
 
     @property
     def importance_df(self):
@@ -324,6 +390,7 @@ class FeatureEvaluator:
         random_state: int | None = None,
         target_col: str | None = None,
         t1_col: str | None = None,
+        weight_col: str | None = None,
     ) -> dict[int, dict[str, pd.DataFrame]]:
         """
         Evaluate Gate 2 out-of-sample Clustered MDA and SFI importance per regime.
@@ -352,6 +419,10 @@ class FeatureEvaluator:
             Optional seed overriding ``self.random_state``.
         target_col : str or None, default None
             Optional override for ``self.target_col``.
+        t1_col : str or None, default None
+            Optional override for ``self.t1_col``.
+        weight_col : str or None, default None
+            Optional override for ``self.weight_col``.
 
         Returns
         -------
@@ -377,6 +448,7 @@ class FeatureEvaluator:
             random_state=random_state,
             target_col=target_col,
             t1_col=t1_col,
+            weight_col=weight_col,
         )
 
 

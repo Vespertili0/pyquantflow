@@ -394,6 +394,113 @@ class TestDualGatePipeline(unittest.TestCase):
         self.assertTrue(observed_t1_in_cv)
         self.assertTrue(all(observed_t1_in_cv))
 
+    def test_gate2_forwards_track_a_weights_when_evaluator_weight_col_is_none(self):
+        """Track A weights must be re-attached and forwarded to Gate 2 even if evaluator.weight_col is None."""
+        from sklearn.base import BaseEstimator, ClassifierMixin
+
+        captured_eval_calls: list[tuple[pd.DataFrame, str | None]] = []
+        captured_fit_sw: list[np.ndarray | None] = []
+
+        class SpyProbClassifier(ClassifierMixin, BaseEstimator):
+            def fit(self, X, y, sample_weight=None):
+                captured_fit_sw.append(
+                    None
+                    if sample_weight is None
+                    else np.asarray(sample_weight, dtype=float)
+                )
+                self.classes_ = np.sort(np.unique(y))
+                return self
+
+            def predict_proba(self, X):
+                n = len(X)
+                k = len(self.classes_)
+                return np.full((n, k), 1.0 / k, dtype=float)
+
+        label_factory = TrendScanningLabelFactory(
+            windows=[5, 10, 20],
+            bins=[-2.0, 2.0],
+        )
+        ao = AssetOrganiser(
+            data_map={k: v.copy() for k, v in self.clean_daily_map.items()},
+            cutoff_date="2023-07-01",
+            target_features=["label"],
+            weight_col="weight",
+            label_factory=label_factory,
+        )
+        ev = FeatureEvaluator(
+            features=["feat1"],
+            target_col="label",
+            weight_col=None,
+            t1_col="t1",
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.01),
+            ffd_thres=1e-2,
+            memory_threshold=-1.0,
+        )
+        factory = DualGatePipelineFactory(price_col="Close", filter_col="Close")
+        orig_eval = ev.evaluate_importance
+
+        def _spy_eval(*args, **kwargs):
+            df_arg = kwargs.get("df", args[0] if args else None)
+            captured_eval_calls.append((df_arg.copy(), kwargs.get("weight_col")))
+            return orig_eval(*args, **kwargs)
+
+        with patch.object(ev, "evaluate_importance", side_effect=_spy_eval):
+            factory.execute(
+                organiser=ao,
+                evaluator=ev,
+                target_events_train=80,
+                estimator=SpyProbClassifier(),
+                balance_classes=False,
+            )
+
+        self.assertEqual(len(captured_eval_calls), 1)
+        eval_df, passed_weight_col = captured_eval_calls[0]
+        self.assertIn("weight", eval_df.columns)
+        self.assertEqual(passed_weight_col, "weight")
+        self.assertTrue(captured_fit_sw)
+        self.assertTrue(all(sw is not None for sw in captured_fit_sw))
+        self.assertTrue(any(np.std(sw) > 0.0 for sw in captured_fit_sw))
+
+    def test_execute_forwards_resolved_t1_to_build_learning_pipeline(self):
+        """DualGatePipelineFactory must forward resolved_t1 (from evaluator.t1_col) to build_learning_pipeline."""
+        label_factory = TrendScanningLabelFactory(
+            windows=[5, 10, 20],
+            bins=[-2.0, 2.0],
+        )
+        ao = AssetOrganiser(
+            data_map={k: v.copy() for k, v in self.clean_daily_map.items()},
+            cutoff_date="2023-07-01",
+            target_features=["label"],
+            weight_col="weight",
+            label_factory=label_factory,
+        )
+        ev = FeatureEvaluator(
+            features=["feat1"],
+            target_col="label",
+            weight_col="weight",
+            t1_col="t1",
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.01),
+            ffd_thres=1e-2,
+            memory_threshold=-1.0,
+        )
+        factory = DualGatePipelineFactory(price_col="Close", filter_col="Close")
+        orig_build = ao.build_learning_pipeline
+        seen_t1_args: list[str | None] = []
+
+        def _spy_build(*args, **kwargs):
+            seen_t1_args.append(kwargs.get("t1_col"))
+            return orig_build(*args, **kwargs)
+
+        with patch.object(ao, "build_learning_pipeline", side_effect=_spy_build):
+            factory.execute(
+                organiser=ao,
+                evaluator=ev,
+                target_events_train=80,
+                t1_col=None,
+            )
+
+        self.assertEqual(seen_t1_args, ["t1"])
+
 
 if __name__ == "__main__":
     unittest.main()

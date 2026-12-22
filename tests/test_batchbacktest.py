@@ -537,6 +537,113 @@ def test_pooled_equity_metrics_staggered_starts_no_bfill_and_wipeout_guard():
 
 
 @pytest.mark.offline
+def test_pooled_equity_metrics_masks_post_termination_without_dropping_internal_gaps():
+    """Terminated assets must not dilute later returns; intra-lifespan gaps stay forward-filled."""
+    dates = pd.date_range("2023-01-01", periods=5, freq="D", tz="UTC")
+    # Asset A ends on day 2; Asset B runs through day 4.
+    # Day 0->1: A +10%, B 0% => +5%; Day 1->2: 0%; Day 2->3: B +10% only; Day 3->4: B +10% only.
+    eq_a = pd.Series([100.0, 110.0, 110.0], index=dates[:3])
+    eq_b = pd.Series([100.0, 100.0, 100.0, 110.0, 121.0], index=dates)
+    agg = aggregate_batch_statistics(
+        {
+            "A": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_a}),
+            },
+            "B": {
+                "# Trades": 2,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_b}),
+            },
+        }
+    )
+    expected_ret = ((1.05 * 1.0 * 1.10 * 1.10) - 1.0) * 100.0
+    assert np.isclose(agg["Return [%]"], expected_ret, rtol=1e-9)
+
+    # Intra-lifespan gap on day 1 for Asset A remains forward-filled (value 100.0) across day 1.
+    # Day 0->1: A ffilled (100->100, 0%), B (100->110, +10%) => +5%.
+    # Day 1->2: A (100->120, +20%), B (110->110, 0%) => (20 + 0) / (100 + 110) = +20/210.
+    # Day 2->3: A (120->120, 0%), B (110->110, 0%) => 0%.
+    eq_a_gap = pd.Series([100.0, 120.0, 120.0], index=dates[[0, 2, 3]])
+    eq_b_full = pd.Series([100.0, 110.0, 110.0, 110.0], index=dates[:4])
+    agg_gap = aggregate_batch_statistics(
+        {
+            "A": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_a_gap}),
+            },
+            "B": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_b_full}),
+            },
+        }
+    )
+    expected_gap_ret = ((1.05 * (1.0 + 20.0 / 210.0)) - 1.0) * 100.0
+    assert np.isclose(agg_gap["Return [%]"], expected_gap_ret, rtol=1e-9)
+
+
+@pytest.mark.offline
+def test_pooled_equity_metrics_normalises_mixed_timezones_and_duplicates():
+    """Mixed tz-naive, non-UTC, and duplicate UTC timestamps must align cleanly without errors."""
+    dates_utc = pd.date_range("2023-01-01", periods=4, freq="D", tz="UTC")
+    eq_naive = pd.Series(
+        [100.0, 110.0, 110.0, 110.0], index=dates_utc.tz_localize(None)
+    )
+    eq_syd = pd.Series(
+        [100.0, 100.0, 110.0, 110.0], index=dates_utc.tz_convert("Australia/Sydney")
+    )
+    dup_index = pd.DatetimeIndex(
+        [dates_utc[0], dates_utc[1], dates_utc[1], dates_utc[2], dates_utc[3]]
+    )
+    # Keep last duplicate at day 1 -> 100.0
+    eq_dup = pd.Series([100.0, 999.0, 100.0, 100.0, 100.0], index=dup_index)
+
+    agg = aggregate_batch_statistics(
+        {
+            "NAIVE": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_naive}),
+            },
+            "SYD": {
+                "# Trades": 1,
+                "Win Rate [%]": 100.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_syd}),
+            },
+            "DUP": {
+                "# Trades": 1,
+                "Win Rate [%]": 0.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq_dup}),
+            },
+        }
+    )
+    # Day 0->1: (10+0+0)/(300); Day 1->2: (0+10+0)/(310); Day 2->3: 0
+    expected = (((1.0 + 10.0 / 300.0) * (1.0 + 10.0 / 310.0)) - 1.0) * 100.0
+    assert np.isclose(agg["Return [%]"], expected, rtol=1e-9)
+
+
+@pytest.mark.offline
+def test_pooled_equity_metrics_supports_integer_range_index():
+    """Integer/RangeIndex equity curves must remain supported with 252.0 default annualisation."""
+    rets = np.array([0.02, -0.01, 0.03, -0.005])
+    eq = 100.0 * np.concatenate([[1.0], np.cumprod(1.0 + rets)])
+    agg = aggregate_batch_statistics(
+        {
+            "INT": {
+                "# Trades": 2,
+                "Win Rate [%]": 50.0,
+                "_equity_curve": pd.DataFrame({"Equity": eq}),
+            }
+        }
+    )
+    expected_sharpe = (np.mean(rets) / np.std(rets, ddof=1)) * np.sqrt(252.0)
+    assert np.isclose(agg["Sharpe Ratio"], expected_sharpe, rtol=1e-9)
+
+
+@pytest.mark.offline
 def test_aggregate_empty_and_errors_only():
     """Empty or all-error results return empty dict."""
     assert aggregate_batch_statistics({}) == {}

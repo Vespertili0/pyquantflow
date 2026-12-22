@@ -1774,6 +1774,162 @@ class TestWave2FFeatureEvalRedContracts(unittest.TestCase):
         )
         self.assertEqual(list(out_cat_only.keys()), [0])
 
+    def test_feature_evaluator_property_setters_sync_subcomponents(self):
+        """Mutating FeatureEvaluator config attributes after init must sync sub-components."""
+
+        observed_t1: list[bool] = []
+
+        class SpyPurgedCV(PurgedKFoldCV):
+            def split(self, X, y=None, groups=None, t1=None):
+                observed_t1.append(t1 is not None)
+                return super().split(X, y=y, groups=groups, t1=t1)
+
+        ev = FeatureEvaluator(
+            features=["feat1", "feat2"],
+            target_col=None,
+            weight_col=None,
+            t1_col=None,
+            cv=None,
+            random_state=1,
+            freq=1,
+        )
+        new_cv = SpyPurgedCV(n_splits=2, embargo_pct=0.0)
+        ev.cv = new_cv
+        ev.target_col = "target"
+        ev.weight_col = "weight"
+        ev.t1_col = "t1"
+        ev.random_state = 7
+        ev.freq = 5
+
+        self.assertIs(ev.cv, new_cv)
+        self.assertIs(ev._importance.cv, new_cv)
+        self.assertEqual(ev.target_col, "target")
+        self.assertEqual(ev._importance.target_col, "target")
+        self.assertEqual(ev.weight_col, "weight")
+        self.assertEqual(ev._importance.weight_col, "weight")
+        self.assertEqual(ev.t1_col, "t1")
+        self.assertEqual(ev._importance.t1_col, "t1")
+        self.assertEqual(ev.random_state, 7)
+        self.assertEqual(ev._importance.random_state, 7)
+        self.assertEqual(ev.freq, 5)
+        self.assertEqual(ev._clusterer.freq, 5)
+
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2020-01-01", periods=30, freq="1D", tz="UTC")
+        idx = pd.MultiIndex.from_product(
+            [dates, ["AAPL", "MSFT"]], names=["datetime", "ticker"]
+        )
+        n_total = len(idx)
+        df = pd.DataFrame(
+            {
+                "feat1": rng.standard_normal(n_total).cumsum(),
+                "feat2": rng.standard_normal(n_total),
+                "target": rng.choice([0, 1], n_total),
+                "weight": rng.uniform(0.5, 1.5, n_total),
+                "t1": pd.Series(
+                    idx.get_level_values("datetime") + pd.Timedelta(days=1), index=idx
+                ),
+            },
+            index=idx,
+        )
+        out = ev.evaluate_importance(
+            df=df,
+            estimator=LogisticRegression(max_iter=200),
+            metric=accuracy_score,
+            needs_proba=False,
+            features=["feat1", "feat2"],
+        )
+        self.assertTrue(len(out) > 0)
+        self.assertTrue(observed_t1)
+        self.assertTrue(all(observed_t1))
+
+        captured_freqs = []
+
+        def fake_tsfeatures(df_ts, freq=1, threads=1):
+            captured_freqs.append(freq)
+            uids = df_ts["unique_id"].unique()
+            return pd.DataFrame({"unique_id": uids, "mean_val": np.ones(len(uids))})
+
+        with patch(
+            "pyquantflow.model.feature_evaluation.clustering._import_tsfeatures",
+            return_value=fake_tsfeatures,
+        ):
+            ev.compute_time_series_profiles(
+                df, columns=["feat1"], groupby_level="ticker"
+            )
+        self.assertEqual(captured_freqs, [5])
+
+    def test_feature_evaluator_evaluate_importance_weight_col_override(self):
+        """Passing weight_col to evaluate_importance forwards sample weights without mutating self."""
+        from sklearn.base import BaseEstimator, ClassifierMixin
+
+        captured_fit_sw = []
+        captured_metric_sw = []
+
+        class SpyClassifier(ClassifierMixin, BaseEstimator):
+            def fit(self, X, y, sample_weight=None):
+                captured_fit_sw.append(
+                    None
+                    if sample_weight is None
+                    else np.asarray(sample_weight, dtype=float)
+                )
+                self.classes_ = np.unique(y)
+                return self
+
+            def predict(self, X):
+                return np.full(len(X), self.classes_[0])
+
+        def spy_metric(y_true, y_pred, sample_weight=None):
+            captured_metric_sw.append(
+                None
+                if sample_weight is None
+                else np.asarray(sample_weight, dtype=float)
+            )
+            return float(accuracy_score(y_true, y_pred, sample_weight=sample_weight))
+
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2020-01-01", periods=30, freq="1D", tz="UTC")
+        idx = pd.MultiIndex.from_product(
+            [dates, ["AAPL", "MSFT"]], names=["datetime", "ticker"]
+        )
+        n_total = len(idx)
+        df = pd.DataFrame(
+            {
+                "feat1": rng.standard_normal(n_total).cumsum(),
+                "feat2": rng.standard_normal(n_total),
+                "target": rng.choice([0, 1], n_total),
+                "t1": pd.Series(
+                    idx.get_level_values("datetime") + pd.Timedelta(days=1), index=idx
+                ),
+                "weight": np.linspace(0.2, 3.0, n_total),
+            },
+            index=idx,
+        )
+
+        ev = FeatureEvaluator(
+            features=["feat1", "feat2"],
+            target_col="target",
+            weight_col=None,
+            t1_col="t1",
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+        )
+        ev.evaluate_importance(
+            df=df,
+            estimator=SpyClassifier(),
+            metric=spy_metric,
+            needs_proba=False,
+            balance_classes=False,
+            features=["feat1", "feat2"],
+            weight_col="weight",
+        )
+        self.assertIsNone(ev.weight_col)
+        self.assertTrue(captured_fit_sw)
+        self.assertTrue(all(sw is not None for sw in captured_fit_sw))
+        self.assertTrue(any(np.std(sw) > 0.0 for sw in captured_fit_sw))
+        self.assertTrue(captured_metric_sw)
+        self.assertTrue(all(sw is not None for sw in captured_metric_sw))
+        self.assertTrue(any(np.std(sw) > 0.0 for sw in captured_metric_sw))
+
 
 if __name__ == "__main__":
     unittest.main()

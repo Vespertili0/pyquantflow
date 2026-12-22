@@ -362,6 +362,7 @@ class TestAssetOrganiserBlockingFixes:
 
     def test_custom_t1_col_purges_train_across_split_oof_and_payload(self):
         from sklearn.linear_model import LogisticRegression
+
         from pyquantflow.model.cross_validation import PurgedKFoldCV
 
         dates = pd.date_range("2023-01-01", periods=16, freq="1D", tz="UTC")
@@ -403,3 +404,249 @@ class TestAssetOrganiserBlockingFixes:
         )
         assert (split.train.t1 < split.cutoff_date).all()
         assert len(split.train) == 8
+
+    def test_add_model_predictions_persists_custom_t1_col_after_oof_and_resplits(self):
+        from sklearn.linear_model import LogisticRegression
+
+        dates = pd.date_range("2023-01-01", periods=16, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        cutoff = dates[10]
+        custom_t1_arr = (dates + pd.Timedelta(days=1)).to_numpy().copy()
+        custom_t1_arr[8] = dates[11].to_datetime64()
+        custom_t1_arr[9] = dates[12].to_datetime64()
+
+        rng = np.random.default_rng(13)
+        close = 100.0 + np.cumsum(rng.normal(0.0, 1.0, len(midx)))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close + 1.0,
+                "Low": close - 1.0,
+                "Close": close,
+                "f1": rng.normal(size=len(midx)),
+                "f2": rng.normal(size=len(midx)),
+                "target": [0, 1] * 8,
+                "custom_t1": pd.DatetimeIndex(custom_t1_arr, tz="UTC"),
+                "weight": np.ones(len(midx)),
+            },
+            index=midx,
+        )
+        org = AssetOrganiser(
+            multi_asset=df,
+            cutoff_date=cutoff,
+            target_features=["target"],
+            weight_col="weight",
+        )
+        org.add_model_predictions(
+            model=LogisticRegression(),
+            features=["f1", "f2"],
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            t1_col="custom_t1",
+        )
+        assert org.multi_asset_train is not None
+        assert len(org.multi_asset_train) == 8
+        assert (org.multi_asset_train["custom_t1"] < cutoff).all()
+        assert org.multi_asset_train["primary_pred"].notna().all()
+
+        # Updating cutoff_date or calling apply_ichimoku_regime must keep purging by custom_t1
+        org.apply_ichimoku_regime(mode="standard", displacement=2)
+        assert len(org.multi_asset_train) == 8
+        assert (org.multi_asset_train["custom_t1"] < cutoff).all()
+
+        org.cutoff_date = dates[10]
+        assert len(org.multi_asset_train) == 8
+        assert (org.multi_asset_train["custom_t1"] < cutoff).all()
+
+    @pytest.mark.parametrize("objective", ["uniqueness", "budget"])
+    def test_downsample_to_cusum_events_persists_custom_t1_col(self, objective):
+        dates = pd.date_range("2023-01-01", periods=40, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        cutoff = dates[28]
+        custom_t1_arr = (dates + pd.Timedelta(days=1)).to_numpy().copy()
+        for i in range(20, 28):
+            custom_t1_arr[i] = dates[30].to_datetime64()
+
+        rng = np.random.default_rng(19)
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.03, len(midx))))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": np.full(len(midx), 1000.0),
+                "custom_t1": pd.DatetimeIndex(custom_t1_arr, tz="UTC"),
+            },
+            index=midx,
+        )
+        org = AssetOrganiser(
+            multi_asset=df,
+            cutoff_date=cutoff,
+            target_features=["label"],
+        )
+        org.downsample_to_cusum_events(
+            target_events_train=8 if objective == "budget" else None,
+            filter_col="Close",
+            span=5,
+            alpha_min=0.1,
+            alpha_max=1.5,
+            alpha_step=0.1,
+            objective=objective,
+            t1_col="custom_t1",
+        )
+        assert org.multi_asset_train is not None
+        assert (org.multi_asset_train["custom_t1"] < cutoff).all()
+
+    def test_apply_ichimoku_regime_uses_continuous_panel_after_labels_and_filter(self):
+        from sklearn.dummy import DummyClassifier
+
+        dates = pd.date_range("2023-01-01", periods=140, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        rng = np.random.default_rng(29)
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.001, 0.02, len(midx))))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.015,
+                "Low": close * 0.985,
+                "Close": close,
+                "Volume": np.full(len(midx), 1000.0),
+                "f1": rng.normal(size=len(midx)),
+                "target": [0, 1] * (len(midx) // 2),
+            },
+            index=midx,
+        )
+        cutoff = dates[100]
+
+        org_ref = AssetOrganiser(
+            multi_asset=df.copy(), cutoff_date=cutoff, target_features=["target"]
+        )
+        org_ref.apply_ichimoku_regime(mode="strict", displacement=26)
+        ref_regime = org_ref.multi_asset["ichimoku_regime"]
+
+        # (a) After apply_continuous_labels() (drops warm-up/tail rows without _is_downsampled)
+        org_lbl = AssetOrganiser(
+            multi_asset=df.copy(),
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=TripleBarrierLabelFactory(horizon=5, vol_span=15),
+        )
+        org_lbl.apply_continuous_labels(price_col="Close")
+        org_lbl.apply_ichimoku_regime(mode="strict", displacement=26)
+        pd.testing.assert_series_equal(
+            org_lbl.multi_asset["ichimoku_regime"],
+            ref_regime.reindex(org_lbl.multi_asset.index),
+        )
+
+        # (b) After add_model_predictions(..., filter_prediction=1)
+        df_flt = df.copy()
+        df_flt["f1"] = df_flt["target"].astype(float) * 2.0 - 1.0
+        org_flt = AssetOrganiser(
+            multi_asset=df_flt,
+            cutoff_date=cutoff,
+            target_features=["target"],
+        )
+        org_flt.add_model_predictions(
+            model=DummyClassifier(strategy="constant", constant=1),
+            features=["f1"],
+            filter_prediction=1,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            t1_col=None,
+        )
+        assert org_flt._is_downsampled is True
+        org_flt.apply_ichimoku_regime(mode="strict", displacement=26)
+        pd.testing.assert_series_equal(
+            org_flt.multi_asset["ichimoku_regime"],
+            ref_regime.reindex(org_flt.multi_asset.index),
+        )
+
+        # Ensure sparse rows filtered by add_model_predictions also match continuous reference
+        from sklearn.tree import DecisionTreeClassifier
+
+        org_sparse = AssetOrganiser(
+            multi_asset=df_flt,
+            cutoff_date=cutoff,
+            target_features=["target"],
+        )
+        org_sparse.add_model_predictions(
+            model=DecisionTreeClassifier(max_depth=2, random_state=42),
+            features=["f1"],
+            filter_prediction=1,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            t1_col=None,
+        )
+        assert org_sparse._is_downsampled is True
+        assert 0 < len(org_sparse.multi_asset) < len(df_flt)
+        org_sparse.apply_ichimoku_regime(mode="strict", displacement=26)
+        pd.testing.assert_series_equal(
+            org_sparse.multi_asset["ichimoku_regime"],
+            ref_regime.reindex(org_sparse.multi_asset.index),
+        )
+
+    def test_apply_continuous_labels_rejects_downsampled_panel(self):
+        from sklearn.dummy import DummyClassifier
+
+        dates = pd.date_range("2023-01-01", periods=50, freq="1D", tz="UTC")
+        midx = pd.MultiIndex.from_product(
+            [dates, ["AAA"]], names=["datetime", "ticker"]
+        )
+        rng = np.random.default_rng(31)
+        close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.02, len(midx))))
+        df = pd.DataFrame(
+            {
+                "Open": close,
+                "High": close * 1.01,
+                "Low": close * 0.99,
+                "Close": close,
+                "Volume": np.full(len(midx), 1000.0),
+                "f1": rng.normal(size=len(midx)),
+                "target": [0, 1] * 25,
+            },
+            index=midx,
+        )
+        cutoff = dates[35]
+        factory = TripleBarrierLabelFactory(horizon=3, vol_span=5)
+
+        org_ev = AssetOrganiser(
+            multi_asset=df.copy(),
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org_ev.downsample_to_events(list(dates[::3]))
+        with pytest.raises(ValueError, match="downsampled"):
+            org_ev.apply_continuous_labels()
+
+        org_cusum = AssetOrganiser(
+            multi_asset=df.copy(),
+            cutoff_date=cutoff,
+            target_features=["label"],
+            label_factory=factory,
+        )
+        org_cusum.downsample_to_cusum_events(
+            target_events_train=10, filter_col="Close", span=5, alpha_min=0.1
+        )
+        with pytest.raises(ValueError, match="downsampled"):
+            org_cusum.apply_continuous_labels()
+
+        org_flt = AssetOrganiser(
+            multi_asset=df.copy(),
+            cutoff_date=cutoff,
+            target_features=["target"],
+            label_factory=factory,
+        )
+        org_flt.add_model_predictions(
+            model=DummyClassifier(strategy="constant", constant=1),
+            features=["f1"],
+            filter_prediction=1,
+            cv=PurgedKFoldCV(n_splits=2, embargo_pct=0.0),
+            t1_col=None,
+        )
+        with pytest.raises(ValueError, match="downsampled"):
+            org_flt.apply_continuous_labels()

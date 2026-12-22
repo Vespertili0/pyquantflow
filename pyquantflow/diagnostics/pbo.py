@@ -6,6 +6,7 @@ combinatorial paths from StrategyLab's out-of-sample combinations.
 """
 
 import itertools
+import math
 from typing import Any
 
 import numpy as np
@@ -111,6 +112,7 @@ def _is_single_strategy_skfolio_population(population: Any) -> bool:
 def compute_pbo(
     returns_matrix: np.ndarray,
     n_splits: int = 8,
+    max_combinations: int = 100_000,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """
     Computes the Probability of Backtest Overfitting (PBO) following
@@ -124,6 +126,9 @@ def compute_pbo(
     n_splits : int, default=8
         Number of equal temporal sub-matrices S. Must be >= 2 (adjusted down to
         an even integer <= T when necessary).
+    max_combinations : int, default=100_000
+        Upper bound on the number of CSCV combinations ``math.comb(S, S // 2)``
+        permitted before raising ``ValueError``.
 
     Returns
     -------
@@ -137,11 +142,34 @@ def compute_pbo(
 
     Raises
     ------
+    TypeError
+        If ``n_splits`` or ``max_combinations`` is a boolean or non-integer.
     ValueError
         If ``returns_matrix`` is not 2D, is empty, has ``N < 2`` or ``T < 2``,
-        has ``n_splits < 2``, or contains disjoint / non-overlapping single-strategy
-        fold observations.
+        has ``n_splits < 2``, has ``max_combinations < 1``, exceeds
+        ``max_combinations`` CSCV splits, or contains disjoint / non-overlapping
+        single-strategy fold observations.
     """
+    if isinstance(n_splits, (bool, np.bool_)) or not isinstance(
+        n_splits, (int, np.integer)
+    ):
+        raise TypeError(
+            f"n_splits must be a non-boolean integer; got {type(n_splits).__name__} ({n_splits!r})."
+        )
+    if isinstance(max_combinations, (bool, np.bool_)) or not isinstance(
+        max_combinations, (int, np.integer)
+    ):
+        raise TypeError(
+            "max_combinations must be a non-boolean integer; "
+            f"got {type(max_combinations).__name__} ({max_combinations!r})."
+        )
+    n_splits_int = int(n_splits)
+    max_combinations_int = int(max_combinations)
+    if max_combinations_int < 1:
+        raise ValueError(
+            f"max_combinations must be at least 1; got {max_combinations_int}."
+        )
+
     mat = np.asarray(returns_matrix, dtype=float)
     if mat.ndim != 2:
         raise ValueError(
@@ -159,8 +187,8 @@ def compute_pbo(
         raise ValueError(
             f"compute_pbo requires at least T >= 2 observations; got T={T}."
         )
-    if n_splits < 2:
-        raise ValueError(f"n_splits must be at least 2; got {n_splits}.")
+    if n_splits_int < 2:
+        raise ValueError(f"n_splits must be at least 2; got {n_splits_int}.")
 
     if not _has_sufficient_overlap(mat):
         raise ValueError(
@@ -170,25 +198,31 @@ def compute_pbo(
         )
 
     # S must be even and <= T
-    S = min(n_splits, T)
+    S = min(n_splits_int, T)
     if S % 2 != 0:
         S -= 1
     S = max(S, 2)
 
+    k = S // 2
+    n_combos = math.comb(S, k)
+    if n_combos > max_combinations_int:
+        raise ValueError(
+            f"n_splits={n_splits_int} (S={S}, k={k}) generates {n_combos:,} CSCV "
+            f"combinations, exceeding max_combinations={max_combinations_int:,}."
+        )
+
     # Split T observations into S contiguous temporal blocks
     indices = np.arange(T)
     blocks = np.array_split(indices, S)
-
-    k = S // 2
-    combos = list(itertools.combinations(range(S), k))
 
     rank_dist: list[float] = []
     pbo_matrix: list[np.ndarray] = []
     logits: list[float] = []
     eps = 1e-8
 
-    for is_blocks in combos:
-        oos_blocks = [b for b in range(S) if b not in is_blocks]
+    for is_blocks in itertools.combinations(range(S), k):
+        is_set = set(is_blocks)
+        oos_blocks = [b for b in range(S) if b not in is_set]
         is_idx = np.concatenate([blocks[b] for b in is_blocks])
         oos_idx = np.concatenate([blocks[b] for b in oos_blocks])
 

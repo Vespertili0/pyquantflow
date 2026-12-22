@@ -151,7 +151,7 @@ class DualGatePipelineFactory:
             vol_col=self.vol_col,
             span=span,
             objective=objective,
-            t1_col=t1_col,
+            t1_col=resolved_t1,
             alpha_min=alpha_min,
             alpha_max=alpha_max,
             alpha_step=alpha_step,
@@ -210,6 +210,16 @@ class DualGatePipelineFactory:
             train_merged_df[resolved_t1] = labeled_events_df[resolved_t1].reindex(
                 train_merged_df.index
             )
+        if (
+            resolved_weight is not None
+            and resolved_weight not in train_merged_df.columns
+            and resolved_weight in labeled_events_df.columns
+        ):
+            train_merged_df = train_merged_df.copy()
+            train_merged_df[resolved_weight] = labeled_events_df[
+                resolved_weight
+            ].reindex(train_merged_df.index)
+            train_merged_df = train_merged_df.dropna(subset=[resolved_weight])
 
         selected_features = list(
             getattr(evaluator, "selected_features_", evaluator.features)
@@ -245,6 +255,14 @@ class DualGatePipelineFactory:
             t1_col=(
                 resolved_t1
                 if (resolved_t1 is not None and resolved_t1 in train_merged_df.columns)
+                else None
+            ),
+            weight_col=(
+                resolved_weight
+                if (
+                    resolved_weight is not None
+                    and resolved_weight in train_merged_df.columns
+                )
                 else None
             ),
         )

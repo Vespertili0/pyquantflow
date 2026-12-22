@@ -230,7 +230,27 @@ class SignalStrategy(Strategy):
     max_holding_bars: int | None = None
 
     def init(self) -> None:
-        """Validate projected signal columns and cache execution arrays."""
+        """Validate projected signal columns, TP/SL parameters, and cache arrays."""
+        for name, val in (("tp_pct", self.tp_pct), ("sl_pct", self.sl_pct)):
+            if val is not None:
+                if isinstance(val, (bool, np.bool_)):
+                    raise ValueError(
+                        f"{name} must be a finite positive float, got {val!r}."
+                    )
+                fval = float(val)
+                if not np.isfinite(fval) or fval <= 0.0:
+                    raise ValueError(f"{name} must be finite and > 0.0, got {val!r}.")
+        if self.sl_pct is not None and float(self.sl_pct) >= 1.0:
+            raise ValueError(
+                "sl_pct must be < 1.0 so long stop-loss prices stay strictly positive, "
+                f"got {self.sl_pct!r}."
+            )
+        if not self.long_only and self.tp_pct is not None and float(self.tp_pct) >= 1.0:
+            raise ValueError(
+                "tp_pct must be < 1.0 when long_only=False so short take-profit prices "
+                f"stay strictly positive, got {self.tp_pct!r}."
+            )
+
         self._schema = LabelSchema(self.label_schema)
         df = self.data.df
         if self.decision_col not in df.columns:
@@ -285,43 +305,73 @@ class SignalStrategy(Strategy):
         # Only pre-attach Close-based TP/SL when filling on signal bar close;
         # next-open orders anchor TP/SL to trade.entry_price once filled.
         if self._is_trade_on_close():
+            adjusted_fn = getattr(self._broker, "_adjusted_price", None)
+            anchor_price = (
+                float(adjusted_fn(direction, close_price))
+                if callable(adjusted_fn)
+                else close_price
+            )
             if direction > 0:
                 if self.tp_pct is not None and self.tp_pct > 0:
-                    kwargs["tp"] = close_price * (1.0 + float(self.tp_pct))
+                    kwargs["tp"] = anchor_price * (1.0 + float(self.tp_pct))
                 if self.sl_pct is not None and self.sl_pct > 0:
-                    kwargs["sl"] = close_price * (1.0 - float(self.sl_pct))
+                    kwargs["sl"] = anchor_price * (1.0 - float(self.sl_pct))
             elif direction < 0:
                 if self.tp_pct is not None and self.tp_pct > 0:
-                    kwargs["tp"] = close_price * (1.0 - float(self.tp_pct))
+                    kwargs["tp"] = anchor_price * (1.0 - float(self.tp_pct))
                 if self.sl_pct is not None and self.sl_pct > 0:
-                    kwargs["sl"] = close_price * (1.0 + float(self.sl_pct))
+                    kwargs["sl"] = anchor_price * (1.0 + float(self.sl_pct))
         return kwargs
 
-    def _anchor_open_trades_tp_sl(self) -> None:
-        """Anchor TP/SL barriers to fill price for next-open executions."""
+    def _anchor_open_trades_tp_sl(self) -> bool:
+        """Anchor TP/SL to fill price for next-open executions and close fill-bar breaches.
+
+        Returns ``True`` if any newly filled trade breached its entry-anchored
+        SL/TP intrabar on the fill bar and was queued for immediate closure.
+        """
         if self._is_trade_on_close():
-            return
+            return False
 
         has_tp = self.tp_pct is not None and float(self.tp_pct) > 0.0
         has_sl = self.sl_pct is not None and float(self.sl_pct) > 0.0
         if not (has_tp or has_sl):
-            return
+            return False
 
         tp_pct = float(self.tp_pct) if has_tp else 0.0
         sl_pct = float(self.sl_pct) if has_sl else 0.0
+        bar_low = float(self.data.Low[-1])
+        bar_high = float(self.data.High[-1])
+        closed_any = False
 
-        for trade in self.trades:
+        for trade in list(self.trades):
+            needs_tp = has_tp and trade.tp is None
+            needs_sl = has_sl and trade.sl is None
+            if not (needs_tp or needs_sl):
+                continue
+
             entry_price = float(trade.entry_price)
             if trade.is_long:
-                if has_tp and trade.tp is None:
-                    trade.tp = entry_price * (1.0 + tp_pct)
-                if has_sl and trade.sl is None:
-                    trade.sl = entry_price * (1.0 - sl_pct)
+                tp_price = entry_price * (1.0 + tp_pct) if has_tp else None
+                sl_price = entry_price * (1.0 - sl_pct) if has_sl else None
+                sl_breached = needs_sl and sl_price is not None and bar_low <= sl_price
+                tp_breached = needs_tp and tp_price is not None and bar_high >= tp_price
             else:
-                if has_tp and trade.tp is None:
-                    trade.tp = entry_price * (1.0 - tp_pct)
-                if has_sl and trade.sl is None:
-                    trade.sl = entry_price * (1.0 + sl_pct)
+                tp_price = entry_price * (1.0 - tp_pct) if has_tp else None
+                sl_price = entry_price * (1.0 + sl_pct) if has_sl else None
+                sl_breached = needs_sl and sl_price is not None and bar_high >= sl_price
+                tp_breached = needs_tp and tp_price is not None and bar_low <= tp_price
+
+            if needs_tp and tp_price is not None:
+                trade.tp = tp_price
+            if needs_sl and sl_price is not None:
+                trade.sl = sl_price
+
+            # Conservative SL-first evaluation for fill-bar intrabar breaches
+            if sl_breached or tp_breached:
+                trade.close()
+                closed_any = True
+
+        return closed_any
 
     def next(self) -> None:
         """Enforce vertical barriers, anchor TP/SL levels, and act on bar signals."""
@@ -336,8 +386,12 @@ class SignalStrategy(Strategy):
         if not self.position:
             self._reset_position_state()
 
-        # 1. Enforce causal vertical-barrier exits (t1 or max_holding_bars)
+        # 1. Anchor next-open TP/SL (and guard fill-bar breaches) before vertical barriers
         if self.position:
+            if self._anchor_open_trades_tp_sl():
+                self._reset_position_state()
+                return
+
             if (
                 self._active_t1 is not None
                 and pd.notna(self._active_t1)
@@ -355,8 +409,6 @@ class SignalStrategy(Strategy):
                 self.position.close()
                 self._reset_position_state()
                 return
-
-            self._anchor_open_trades_tp_sl()
 
         # 2. Evaluate causal signal at current bar
         direction = _decision_to_direction(self._decisions[bar_idx], self._schema)
