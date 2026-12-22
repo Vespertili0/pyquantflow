@@ -26,7 +26,7 @@ jobs:
       run: uv build
 
     - name: Verify build
-      run: uv run --with dist/*.whl --no-project python -c "import pyquantflow; print('Successfully imported pyquantflow version:', pyquantflow.__version__)"
+      run: uv run --with dist/*.whl --no-project python -P -c "import pyquantflow; assert 'site-packages' in pyquantflow.__file__, pyquantflow.__file__; print('Successfully imported pyquantflow version:', pyquantflow.__version__, 'from', pyquantflow.__file__)"
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v2

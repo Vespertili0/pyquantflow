@@ -84,6 +84,26 @@ def _has_irregular_bar_cadence(df: pd.DataFrame) -> bool:
     return max_to_median > 5.0 or cv > 1.0
 
 
+def _normalise_equity_curve(curve: pd.Series) -> pd.Series:
+    """Normalise datetime-like equity curve indices to unique sorted UTC ns."""
+    s = curve.copy()
+    if isinstance(s.index, pd.DatetimeIndex):
+        s = normalise_utc_index(s)
+    elif not pd.api.types.is_numeric_dtype(s.index.dtype):
+        try:
+            s = normalise_utc_index(s)
+        except (TypeError, ValueError):
+            pass
+
+    if isinstance(s.index, pd.DatetimeIndex):
+        s.index = s.index.as_unit("ns")
+    if s.index.isna().any():
+        s = s[s.index.notna()]
+    if s.index.has_duplicates:
+        s = s[~s.index.duplicated(keep="last")]
+    return s.sort_index()
+
+
 def _compute_pooled_equity_metrics(
     equity_curves: list[pd.Series],
     periods_per_year: float | None = None,
@@ -91,8 +111,10 @@ def _compute_pooled_equity_metrics(
     """
     Compute genuine pooled portfolio metrics from aligned per-asset equity curves.
 
-    Uses forward-fill only (never backfilling pre-inception dates) and computes
-    capital-weighted active-asset step returns across overlapping timestamps.
+    Uses forward-fill only within each asset's active lifespan (never backfilling
+    pre-inception dates and masking post-termination timestamps back to ``NaN``)
+    and computes capital-weighted active-asset step returns across overlapping
+    timestamps.
 
     Parameters
     ----------
@@ -126,9 +148,21 @@ def _compute_pooled_equity_metrics(
     if not equity_curves:
         return {}
 
-    aligned = pd.concat(equity_curves, axis=1).sort_index().ffill()
-    if len(aligned) < 2:
+    normalised_curves = [_normalise_equity_curve(c) for c in equity_curves]
+    last_valid_indices = [c.last_valid_index() for c in normalised_curves]
+    raw_aligned = pd.concat(
+        [c.rename(idx) for idx, c in enumerate(normalised_curves)],
+        axis=1,
+    ).sort_index()
+    if len(raw_aligned) < 2:
         return {}
+
+    aligned = raw_aligned.ffill()
+    for col_idx, last_idx in enumerate(last_valid_indices):
+        if last_idx is None:
+            aligned.iloc[:, col_idx] = np.nan
+        else:
+            aligned.loc[aligned.index > last_idx, col_idx] = np.nan
 
     prev_eq = aligned.shift(1)
     active = aligned.notna() & prev_eq.notna() & (prev_eq > 0.0)

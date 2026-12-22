@@ -87,6 +87,43 @@ class TestComputePBOValidation:
         with pytest.raises(ValueError, match="disjoint|overlapping"):
             compute_pbo(mat, n_splits=4)
 
+    @pytest.mark.parametrize("bad_splits", [True, False, np.bool_(True), 4.5, "8"])
+    def test_rejects_bool_and_non_integer_n_splits(self, bad_splits: object) -> None:
+        returns = np.random.default_rng(42).normal(0.0, 0.01, size=(20, 3))
+        with pytest.raises(TypeError, match="n_splits"):
+            compute_pbo(returns, n_splits=bad_splits)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad_max", [True, False, np.bool_(False), 10.5, "100"])
+    def test_rejects_bool_and_non_integer_max_combinations(
+        self, bad_max: object
+    ) -> None:
+        returns = np.random.default_rng(42).normal(0.0, 0.01, size=(20, 3))
+        with pytest.raises(TypeError, match="max_combinations"):
+            compute_pbo(returns, n_splits=4, max_combinations=bad_max)  # type: ignore[arg-type]
+
+    def test_rejects_non_positive_max_combinations(self) -> None:
+        returns = np.random.default_rng(42).normal(0.0, 0.01, size=(20, 3))
+        with pytest.raises(ValueError, match="max_combinations"):
+            compute_pbo(returns, n_splits=4, max_combinations=0)
+
+    def test_rejects_combinatorial_explosion_fast(self) -> None:
+        returns = np.random.default_rng(42).normal(0.0, 0.01, size=(64, 3))
+        with pytest.raises(ValueError, match="max_combinations"):
+            compute_pbo(returns, n_splits=32)
+
+    def test_respects_custom_max_combinations_and_numpy_int_n_splits(self) -> None:
+        returns = np.random.default_rng(42).normal(0.0, 0.01, size=(40, 3))
+        with pytest.raises(ValueError, match="max_combinations"):
+            compute_pbo(returns, n_splits=8, max_combinations=50)
+
+        pbo, rank_dist, _, _ = compute_pbo(
+            returns,
+            n_splits=np.int64(6),
+            max_combinations=50,  # type: ignore[arg-type]
+        )
+        assert 0.0 <= pbo <= 1.0
+        assert len(rank_dist) == 20
+
 
 # ==============================================================================
 # 2. Rank Boundary Bias (Strict w_bar < 0.5)

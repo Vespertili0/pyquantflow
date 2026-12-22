@@ -322,6 +322,88 @@ class TestTripleBarrier:
         assert res_h0["t1"].equals(pd.Series(dates, index=dates, name="t1"))
         np.testing.assert_allclose(res_h0["tbl_return"].to_numpy(), 0.0, atol=1e-12)
 
+    def test_nan_entry_price_with_finite_barriers_emits_nan_label(self):
+        """NaN entry price must not emit spurious SL/TP hit or timeout labels."""
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, np.nan, 90.0, 120.0, 100.0, 100.0], index=dates)
+        high = pd.Series([101.0, 101.0, 91.0, 125.0, 101.0, 101.0], index=dates)
+        low = pd.Series([99.0, 99.0, 85.0, 115.0, 99.0, 99.0], index=dates)
+        sl_col = pd.Series(95.0, index=dates)
+        tp_col = pd.Series(110.0, index=dates)
+
+        res = apply_triple_barrier(
+            prices=prices,
+            sl_col=sl_col,
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=tp_col,
+            high_col=high,
+            low_col=low,
+        )
+        assert np.isnan(res["label"].iloc[1])
+        assert pd.isna(res["t1"].iloc[1])
+        assert np.isnan(res["tbl_return"].iloc[1])
+
+    def test_partially_missing_barriers_emit_nan_label(self):
+        """Partially missing SL or TP barrier must mask hits and timeouts to NaN/NaT."""
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        prices = pd.Series([100.0, 100.0, 100.0, 100.0, 100.0, 100.0], index=dates)
+        high = pd.Series([100.0, 115.0, 115.0, 115.0, 100.0, 100.0], index=dates)
+        low = pd.Series([100.0, 85.0, 85.0, 85.0, 100.0, 100.0], index=dates)
+        sl_col = pd.Series([np.nan, 95.0, 95.0, 95.0, 95.0, 95.0], index=dates)
+        tp_col = pd.Series([110.0, np.nan, 110.0, 110.0, 110.0, 110.0], index=dates)
+
+        res = apply_triple_barrier(
+            prices=prices,
+            sl_col=sl_col,
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=tp_col,
+            high_col=high,
+            low_col=low,
+        )
+        for idx in (0, 1):
+            assert np.isnan(res["label"].iloc[idx])
+            assert pd.isna(res["t1"].iloc[idx])
+            assert np.isnan(res["tbl_return"].iloc[idx])
+
+    def test_intrabar_hit_on_nan_close_bar_uses_barrier_price(self):
+        """Intrabar SL/TP hit when Close[t1] is NaN must return barrier fill return."""
+        dates = pd.date_range("2023-01-01", periods=6, freq="1D", tz="UTC")
+        # SL hit at bar 1 where Close is NaN
+        prices_sl = pd.Series([100.0, np.nan, 100.0, 100.0, 100.0, 100.0], index=dates)
+        low_sl = pd.Series([100.0, 92.0, 100.0, 100.0, 100.0, 100.0], index=dates)
+        high_sl = pd.Series([100.0, 101.0, 100.0, 100.0, 100.0, 100.0], index=dates)
+        res_sl = apply_triple_barrier(
+            prices=prices_sl,
+            sl_col=pd.Series(95.0, index=dates),
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=pd.Series(110.0, index=dates),
+            high_col=high_sl,
+            low_col=low_sl,
+        )
+        assert res_sl["label"].iloc[0] == 0.0
+        assert res_sl["t1"].iloc[0] == dates[1]
+        assert res_sl["tbl_return"].iloc[0] == pytest.approx((95.0 / 100.0) - 1.0)
+
+        # TP hit at bar 1 where Close is NaN
+        prices_tp = pd.Series([100.0, np.nan, 100.0, 100.0, 100.0, 100.0], index=dates)
+        low_tp = pd.Series([100.0, 99.0, 100.0, 100.0, 100.0, 100.0], index=dates)
+        high_tp = pd.Series([100.0, 112.0, 100.0, 100.0, 100.0, 100.0], index=dates)
+        res_tp = apply_triple_barrier(
+            prices=prices_tp,
+            sl_col=pd.Series(95.0, index=dates),
+            tp_mult=1.0,
+            horizon=3,
+            tp_col=pd.Series(110.0, index=dates),
+            high_col=high_tp,
+            low_col=low_tp,
+        )
+        assert res_tp["label"].iloc[0] == 2.0
+        assert res_tp["t1"].iloc[0] == dates[1]
+        assert res_tp["tbl_return"].iloc[0] == pytest.approx((110.0 / 100.0) - 1.0)
+
 
 # =====================================================================
 # Trend Scanning & TrendScanningLabelFactory (Oracle C)

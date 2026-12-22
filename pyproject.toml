@@ -7,13 +7,16 @@ requires-python = ">=3.11"
 dependencies = [
     "backtesting>=0.6.6",
     "jax>=0.10.2",
+    "joblib>=1.5.3",
     "mlflow>=3.14.0",
     "numpy>=2.4.6",
     "optuna>=4.9.0",
     "pandas>=2.3.3",
     "plotly>=6.9.0",
     "scikit-learn>=1.9.0",
+    "scipy>=1.17.1",
     "skfolio>=0.20.1",
+    "skops>=0.14.0",
     "tsfeatures>=0.4.5",
     "yfinance>=1.5.2",
 ]

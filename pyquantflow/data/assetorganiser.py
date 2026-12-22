@@ -1109,6 +1109,7 @@ class AssetOrganiser:
 
         self.stage: PipelineStage = PipelineStage.UNPREPARED
         self._is_downsampled: bool = False
+        self._t1_col: str | None = "t1"
         self._bar_indices: dict[str, pd.Index] = {}
         self._continuous_prices_panel: pd.DataFrame | None = None
 
@@ -1201,9 +1202,16 @@ class AssetOrganiser:
             ).unique()
         }
 
-    def _split_train_test(self, t1_col: str | None = "t1") -> None:
+    def _split_train_test(self, t1_col: str | None = None) -> None:
+        active_t1_col = self._t1_col if t1_col is None else t1_col
+        if (
+            t1_col is not None
+            and self.multi_asset is not None
+            and t1_col in self.multi_asset.columns
+        ):
+            self._t1_col = t1_col
         self.multi_asset_train, self.multi_asset_test = self._panel.split_train_test(
-            self.multi_asset, t1_col=t1_col
+            self.multi_asset, t1_col=active_t1_col
         )
 
     def prepare_multi_asset_frame(self) -> None:
@@ -1257,9 +1265,7 @@ class AssetOrganiser:
         if not self._bar_indices:
             self._snapshot_continuous_panel(self.multi_asset)
         if (
-            objective == "uniqueness"
-            and t1_col is not None
-            and t1_col != "t1"
+            t1_col is not None
             and self.multi_asset is not None
             and t1_col in self.multi_asset.columns
         ):
@@ -1282,7 +1288,7 @@ class AssetOrganiser:
         self.multi_asset = filtered_multi_asset
         self.cusum_events_map = events_map
         self._is_downsampled = True
-        self._split_train_test()
+        self._split_train_test(t1_col=t1_col)
         self.stage = PipelineStage.DOWNSAMPLED
         return calibrated_alphas
 
@@ -1291,12 +1297,23 @@ class AssetOrganiser:
         Apply ``label_factory`` on the continuous price series and inject
         ``label`` and ``t1`` columns into ``multi_asset``.
         """
+        if self._is_downsampled or self.stage is PipelineStage.DOWNSAMPLED:
+            raise ValueError(
+                "apply_continuous_labels() cannot be called on a downsampled panel; "
+                "run continuous labelling before event down-sampling or prediction filtering."
+            )
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
         self.multi_asset = self._labels.apply_continuous_labels(
             self.multi_asset, price_col
         )
-        self._split_train_test()
+        self._split_train_test(
+            t1_col=(
+                "t1"
+                if (self.multi_asset is not None and "t1" in self.multi_asset.columns)
+                else None
+            )
+        )
         self.stage = PipelineStage.LABELLED
 
     def apply_sample_weights(self, price_col: str = "Close") -> None:
@@ -1371,9 +1388,10 @@ class AssetOrganiser:
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
+        if filter_prediction is not None and not self._bar_indices:
+            self._snapshot_continuous_panel(self.multi_asset)
         if (
             t1_col is not None
-            and t1_col != "t1"
             and self.multi_asset is not None
             and t1_col in self.multi_asset.columns
         ):
@@ -1393,7 +1411,9 @@ class AssetOrganiser:
             t1_col=t1_col,
             weight_col=weight_col,
         )
-        self._split_train_test()
+        if filter_prediction is not None:
+            self._is_downsampled = True
+        self._split_train_test(t1_col=t1_col)
 
     def get_classifierengine_payload(
         self,
@@ -1412,7 +1432,7 @@ class AssetOrganiser:
             self.prepare_multi_asset_frame()
         if (
             t1_col is not None
-            and t1_col != "t1"
+            and t1_col != self._t1_col
             and self.multi_asset is not None
             and t1_col in self.multi_asset.columns
         ):
@@ -1457,15 +1477,23 @@ class AssetOrganiser:
         Compute the Ichimoku Cloud and inject ``ichimoku_regime`` into
         ``self.multi_asset`` per ticker while preserving warm-up NaNs.
 
-        When ``self._is_downsampled`` is ``True``, Ichimoku components and regime
-        states are computed on ``self._continuous_prices_panel`` before
-        left-joining ``ichimoku_regime`` onto ``self.multi_asset`` and refreshing
-        train/test splits.
+        Whenever ``self._continuous_prices_panel`` is populated with ``High``,
+        ``Low``, and ``Close`` columns, Ichimoku components and regime states
+        are computed on the continuous panel before left-joining
+        ``ichimoku_regime`` onto ``self.multi_asset`` and refreshing train/test
+        splits.
         """
         if self.multi_asset is None:
             self.prepare_multi_asset_frame()
         continuous_panel = (
-            self._continuous_prices_panel if self._is_downsampled else None
+            self._continuous_prices_panel
+            if (
+                self._continuous_prices_panel is not None
+                and {"High", "Low", "Close"}.issubset(
+                    self._continuous_prices_panel.columns
+                )
+            )
+            else None
         )
         self.multi_asset = self._labels.apply_ichimoku_regime(
             self.multi_asset,

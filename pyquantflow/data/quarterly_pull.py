@@ -118,8 +118,7 @@ def fetch_quarterly_data(
             if min_start_date is not None:
                 if chunk_end <= min_start_date:
                     continue
-                if chunk_start < min_start_date:
-                    chunk_start = min_start_date
+                chunk_start = max(chunk_start, min_start_date)
             try:
                 new = _download_chunk(
                     ticker=ticker,
