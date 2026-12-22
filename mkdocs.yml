@@ -1,0 +1,90 @@
+site_name: pyquantflow
+site_description: A local-first stock analysis, Financial Machine Learning, and backtesting framework.
+site_url: https://vespertili0.github.io/pyquantflow/
+repo_url: https://github.com/Vespertili0/pyquantflow
+repo_name: Vespertili0/pyquantflow
+
+theme:
+  name: material
+  logo: assets/icon.svg
+  favicon: assets/icon.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: white
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+plugins:
+  - search
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: numpy
+            docstring_section_style: table
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Modules:
+      - modules/index.md
+      - Core Contracts & Panel Primitives: modules/core.md
+      - Market Data & Collections: modules/database.md
+      - Features & Microstructure: modules/features.md
+      - Labelling, CUSUM & Sample Weights: modules/labels.md
+      - Asset Organiser: modules/assetorganiser.md
+      - Feature Evaluation (Dual-Gate): modules/feature_evaluation.md
+      - Purged Cross-Validation: modules/cross_validation.md
+      - Training, Manager & Classifiers: modules/training.md
+      - FinML Diagnostics: modules/diagnostics.md
+      - Strategies & Batch Backtesting: modules/backtesting.md
